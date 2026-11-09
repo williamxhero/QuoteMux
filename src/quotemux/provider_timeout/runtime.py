@@ -13,6 +13,7 @@ from quotemux.provider_timeout.adaptive import resolve_provider_timeout
 from quotemux.provider_timeout.metrics import record_provider_timeout_metric
 from quotemux.provider_timeout.policy import ProviderTimeoutMetric, TIMEOUT_STATUS_EMPTY, TIMEOUT_STATUS_ERROR, TIMEOUT_STATUS_SUCCESS, TIMEOUT_STATUS_TIMEOUT
 from quotemux.source_packages.instance_context import use_source_instance
+from quotemux.strict_read import bind_strict_public_read_context, reject_in_strict_public_read
 
 
 T = TypeVar("T")
@@ -27,6 +28,7 @@ def run_provider_request(
     fetcher: Callable[[], list[T]],
     capability_remaining_seconds: float | None,
 ) -> list[T]:
+    reject_in_strict_public_read(f"provider:{provider}.{handler}")
     source_timeout = None if source_instance is None else source_instance.timeout_seconds
     resolved = resolve_provider_timeout(capability_id, provider, source_timeout)
     timeout_seconds = _merge_timeout(resolved.timeout_seconds, capability_remaining_seconds)
@@ -90,7 +92,7 @@ def _provider_call(source_instance: SourceInstanceConfig | None, timeout_seconds
 
 def _run_with_timeout(func: Callable[[], list[T]], timeout_seconds: float) -> list[T]:
     executor = ThreadPoolExecutor(max_workers=1)
-    future = executor.submit(func)
+    future = executor.submit(bind_strict_public_read_context(func))
     try:
         return future.result(timeout=timeout_seconds)
     except Exception:

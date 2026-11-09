@@ -20,6 +20,7 @@ from quotemux.contracts.policies import get_contract_policy
 from quotemux.contracts.strategies import MERGE_STRATEGY_APPEND_DEDUPE, MERGE_STRATEGY_FIELD_CONSENSUS, MERGE_STRATEGY_FIRST_SUCCESS, MERGE_STRATEGY_FRESHEST_WINS, MERGE_STRATEGY_PRIORITY_FALLBACK, MERGE_STRATEGY_RAW_PASSTHROUGH, normalize_merge_strategy
 from quotemux.settings import QuoteMuxSettings
 from quotemux.source_packages.registry import get_default_source_package_registry
+from quotemux.strict_read import StrictReadViolation
 
 
 T = TypeVar("T", bound=BaseModel)
@@ -305,6 +306,8 @@ def _fetch_step_requests(contract_name: str, step: ProviderStep[T], requests: li
                 budget.remaining_seconds(),
             )
             fetched_items.extend(request_items)
+        except StrictReadViolation:
+            raise
         except Exception as exc:
             elapsed_ms += (time.perf_counter() - started_at) * 1000
             error_count += 1
@@ -498,6 +501,8 @@ def _run_fallback_chain_internal(
                     lambda request=request: step.fetcher(*request),
                     budget.remaining_seconds(),
                 )
+            except StrictReadViolation:
+                raise
             except Exception as exc:
                 elapsed_ms += (time.perf_counter() - started_at) * 1000
                 error_count += 1
