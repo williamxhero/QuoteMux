@@ -2645,6 +2645,11 @@ class QuoteMuxCaptureJob:
             return self._run_intraday_capture_batch(request)
         if request.capability_id == "stocks.quotes.daily":
             return self._run_daily_capture_batch(request)
+        if request.capability_id == "indexes.members":
+            from quotemux.index_member_capture import capture_members
+
+            captured = capture_members(IndexMembersRequest(**request.request_identity), self._runtime.settings, self._cache_store)
+            return _CaptureBatchResult(captured.items, captured.store_write_count, snapshot_receipt={"member_snapshot": captured.receipt})
         if request.capability_id == "stocks.quotes.daily_snapshot":
             items, report = self._run_daily_snapshot_with_retry(request)
         else:

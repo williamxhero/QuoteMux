@@ -204,7 +204,7 @@ def _key_fields_for_capability(capability_id: str) -> tuple[str, ...]:
     if capability_id.startswith("concepts.members"):
         return ("concept_id", "code")
     if capability_id == "indexes.members":
-        return ("index_code", "code")
+        return ("audit_namespace", "index_code", "audit_receipt_id", "code")
     if capability_id.startswith("markets.calendar."):
         return ("exchange", "trade_date")
     if capability_id == "concepts.reference.categories":
@@ -352,7 +352,7 @@ def _request_scope_fields_for_capability(capability_id: str) -> tuple[str, ...]:
     if capability_id.startswith("concepts.members"):
         return ("concept_id",)
     if capability_id == "indexes.members":
-        return ("index_code",)
+        return ("audit_namespace", "index_code")
     if capability_id == "markets.calendar.trading":
         return ("exchange", "is_open")
     if capability_id == "markets.events.news":
@@ -407,6 +407,8 @@ def _request_scope_fields_for_capability(capability_id: str) -> tuple[str, ...]:
 
 
 def _coverage_mode_for_capability(capability_id: str) -> str:
+    if capability_id == "indexes.members":
+        return "snapshot"
     if capability_id == "indexes.catalog":
         return "snapshot"
     if capability_id == "funds.etf.catalog":
@@ -1332,6 +1334,8 @@ class UnifiedPostgresCacheStore:
             return CacheReadResult(CACHE_SKIP, (), "", None, None, {"reason": "policy_disabled"})
         if _is_index_catalog_observation_policy(policy):
             return self._read_index_catalog_observation(policy, request_identity)
+        if capability_id == "indexes.members":
+            return self._read_audited_index_members(policy, request_identity)
         scopes = _request_scopes(policy, request_identity)
         now = datetime.now()
         full_coverages: list[tuple[CacheScope, CacheCoverage]] = []
@@ -1365,6 +1369,40 @@ class UnifiedPostgresCacheStore:
         self.audit.write(capability_id, event_type, scope_identity, first_scope.time_start, first_scope.time_end, {"stale_count": stale_count})
         status = CACHE_STALE if stale_count else CACHE_MISS
         return CacheReadResult(status, (), scope_identity, first_scope.time_start, first_scope.time_end, {"stale_count": stale_count})
+
+    def _read_audited_index_members(self, policy: CachePolicy, request_identity: dict[str, object]) -> CacheReadResult:
+        from quotemux.index_member_capture import AUDIT_NAMESPACE, is_audited_policy, snapshot_receipt
+
+        if not is_audited_policy(policy) or request_identity.get("audit_namespace") != AUDIT_NAMESPACE:
+            return CacheReadResult(CACHE_SKIP, (), "", None, None, {"reason": "audited_namespace_required"})
+        scope_identity = build_scope_identity(request_identity, policy.request_scope_fields)
+        coverages = self.coverage.find_for_scope(policy.capability_id, scope_identity)
+        requested_date = str(request_identity.get("trade_date", ""))
+        if requested_date:
+            requested_day = _datetime_from_date_text(requested_date)
+            coverages = tuple(item for item in coverages if item.time_start == requested_day and item.time_end == requested_day)
+        fresh = [item for item in coverages if _is_fresh(policy, item.fresh_until, datetime.now())]
+        if not fresh:
+            return CacheReadResult(CACHE_STALE if coverages else CACHE_MISS, (), scope_identity, None, None, {"stale_count": len(coverages)})
+        coverage = max(fresh, key=lambda item: (item.time_start, item.time_end))
+        try:
+            receipt = coverage.source_json.get("member_snapshot")
+            if not isinstance(receipt, dict) or not isinstance(receipt.get("receipt_id"), str):
+                raise ValueError("audited index member coverage receipt is missing")
+            prefix = build_identity_value({**request_identity, "audit_receipt_id": receipt["receipt_id"]}, policy.key_fields[:-1])
+            payloads = self.rows.read(policy.capability_id, coverage.time_start, coverage.time_end, _policy_ignores_ttl(policy), prefix)
+            actual_receipt = snapshot_receipt(payloads)
+            observed_day = _datetime_from_date_text(str(actual_receipt["request_identity"]["trade_date"]))
+            if (
+                receipt != actual_receipt or coverage.row_count != len(payloads)
+                or actual_receipt["request_identity"]["index_code"] != request_identity.get("index_code")
+                or coverage.time_start != observed_day or coverage.time_end != observed_day
+                or coverage.scope_identity != scope_identity
+            ):
+                raise ValueError("audited index member coverage is incoherent")
+        except (TypeError, ValueError, KeyError) as exc:
+            return CacheReadResult(CACHE_PARTIAL_HIT, (), scope_identity, coverage.time_start, coverage.time_end, {"reason": "invalid_member_snapshot", "error": str(exc)})
+        return CacheReadResult(CACHE_HIT, tuple(payloads), scope_identity, coverage.time_start, coverage.time_end, {"row_count": len(payloads), "member_snapshot": receipt, "fresh_until": coverage.fresh_until.isoformat()})
 
     def _read_index_catalog_observation(self, policy: CachePolicy, request_identity: dict[str, object]) -> CacheReadResult:
         observation_scope = request_identity.get("observation_scope", "")
@@ -1430,6 +1468,17 @@ class UnifiedPostgresCacheStore:
         source_json = _source_json(report)
         payloads = [_serialize_value(item) for item in items]
         typed_payloads = [payload for payload in payloads if isinstance(payload, dict)]
+        member_receipt = None
+        if capability_id == "indexes.members":
+            from quotemux.index_member_capture import AUDIT_NAMESPACE, is_audited_policy, snapshot_receipt
+
+            if not policy.enabled or not is_audited_policy(policy) or request_identity.get("audit_namespace") != AUDIT_NAMESPACE:
+                raise ValueError("indexes.members write requires the audited namespace/policy")
+            member_receipt = snapshot_receipt(typed_payloads)
+            if member_receipt["request_identity"] != {"index_code": request_identity.get("index_code"), "trade_date": request_identity.get("trade_date")}:
+                raise ValueError("indexes.members request does not match audited rowset")
+            source_json["member_snapshot"] = member_receipt
+            source_json["fetched_at"] = member_receipt["provider_fetched_at"]
         if _is_index_catalog_observation_policy(policy):
             if not policy.enabled:
                 return CacheWriteResult(CACHE_SKIP, 0, 0)
@@ -1442,6 +1491,8 @@ class UnifiedPostgresCacheStore:
             for payload in typed_payloads
         ]
         rows_ok = self.rows.upsert_many(capability_id, rows)
+        if member_receipt is not None and not rows_ok:
+            return CacheWriteResult(CACHE_SKIP, len(rows), 0)
         if _is_index_catalog_observation_policy(policy):
             if not rows_ok:
                 return CacheWriteResult(CACHE_SKIP, len(rows), 0)

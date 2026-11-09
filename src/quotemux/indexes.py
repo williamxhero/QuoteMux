@@ -14,6 +14,7 @@ from quotemux.requests.indexes import IndexMembersRequest, IndexQuotesRequest
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.settings import QuoteMuxSettings
 from quotemux.store import load_store_result, store_result
+from quotemux.store.postgres import get_postgres_cache_store
 
 
 def _source_package_call(package_id: str, handler_name: str, *args: object) -> object:
@@ -194,8 +195,14 @@ def _build_quote_steps(request_freq: str, request_count: int | None, settings: Q
 
 
 def _build_member_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[IndexMemberItem], ...]:
+    def fetch(instance, index_code: str, trade_date: str) -> list[IndexMemberItem]:
+        items = _source_package_call(instance.package_id, "get_index_members", index_code, trade_date)
+        if trade_date and any(item.trade_date != trade_date or item.index_code != index_code for item in items):
+            raise ValueError("index member provider did not supply the exact requested historical date")
+        return items
+
     handlers = {
-        "get_index_members": lambda instance: lambda request_index_code, request_trade_date: _source_package_call(instance.package_id, "get_index_members", request_index_code, request_trade_date),
+        "get_index_members": lambda instance: lambda request_index_code, request_trade_date: fetch(instance, request_index_code, request_trade_date),
     }
     return SourceInstanceExecutor(settings).build_steps("indexes.members", handlers, ("tushare", "efinance", "mootdx", "akshare"))
 
@@ -300,6 +307,21 @@ class QuoteMuxIndexes:
         return items
 
     def get_members_with_report(self, request: IndexMembersRequest) -> tuple[list[IndexMemberItem], ContractReport]:
+        from quotemux.index_member_capture import cache_identity, capture_members
+
+        cache = get_postgres_cache_store()
+        cached = cache.read("indexes.members", cache_identity(request))
+        if cached.hit:
+            items = [IndexMemberItem(**payload) for payload in cached.items]
+            return _fill_index_member_names(items), ContractReport(contract_name="indexes.members").with_store_stats(hit=True)
+        if cached.partial_hit or (request.trade_date and cached.detail.get("reason") == "audited_namespace_required"):
+            raise ValueError("audited historical index member cache is incomplete or requires migration")
+        if request.trade_date:
+            captured = capture_members(request, self._settings, cache)
+            report = ContractReport(contract_name="indexes.members").with_store_stats(miss=True, write=captured.store_write_count > 0)
+            return _fill_index_member_names(list(captured.items)), report
+        # Undated provider results describe current membership only.  They cannot
+        # enter the versioned historical cache or acquire an invented trade_date.
         store_identity = {"index_code": request.index_code, "trade_date": request.trade_date}
         merged_items, report = execute_capability_query(
             CapabilityQuerySpec(
@@ -311,11 +333,11 @@ class QuoteMuxIndexes:
                 request_builder=lambda current_items: _build_index_member_requests(request.index_code, request.trade_date, current_items),
                 provider_steps=lambda: _build_member_steps(self._settings),
                 source_order=self._settings.get_contract_source_order("indexes.members", ("tushare", "efinance", "mootdx", "akshare")),
+                store_enabled=False,
             )
         )
         normalized_items = _merge_index_members(merged_items)
         if normalized_items == []:
             return [], report
         named_items = _fill_index_member_names(normalized_items)
-        result = [item.model_copy(update={"trade_date": request.trade_date}) if item.trade_date == "" and request.trade_date != "" else item for item in named_items]
-        return result, report
+        return named_items, report
