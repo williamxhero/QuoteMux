@@ -1,19 +1,120 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import Counter
+from _thread import LockType
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Sequence, TypeVar
+import hashlib
+import json
+from threading import Lock
+from typing import Iterator, Sequence, TypeVar
 
 from pydantic import BaseModel
 
 from quotemux.config_runtime.runtime import get_config_runtime
 from quotemux.reports import ContractReport
 from quotemux.runtime_core.audit import record_provider_event
-from quotemux.store.postgres import CACHE_HIT, CACHE_MISS, CACHE_PARTIAL_HIT, CACHE_SKIP, CACHE_STALE, CacheReadResult, CacheWriteResult, get_postgres_cache_store
+from quotemux.store.postgres import CACHE_HIT, CACHE_MISS, CACHE_PARTIAL_HIT, CACHE_SKIP, CACHE_STALE, CacheReadResult, CacheWriteResult, _serialize_value, build_time_key, get_postgres_cache_store
 from quotemux.strict_read import is_strict_public_read, reject_in_strict_public_read
 
 
 T = TypeVar("T", bound=BaseModel)
+
+
+@dataclass
+class _SnapshotWriteReceipt:
+    payloads: tuple[dict[str, object], ...]
+    source_report: dict[str, object]
+    result: CacheWriteResult | None = None
+
+
+@dataclass
+class SnapshotStoreReceiptObservation:
+    """Observe existing cache work without issuing reads or changing freshness."""
+
+    capability_id: str
+    request_identity: dict[str, object]
+    active: bool = True
+    read: CacheReadResult | None = None
+    writes: list[_SnapshotWriteReceipt] = field(default_factory=list)
+    _lock: LockType = field(default_factory=Lock, repr=False)
+
+    def verify(self, items: Sequence[object]) -> tuple[dict[str, object], int]:
+        with self._lock:
+            if self.active:
+                raise RuntimeError("snapshot store receipt observation must be closed before verification")
+        evidence: dict[str, object]
+        if self.writes:
+            if any(write.result is None or write.result.status != "write" or write.result.coverage_count <= 0 or write.result.row_count != len(write.payloads) for write in self.writes):
+                raise RuntimeError("snapshot store receipt contains an unsuccessful inner write")
+            last_write = self.writes[-1]
+            payloads = last_write.payloads
+            write_count = sum(write.result.coverage_count for write in self.writes if write.result is not None)
+            evidence = {"mode": "inner_write_receipt", "source_report": deepcopy(last_write.source_report)}
+        elif self.read is not None and self.read.hit:
+            payloads = self.read.items
+            write_count = 0
+            evidence = {
+                "mode": "cache_receipt_reused",
+                "scope_identity": self.read.scope_identity,
+                "time_start": self.read.time_start.isoformat() if self.read.time_start is not None else None,
+                "time_end": self.read.time_end.isoformat() if self.read.time_end is not None else None,
+                "provenance": deepcopy(self.read.detail),
+            }
+        else:
+            raise RuntimeError("snapshot store receipt is missing a complete fresh hit or successful inner write")
+        public_payloads = _serialize_value(list(items))
+        if not payloads or not public_payloads or not all(isinstance(payload, dict) for payload in public_payloads):
+            raise RuntimeError("snapshot store receipt lacks nonempty payload evidence")
+        try:
+            for payload in payloads:
+                build_time_key(payload, "as_of_date")
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("snapshot store receipt has missing or invalid as_of_date") from exc
+        fields = set(public_payloads[0])
+        if not fields or any(set(payload) != fields for payload in public_payloads):
+            raise RuntimeError("snapshot store receipt has inconsistent public item fields")
+        def marker(payload: object) -> str:
+            return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        available = Counter(marker({key: payload[key] for key in fields}) for payload in payloads if fields <= payload.keys())
+        wanted = Counter(marker(payload) for payload in public_payloads)
+        if any(count > available[key] for key, count in wanted.items()):
+            raise RuntimeError("snapshot store receipt payload does not match returned public items")
+        evidence.update({
+            "as_of_dates": sorted({str(payload["as_of_date"]) for payload in payloads}),
+            "payload_sha256": hashlib.sha256(marker(list(payloads)).encode("utf-8")).hexdigest(),
+            "row_count": len(payloads),
+            "returned_row_count": len(public_payloads),
+            "store_write_count": write_count,
+        })
+        return evidence, write_count
+
+
+_SNAPSHOT_STORE_OBSERVATION: ContextVar[SnapshotStoreReceiptObservation | None] = ContextVar("quotemux_snapshot_store_observation", default=None)
+
+
+@contextmanager
+def observe_snapshot_store_receipt(capability_id: str, request_identity: dict[str, object]) -> Iterator[SnapshotStoreReceiptObservation]:
+    observation = SnapshotStoreReceiptObservation(capability_id, deepcopy(request_identity))
+    token = _SNAPSHOT_STORE_OBSERVATION.set(observation)
+    try:
+        yield observation
+    finally:
+        with observation._lock:
+            observation.active = False
+        _SNAPSHOT_STORE_OBSERVATION.reset(token)
+
+
+def _snapshot_observation_for(capability_id: str, request_identity: dict[str, object]) -> SnapshotStoreReceiptObservation | None:
+    observation = _SNAPSHOT_STORE_OBSERVATION.get()
+    if observation is not None:
+        with observation._lock:
+            if observation.active and observation.capability_id == capability_id and observation.request_identity == request_identity:
+                return observation
+    return None
 
 
 @dataclass(frozen=True)
@@ -91,6 +192,12 @@ def _to_store_read_result(capability_id: str, result: CacheReadResult) -> Capabi
 
 def load_store_result(capability_id: str, request_identity: dict[str, object], model_type: type[T]) -> tuple[list[T], CapabilityStoreReadResult]:
     result = get_postgres_cache_store().read(capability_id, request_identity)
+    observation = _snapshot_observation_for(capability_id, request_identity)
+    if observation is not None:
+        receipt = deepcopy(result)
+        with observation._lock:
+            if observation.active:
+                observation.read = receipt
     read_result = _to_store_read_result(capability_id, result)
     _record_store_event(
         capability_id,
@@ -107,7 +214,21 @@ def load_store_result(capability_id: str, request_identity: dict[str, object], m
 
 def store_result(capability_id: str, request_identity: dict[str, object], items: Sequence[object], report: ContractReport, quarantine_count: int = 0) -> CacheWriteResult:
     reject_in_strict_public_read(f"cache_write:{capability_id}")
+    observation = _snapshot_observation_for(capability_id, request_identity)
+    receipt = None
+    if observation is not None:
+        payloads = _serialize_value(list(items))
+        receipt = _SnapshotWriteReceipt(tuple(payloads), deepcopy(report.to_dict()))
+        with observation._lock:
+            if observation.active:
+                observation.writes.append(receipt)
+            else:
+                receipt = None
     result = get_postgres_cache_store().write(capability_id, request_identity, items, report)
+    if receipt is not None and observation is not None:
+        with observation._lock:
+            if observation.active:
+                receipt.result = result
     _record_store_event(
         capability_id,
         "store_write" if result.status == "write" else "store_skip",

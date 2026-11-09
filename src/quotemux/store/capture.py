@@ -29,8 +29,8 @@ from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
 from quotemux.store.planner import CacheMissingPlanner, CacheMissingRange
 from quotemux.store.default_update_policy import get_capability_update_policy_default
-from quotemux.store.postgres import _ensure_schema, _field_values, _is_fresh, _time_range_from_request, build_scope_identity, get_postgres_cache_store
-from quotemux.store.runtime import store_result
+from quotemux.store.postgres import _ensure_schema, _field_values, _is_fresh, _serialize_value as _serialize_cache_payload, _time_range_from_request, build_scope_identity, get_postgres_cache_store
+from quotemux.store.runtime import observe_snapshot_store_receipt, store_result
 from quotemux.store.capture_gaps import CaptureGap, CaptureGapRepository
 from quotemux.source_packages.registry import get_default_source_package_registry
 
@@ -165,12 +165,14 @@ class CaptureExecutionResult:
     partial_batches: tuple[dict[str, object], ...]
     failed_batches: tuple[dict[str, object], ...]
     publication: dict[str, object] | None = None
+    snapshot_receipts: tuple[dict[str, object], ...] = ()
 
 
 @dataclass(frozen=True)
 class _CaptureRuntimeReport:
     contract_name: str
     store_write_count: int = 1
+    snapshot_receipt: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -180,6 +182,7 @@ class _CaptureBatchResult:
     partial_issues: tuple[str, ...] = ()
     row_count_override: int | None = None
     publication: dict[str, object] | None = None
+    snapshot_receipt: dict[str, object] | None = None
 
 
 class BackAdjustedRepairEvidenceRegistry(Protocol):
@@ -2189,6 +2192,13 @@ RUNTIME_METHODS: dict[str, tuple[str, str]] = {
 }
 
 
+_INNER_STORED_OBSERVATION_CAPABILITIES = frozenset({
+    "stocks.profile.managers",
+    "concepts.reference.categories",
+    "markets.participants.hot_money",
+})
+
+
 class QuoteMuxCaptureJob:
     def __init__(
         self,
@@ -2453,6 +2463,7 @@ class QuoteMuxCaptureJob:
                     (*result.partial_batches, {"checkpoint": "pending", "next_request_index": next_index, "request_total": checkpoint["request_total"]}),
                     result.failed_batches,
                     result.publication,
+                    result.snapshot_receipts,
                 )
             if run_detail.get("mode") == "repair":
                 result = self._require_repair_write_result(result, actual_requests)
@@ -2474,6 +2485,8 @@ class QuoteMuxCaptureJob:
                 # Evidence is from the snapshot this invocation published, never
                 # re-read from the mutable current-publication pointer.
                 detail_json["publication"] = result.publication
+            if result.snapshot_receipts:
+                detail_json["snapshot_receipts"] = list(result.snapshot_receipts)
             self._runs.finish(run.id, status, result.row_count, result.coverage_count, error_message, detail_json)
             return self._run_to_dict(self._merge_finished_run(run, status, result.row_count, result.coverage_count, error_message, detail_json))
         except BaseException as exc:
@@ -2533,11 +2546,14 @@ class QuoteMuxCaptureJob:
         partial_batches: list[dict[str, object]] = []
         failed_batches: list[dict[str, object]] = []
         publication: dict[str, object] | None = None
+        snapshot_receipts: list[dict[str, object]] = []
         for completed, request in enumerate(requests, start=1):
             try:
                 batch_result = self._run_capture_batch(request)
                 row_count += batch_result.row_count_override if batch_result.row_count_override is not None else len(batch_result.items)
                 coverage_count += batch_result.store_write_count
+                if batch_result.snapshot_receipt is not None:
+                    snapshot_receipts.append({"request_identity": request.request_identity, **batch_result.snapshot_receipt})
                 if batch_result.publication is not None:
                     if publication is not None:
                         raise RuntimeError("单个 capture run 不能记录多个 catalog publication")
@@ -2562,7 +2578,7 @@ class QuoteMuxCaptureJob:
             failed_batches.append({"request_identity": {}, "error": f"{policy.capability_id} 本轮未获取到任何数据"})
         if policy.capability_id in {"concepts.quotes.daily", "boards.quotes.daily"} and row_count > 0 and coverage_count == 0:
             failed_batches.append({"request_identity": {}, "error": f"{policy.capability_id} 本轮未写入事实表"})
-        return CaptureExecutionResult(row_count, coverage_count, tuple(partial_batches), tuple(failed_batches), publication)
+        return CaptureExecutionResult(row_count, coverage_count, tuple(partial_batches), tuple(failed_batches), publication, tuple(snapshot_receipts))
 
     def _execution_status(self, result: CaptureExecutionResult) -> str:
         if result.failed_batches != ():
@@ -2589,6 +2605,7 @@ class QuoteMuxCaptureJob:
             result.partial_batches,
             tuple(failures),
             result.publication,
+            result.snapshot_receipts,
         )
 
     def _run_capture_batch(self, request: CaptureRequest) -> _CaptureBatchResult:
@@ -2631,7 +2648,7 @@ class QuoteMuxCaptureJob:
         else:
             items, report = self._run_runtime_request(request)
         normalized_items = tuple(self._normalize_runtime_items(items))
-        return _CaptureBatchResult(normalized_items, int(getattr(report, "store_write_count", 0)))
+        return _CaptureBatchResult(normalized_items, int(getattr(report, "store_write_count", 0)), snapshot_receipt=getattr(report, "snapshot_receipt", None))
 
     def _run_daily_snapshot_with_retry(self, request: CaptureRequest):
         attempts, delay_seconds = _daily_snapshot_retry_config()
@@ -2781,13 +2798,37 @@ class QuoteMuxCaptureJob:
         if method_spec is not None:
             component_name, method_name = method_spec
             component = getattr(self._runtime, component_name)
+            if request.capability_id in _INNER_STORED_OBSERVATION_CAPABILITIES:
+                with observe_snapshot_store_receipt(request.capability_id, request.request_identity) as observation:
+                    items = getattr(component, method_name)(**request.request_identity)
+                normalized_items = self._normalize_runtime_items(items)
+                receipt, write_count = observation.verify(normalized_items)
+                return normalized_items, _CaptureRuntimeReport(request.capability_id, write_count, receipt)
             items = getattr(component, method_name)(**request.request_identity)
             if request.capability_id == "concepts.members.history":
                 return items, _CaptureRuntimeReport(request.capability_id, self._write_fact_ref_items(request.capability_id, items))
             normalized_items = self._normalize_runtime_items(items)
+            if request.capability_id == "concepts.catalog":
+                return self._store_local_concept_observation(request, normalized_items)
             write_result = store_result(request.capability_id, request.request_identity, normalized_items, ContractReport(contract_name=request.capability_id))
             return normalized_items, _CaptureRuntimeReport(request.capability_id, write_result.coverage_count)
         raise ValueError(f"未支持 capture capability: {request.capability_id}")
+
+    def _store_local_concept_observation(self, request: CaptureRequest, items: list[object]):
+        if not items:
+            raise RuntimeError("concepts.catalog local observation returned no snapshot items")
+        observed_at = self._now_provider()
+        source = "derived.concept_alias_groups"
+        receipt = {"mode": "local_observation", "source": source, "observed_at": observed_at.isoformat()}
+        payloads = [
+            {**_serialize_cache_payload(item), "as_of_date": observed_at.date().isoformat(), "observation": receipt}
+            for item in items
+        ]
+        report = ContractReport.empty(request.capability_id, source, True)
+        write_result = store_result(request.capability_id, request.request_identity, payloads, report)
+        if write_result.status != "write" or write_result.coverage_count <= 0 or write_result.row_count != len(payloads):
+            raise RuntimeError("concepts.catalog local observation snapshot write failed")
+        return items, _CaptureRuntimeReport(request.capability_id, write_result.coverage_count, receipt)
 
     def _run_news_update(self, request: CaptureRequest):
         updater = getattr(self._runtime.news, "update_events_capture", None)
