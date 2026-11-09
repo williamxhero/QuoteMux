@@ -10,6 +10,7 @@ from quotemux.config_runtime.runtime import get_config_runtime
 from quotemux.reports import ContractReport
 from quotemux.runtime_core.executor import ProviderStep, run_fallback_chain_with_report
 from quotemux.store import load_store_result, store_result
+from quotemux.strict_read import reject_in_strict_public_read
 
 
 T = TypeVar("T", bound=BaseModel)
@@ -125,6 +126,7 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
             report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale")
         return sorted_items, report
 
+    reject_in_strict_public_read(f"provider:{spec.capability_id}")
     merged_items, fallback_report = run_fallback_chain_with_report(
         spec.capability_id,
         base_items,
