@@ -729,11 +729,15 @@ def _load_field_sources(cursor: Any, existing: list[dict]) -> dict[tuple[str, st
         return {}
     # to_jsonb keeps dry-run usable on an installed v1 schema without adding DDL.
     cursor.execute("""select item.input_id, item.market, item.code, item.industry, item.area,
-        item.listing_board, to_jsonb(item)->'owned_fields' as owned_fields,
+        item.listing_board, item.list_status, item.delisted_date,
+        to_jsonb(item)->'owned_fields' as owned_fields,
         parent.provider, to_jsonb(parent)->>'format_version' as format_version
         from audit.stock_authority_input_item item
         join audit.stock_authority_input parent using (input_id)
-        where item.input_id = any(%s)""", (input_ids,))
+        where item.input_id = any(%s) and parent.request_status = 'accepted'
+          and ((parent.provider = 'tushare' and to_jsonb(parent)->>'format_version' is null)
+            or (parent.provider = 'exchange_official'
+                and to_jsonb(parent)->>'format_version' = 'markethub-stock-authority-bundle-v2'))""", (input_ids,))
     items = {(row["input_id"], row["market"], row["code"]): row for row in cursor.fetchall()}
     cursor.execute("""select input_id, to_jsonb(reconciliation)->'details' as details
         from audit.stock_reference_reconciliation reconciliation
@@ -746,11 +750,24 @@ def _load_field_sources(cursor: Any, existing: list[dict]) -> dict[tuple[str, st
     for stock in existing:
         input_id, market, code = stock["authority_input_id"], stock["market"], stock["code"]
         item = items.get((input_id, market, code))
+        if item is None or item["provider"] != stock["authority_provider"]:
+            continue
+        expected_source = "tushare_catalog" if item["provider"] == "tushare" else "exchange_official_catalog"
+        if stock["identity_source"] != expected_source:
+            continue
+        # A prior accepted D is historical lifecycle evidence even when legacy
+        # normalization had no termination date. It proves no optional field.
+        if stock["identity_status"] == "authoritative":
+            sources[(market, code, "list_status")] = _source_reference(
+                input_id, item["provider"], market, code, "list_status", item["list_status"])
+            termination = item["delisted_date"]
+            if isinstance(termination, date):
+                termination = termination.isoformat()
+            sources[(market, code, "delisted_date")] = _source_reference(
+                input_id, item["provider"], market, code, "delisted_date", termination)
         for field in _OPTIONAL:
             key = market, code, field
             source_field = "listing_board" if field == "board_type" else field
-            if item is None:
-                continue
             legacy = item["format_version"] is None and item["provider"] == "tushare"
             owned = legacy or (item["format_version"] == FORMAT_VERSION and source_field in (item["owned_fields"] or []))
             if owned and item.get(source_field) == stock[field]:
@@ -788,8 +805,11 @@ def _plan(authority_input: ExchangeStockAuthorityInput, existing: list[dict], so
         old = before.get(key)
         # No resurrection contract exists in phase1. Direct current membership and
         # an owned-empty termination date cannot erase validated historical D.
-        if old and old["identity_status"] == "authoritative" and old["delisted_date"]:
-            if item.list_status != "D" or old["delisted_date"] != item.delisted_date:
+        prior_status = sources.get((*key, "list_status"), {}).get("value")
+        prior_termination = sources.get((*key, "delisted_date"), {}).get("value") if prior_status == "D" else None
+        known_termination = (old["delisted_date"] or prior_termination) if old else None
+        if old and old["identity_status"] == "authoritative" and (known_termination or prior_status == "D"):
+            if item.list_status != "D" or (known_termination and known_termination != item.delisted_date):
                 counts["conflict_count"] += 1
         effective = dict(old) if old else {field: (None if field in {"listed_date", "delisted_date", "authority_input_id", "authority_verified_at", "authority_provider"} else "")
                                          for field in _REFERENCE_FIELDS}
