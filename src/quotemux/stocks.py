@@ -1178,6 +1178,10 @@ class QuoteMuxStocks:
                 fact_ref_writer=None,
             )
         )
+        for item in items:
+            normalized_code = normalize_stock_code(item.code)
+            if _is_standard_stock_code(normalized_code) and normalized_code.startswith("899"):
+                raise RuntimeError(f"股票日线快照包含指数代码：trade_date={actual_trade_date} code={item.code}")
         _assert_daily_snapshot_coverage(actual_trade_date, items, request.limit, request.offset)
         if fact_ref_writer is not None:
             base_by_key = {
