@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+import hashlib
+import json
 from typing import Sequence
 
 import pandas as pd
@@ -23,6 +25,8 @@ CACHE_STALE = "stale"
 CACHE_SKIP = "skip"
 CACHE_NEVER_EXPIRE_TTL_SECONDS = -1
 CACHE_NEVER_EXPIRE_UNTIL = datetime.max
+INDEX_CATALOG_OBSERVATION_PREFIX = "indexes.catalog.observation.v1:"
+INDEX_CATALOG_OBSERVATION_SOURCE = "runtime.indexes.get_catalog"
 
 
 @dataclass(frozen=True)
@@ -95,6 +99,8 @@ class DefaultCachePolicySpec:
 
 
 def _time_field_for_capability(capability_id: str) -> str:
+    if capability_id == "indexes.catalog":
+        return "as_of_date"
     if capability_id == "futures.contracts.catalog":
         return "metadata_time"
     if capability_id == "futures.contracts.main_mapping":
@@ -175,6 +181,8 @@ def _time_field_for_capability(capability_id: str) -> str:
 
 
 def _key_fields_for_capability(capability_id: str) -> tuple[str, ...]:
+    if capability_id == "indexes.catalog":
+        return ("observation_scope", "index_code")
     if capability_id == "futures.contracts.catalog":
         return ("provider_symbol",)
     if capability_id == "futures.contracts.main_mapping":
@@ -317,6 +325,8 @@ def _key_fields_for_capability(capability_id: str) -> tuple[str, ...]:
 
 
 def _request_scope_fields_for_capability(capability_id: str) -> tuple[str, ...]:
+    if capability_id == "indexes.catalog":
+        return ("observation_scope",)
     if capability_id == "futures.contracts.catalog":
         return ("codes", "include_expired")
     if capability_id == "futures.contracts.main_mapping":
@@ -397,6 +407,8 @@ def _request_scope_fields_for_capability(capability_id: str) -> tuple[str, ...]:
 
 
 def _coverage_mode_for_capability(capability_id: str) -> str:
+    if capability_id == "indexes.catalog":
+        return "snapshot"
     if capability_id == "funds.etf.catalog":
         return "snapshot"
     if capability_id == "funds.etf.quotes.daily":
@@ -1246,6 +1258,65 @@ def _source_json(report: ContractReport) -> dict[str, object]:
     }
 
 
+def _is_index_catalog_observation_policy(policy: CachePolicy) -> bool:
+    return (
+        policy.capability_id == "indexes.catalog"
+        and policy.time_field == "as_of_date"
+        and policy.coverage_mode == "snapshot"
+        and policy.key_fields == ("observation_scope", "index_code")
+        and policy.request_scope_fields == ("observation_scope",)
+    )
+
+
+def _valid_index_catalog_observation_scope(value: object) -> bool:
+    if not isinstance(value, str) or not value.startswith(INDEX_CATALOG_OBSERVATION_PREFIX):
+        return False
+    digest = value[len(INDEX_CATALOG_OBSERVATION_PREFIX):]
+    return len(digest) == 64 and all(char in "0123456789abcdef" for char in digest)
+
+
+def _index_catalog_observation_receipt(payloads: Sequence[dict[str, object]], observation_scope: str) -> dict[str, object]:
+    """Verify one capture-owned observation without inferring provider freshness."""
+    if not _valid_index_catalog_observation_scope(observation_scope) or not payloads:
+        raise ValueError("indexes.catalog observation requires a namespace and nonempty payloads")
+    metadata = payloads[0].get("observation")
+    if not isinstance(metadata, dict):
+        raise ValueError("indexes.catalog observation metadata is missing")
+    observed_at_text = metadata.get("observed_at")
+    as_of_date = metadata.get("as_of_date")
+    try:
+        observed_at = datetime.fromisoformat(str(observed_at_text))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("indexes.catalog observation time is invalid") from exc
+    if observed_at.tzinfo is None or observed_at.utcoffset() is None or observed_at.date().isoformat() != as_of_date:
+        raise ValueError("indexes.catalog observation requires a timezone and matching as_of_date")
+    expected_metadata = {
+        "mode": "local_observation",
+        "source": INDEX_CATALOG_OBSERVATION_SOURCE,
+        "observed_at": observed_at_text,
+        "as_of_date": as_of_date,
+        "observation_scope": observation_scope,
+    }
+    codes: set[str] = set()
+    for payload in payloads:
+        code = payload.get("index_code")
+        if (
+            not isinstance(code, str) or not code or code in codes
+            or payload.get("observation") != expected_metadata
+            or payload.get("observed_at") != observed_at_text
+            or payload.get("as_of_date") != as_of_date
+            or payload.get("observation_scope") != observation_scope
+        ):
+            raise ValueError("indexes.catalog observation payloads are incoherent")
+        codes.add(code)
+    canonical_payloads = json.dumps(sorted(payloads, key=lambda payload: str(payload["index_code"])), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return {
+        **expected_metadata,
+        "row_count": len(payloads),
+        "payload_sha256": hashlib.sha256(canonical_payloads.encode("utf-8")).hexdigest(),
+    }
+
+
 class UnifiedPostgresCacheStore:
     def __init__(self) -> None:
         self.policies = CachePolicyRepository()
@@ -1259,6 +1330,8 @@ class UnifiedPostgresCacheStore:
         if policy is None or not policy.enabled or not policy.read_enabled:
             self.audit.write(capability_id, "cache_skip", "", None, None, {"reason": "policy_disabled"})
             return CacheReadResult(CACHE_SKIP, (), "", None, None, {"reason": "policy_disabled"})
+        if _is_index_catalog_observation_policy(policy):
+            return self._read_index_catalog_observation(policy, request_identity)
         scopes = _request_scopes(policy, request_identity)
         now = datetime.now()
         full_coverages: list[tuple[CacheScope, CacheCoverage]] = []
@@ -1293,6 +1366,41 @@ class UnifiedPostgresCacheStore:
         status = CACHE_STALE if stale_count else CACHE_MISS
         return CacheReadResult(status, (), scope_identity, first_scope.time_start, first_scope.time_end, {"stale_count": stale_count})
 
+    def _read_index_catalog_observation(self, policy: CachePolicy, request_identity: dict[str, object]) -> CacheReadResult:
+        observation_scope = request_identity.get("observation_scope", "")
+        if not _valid_index_catalog_observation_scope(observation_scope):
+            return CacheReadResult(CACHE_SKIP, (), "", None, None, {"reason": "observation_scope_required"})
+        scope_identity = build_scope_identity(request_identity, policy.request_scope_fields)
+        coverages = self.coverage.find_for_scope(policy.capability_id, scope_identity)
+        fresh = [coverage for coverage in coverages if _is_fresh(policy, coverage.fresh_until, datetime.now())]
+        if not fresh:
+            return CacheReadResult(CACHE_STALE if coverages else CACHE_MISS, (), scope_identity, None, None, {"stale_count": len(coverages)})
+        # This contract owns dated directory observations.  Other snapshot
+        # capabilities retain their existing history-reading behavior.
+        coverage = max(fresh, key=lambda item: (item.time_start, item.time_end))
+        scope = CacheScope(scope_identity, {"observation_scope": observation_scope}, coverage.time_start, coverage.time_end)
+        payloads = self.rows.read(policy.capability_id, coverage.time_start, coverage.time_end, _policy_ignores_ttl(policy), _scope_identity_prefix(policy, scope))
+        try:
+            stored_receipt = coverage.source_json.get("observation")
+            if not isinstance(stored_receipt, dict) or not stored_receipt.get("observed_at"):
+                raise ValueError("indexes.catalog observation coverage metadata is missing")
+            # Several observations can share the same calendar date.  Retained
+            # rows from an earlier observation must not join the selected set.
+            payloads = tuple(payload for payload in payloads if payload.get("observed_at") == stored_receipt["observed_at"])
+            receipt = _index_catalog_observation_receipt(payloads, str(observation_scope))
+            observed_day = _datetime_from_date_text(str(receipt["as_of_date"]))
+            if (
+                coverage.scope_identity != scope_identity
+                or coverage.time_start != observed_day or coverage.time_end != observed_day
+                or coverage.row_count != len(payloads)
+                or coverage.source_json.get("observation") != receipt
+            ):
+                raise ValueError("indexes.catalog observation coverage is incoherent")
+        except (TypeError, ValueError) as exc:
+            return CacheReadResult(CACHE_PARTIAL_HIT, (), scope_identity, coverage.time_start, coverage.time_end, {"reason": "invalid_observation", "error": str(exc)})
+        detail = {"row_count": len(payloads), "observation": receipt, "fresh_until": coverage.fresh_until.isoformat()}
+        return CacheReadResult(CACHE_HIT, tuple(payloads), scope_identity, coverage.time_start, coverage.time_end, detail)
+
     def _read_covered_payloads(self, policy: CachePolicy, capability_id: str, coverages: Sequence[tuple[CacheScope, CacheCoverage]]) -> tuple[dict[str, object], ...]:
         payloads: list[dict[str, object]] = []
         seen: set[str] = set()
@@ -1322,12 +1430,32 @@ class UnifiedPostgresCacheStore:
         source_json = _source_json(report)
         payloads = [_serialize_value(item) for item in items]
         typed_payloads = [payload for payload in payloads if isinstance(payload, dict)]
+        if _is_index_catalog_observation_policy(policy):
+            if not policy.enabled:
+                return CacheWriteResult(CACHE_SKIP, 0, 0)
+            receipt = _index_catalog_observation_receipt(typed_payloads, str(request_identity.get("observation_scope", "")))
+            if request_identity.get("as_of_date") != receipt["as_of_date"]:
+                raise ValueError("indexes.catalog observation request date must match its payloads")
+            source_json["observation"] = receipt
         rows = [
             (build_time_key(payload, policy.time_field), build_identity_value(payload, policy.key_fields), payload, source_json, fresh_until)
             for payload in typed_payloads
         ]
         rows_ok = self.rows.upsert_many(capability_id, rows)
-        scopes = _request_scopes(policy, request_identity)
+        if _is_index_catalog_observation_policy(policy):
+            if not rows_ok:
+                return CacheWriteResult(CACHE_SKIP, len(rows), 0)
+            # The observation date belongs to capture; never substitute the
+            # reader's current day or the provider's optional business date.
+            observed_day = build_time_key(typed_payloads[0], policy.time_field)
+            scopes = (CacheScope(
+                build_scope_identity(request_identity, policy.request_scope_fields),
+                {"observation_scope": request_identity["observation_scope"]},
+                observed_day,
+                observed_day,
+            ),)
+        else:
+            scopes = _request_scopes(policy, request_identity)
         coverages = _build_actual_coverage_rows(policy, scopes, typed_payloads, fresh_until, source_json)
         coverage_ok = self.coverage.upsert_many(capability_id, coverages)
         status = "write" if rows_ok and coverage_ok else CACHE_SKIP

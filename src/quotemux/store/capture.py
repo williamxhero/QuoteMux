@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import psycopg
+from platform_models import IndexCatalogItem
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -29,10 +30,11 @@ from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
 from quotemux.store.planner import CacheMissingPlanner, CacheMissingRange
 from quotemux.store.default_update_policy import get_capability_update_policy_default
-from quotemux.store.postgres import _ensure_schema, _field_values, _is_fresh, _serialize_value as _serialize_cache_payload, _time_range_from_request, build_scope_identity, get_postgres_cache_store
+from quotemux.store.postgres import INDEX_CATALOG_OBSERVATION_PREFIX, INDEX_CATALOG_OBSERVATION_SOURCE, _ensure_schema, _field_values, _index_catalog_observation_receipt, _is_fresh, _is_index_catalog_observation_policy, _serialize_value as _serialize_cache_payload, _time_range_from_request, build_scope_identity, get_postgres_cache_store
 from quotemux.store.runtime import observe_snapshot_store_receipt, store_result
 from quotemux.store.capture_gaps import CaptureGap, CaptureGapRepository
 from quotemux.source_packages.registry import get_default_source_package_registry
+from quotemux.strict_read import reject_in_strict_public_read
 
 
 CAPTURE_RUNNING = "running"
@@ -2745,6 +2747,8 @@ class QuoteMuxCaptureJob:
         return _CaptureBatchResult(complete_items, write_count, (issue,))
 
     def _run_runtime_request(self, request: CaptureRequest):
+        if request.capability_id == "indexes.catalog":
+            return self._run_index_catalog_observation(request)
         if request.capability_id == "stocks.quotes.daily":
             return self._runtime.stocks.get_quotes_with_report(StockQuotesRequest(**request.request_identity))
         if request.capability_id == "stocks.quotes.daily_snapshot":
@@ -2813,6 +2817,52 @@ class QuoteMuxCaptureJob:
             write_result = store_result(request.capability_id, request.request_identity, normalized_items, ContractReport(contract_name=request.capability_id))
             return normalized_items, _CaptureRuntimeReport(request.capability_id, write_result.coverage_count)
         raise ValueError(f"未支持 capture capability: {request.capability_id}")
+
+    def _run_index_catalog_observation(self, request: CaptureRequest):
+        policy = self._cache_store.get_policy(request.capability_id)
+        if policy is None or not _is_index_catalog_observation_policy(policy) or not (policy.enabled and policy.read_enabled and policy.write_enabled):
+            raise RuntimeError("indexes.catalog observation policy is disabled or incompatible")
+        canonical_request = json.dumps(_serialize_cache_payload(request.request_identity), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        observation_scope = INDEX_CATALOG_OBSERVATION_PREFIX + hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
+        cache_identity = {"observation_scope": observation_scope}
+        cached = self._cache_store.read(request.capability_id, cache_identity)
+        if cached.hit:
+            try:
+                receipt = _index_catalog_observation_receipt(cached.items, observation_scope)
+                if cached.detail.get("observation") != receipt or not cached.detail.get("fresh_until"):
+                    raise ValueError("observation coverage metadata is missing or mismatched")
+                datetime.fromisoformat(str(cached.detail["fresh_until"]))
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError("indexes.catalog observation cache evidence is invalid") from exc
+            evidence = {**receipt, "mode": "cache_receipt_reused", "fresh_until": cached.detail["fresh_until"], "store_write_count": 0}
+            return [IndexCatalogItem(**payload) for payload in cached.items], _CaptureRuntimeReport(request.capability_id, 0, evidence)
+        if cached.status not in {"miss", "stale"}:
+            raise RuntimeError("indexes.catalog observation requires a complete coherent cache read")
+        reject_in_strict_public_read("cache_write:indexes.catalog")
+        # get_catalog may read ref.index or invoke its established provider/fact
+        # path.  Capture records only that this runtime result was observed.
+        items = self._normalize_runtime_items(self._runtime.indexes.get_catalog(**request.request_identity))
+        if not items:
+            raise RuntimeError("indexes.catalog observation returned no catalog items")
+        observed_at = self._now_provider()
+        if observed_at.tzinfo is None:
+            observed_at = observed_at.astimezone()
+        metadata = {
+            "mode": "local_observation",
+            "source": INDEX_CATALOG_OBSERVATION_SOURCE,
+            "observed_at": observed_at.isoformat(),
+            "as_of_date": observed_at.date().isoformat(),
+            "observation_scope": observation_scope,
+        }
+        payloads = [
+            {**_serialize_cache_payload(item), "as_of_date": metadata["as_of_date"], "observed_at": metadata["observed_at"], "observation_scope": observation_scope, "observation": metadata}
+            for item in items
+        ]
+        receipt = _index_catalog_observation_receipt(payloads, observation_scope)
+        write_result = self._cache_store.write(request.capability_id, {**cache_identity, "as_of_date": metadata["as_of_date"]}, payloads, ContractReport(contract_name=request.capability_id))
+        if write_result.status != "write" or write_result.coverage_count != 1 or write_result.row_count != len(payloads):
+            raise RuntimeError("indexes.catalog observation snapshot write failed")
+        return items, _CaptureRuntimeReport(request.capability_id, write_result.coverage_count, {**receipt, "store_write_count": write_result.coverage_count})
 
     def _store_local_concept_observation(self, request: CaptureRequest, items: list[object]):
         if not items:
