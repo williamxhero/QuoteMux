@@ -75,6 +75,49 @@ def _shape(value: object, fields: set[str], label: str) -> dict:
     return value
 
 
+def _document_sources(value: object, *, compact: bool = False) -> None:
+    _need(type(value) is dict and len(value) == 2
+          and all(type(key) is str and key.strip() for key in value),
+          "exactly two named document sources required")
+    locator = set() if compact else {"path"}
+    fields = {"bytes", "pdf_metadata", "pdf_page_count", "retrieval_evidence",
+              "retrieval_started_at_utc", "retrieval_finished_at_utc",
+              "saved_transport_receipt", "sha256", "source_url"}
+    hashes = []
+    for descriptor in value.values():
+        document = _shape(descriptor, fields | locator, "document source")
+        transport = _shape(document["saved_transport_receipt"], {"bytes", "sha256"} | locator,
+                           "document saved transport receipt")
+        for record in (document, transport):
+            _digest(record["sha256"])
+            _need(type(record["bytes"]) is int and record["bytes"] > 0,
+                  "invalid document byte count")
+            if not compact:
+                _need(type(record["path"]) is str and record["path"].strip(),
+                      "invalid documentary path")
+        _need(type(document["pdf_page_count"]) is int and document["pdf_page_count"] > 0,
+              "invalid document page count")
+        metadata = document["pdf_metadata"]
+        _need(type(metadata) is dict
+              and all(type(k) is str and k.strip() and type(v) is str for k, v in metadata.items()),
+              "invalid document descriptive PDF metadata")
+        _need(all(type(document[k]) is str and document[k].strip()
+                  for k in ("retrieval_evidence", "source_url")),
+              "invalid document descriptive metadata")
+        clocks = []
+        for field in ("retrieval_started_at_utc", "retrieval_finished_at_utc"):
+            try:
+                parsed = datetime.fromisoformat(document[field]) if type(document[field]) is str else None
+            except ValueError:
+                parsed = None
+            _need(parsed is not None and parsed.tzinfo is not None and parsed.utcoffset() is not None,
+                  "invalid aware original document retrieval clock")
+            clocks.append(parsed)
+        _need(clocks[0] <= clocks[1], "reversed original document retrieval interval")
+        hashes.append(document["sha256"])
+    _need(len(set(hashes)) == 2, "duplicate document source hashes")
+
+
 def _no_approval(value: object) -> None:
     if isinstance(value, dict):
         _need(not any(k in {"accepted", "approved", "root_review_approved", "bounded_root_review", "root_review_scope"}
@@ -167,6 +210,7 @@ def load_derived_shse_stock_authority_input(payload: object, *, required_members
     for child in (official, bridge):
         _digest(child["file_sha256"])
     _need(type(bridge["claim_ids"]) is list and bool(bridge["claim_ids"]) and all(type(v) is str for v in bridge["claim_ids"]) and type(bridge["document_sources"]) is dict, "invalid bridge references")
+    _document_sources(bridge["document_sources"])
     items = body["items"]
     _need(type(items) is list and bool(items), "empty derived contribution")
     keys, anchors = [], []
@@ -356,7 +400,7 @@ def _verify_frozen(cursor: Any, value: DerivedShseStockAuthorityInput, *, requir
     return True
 
 
-def _load_current(cursor: Any, value: DerivedShseStockAuthorityInput, parent_items: dict) -> tuple[list[dict], dict]:
+def _load_current(cursor: Any, value: DerivedShseStockAuthorityInput) -> tuple[list[dict], dict]:
     cursor.execute("select " + ",".join(_REFERENCE) + " from ref.stock where market='SHSE' order by market,code")
     rows = [_stock(row) for row in cursor.fetchall()]
     ids = sorted({row["authority_input_id"] for row in rows if row["authority_input_id"]})
@@ -418,8 +462,8 @@ def _load_current(cursor: Any, value: DerivedShseStockAuthorityInput, parent_ite
 def freeze_derived_shse_stock_authority_input(cursor: Any, authority_input: DerivedShseStockAuthorityInput, *, required_membership_fresh_through: date | str) -> DerivedShseStockAuthorityInput:
     _cursor(cursor, write=True)
     value = load_derived_shse_stock_authority_input(authority_input.to_payload(), required_membership_fresh_through=required_membership_fresh_through)
-    parent_items = _authenticate_historical_parent(cursor, value)
-    rows, sources = _load_current(cursor, value, parent_items)
+    _authenticate_historical_parent(cursor, value)
+    rows, sources = _load_current(cursor, value)
     plan_derived_shse_stock_authority_input(value, rows, field_sources=sources)
     if _verify_frozen(cursor, value, required=False):
         return value
@@ -486,6 +530,8 @@ def validate_derived_shse_host_receipt(receipt: object, *, authority_input: Deri
     expected_source = {"content_sha256": authority_input.content_sha256, "input_id": authority_input.input_id, "bundle_sha256": authority_input.bundle_sha256, "item_set_sha256": items_hash, "source_refreshed_at_as_recorded": value["source_refreshed_at"], "source_refreshed_at_utc": authority_input.source_refreshed_at_utc.isoformat(), "fresh_through": authority_input.fresh_through.isoformat(), "membership_fresh_through": authority_input.membership_fresh_through.isoformat()}
     _need(r["source_identity"] == expected_source, "receipt source identity mismatch")
     lineage = _shape(r["lineage"], {"historical_parent", "official_membership_child", "issuer_event_bridge_child", "controlled_artifact_set_sha256", "bounded_external_review_pin"}, "receipt lineage")
+    bridge = _shape(lineage["issuer_event_bridge_child"], {"claim_ids", "content_sha256", "document_sources", "evidence_kind", "file_sha256", "input_id", "provider", "source_observation_kind"}, "receipt issuer event bridge")
+    _document_sources(bridge["document_sources"], compact=True)
     historical = _without_locators(value["children"]["accepted_parent"])
     historical["source_refreshed_at_as_recorded"] = historical["source_refreshed_at_utc"]
     official = _without_locators(value["children"]["official_membership"])
@@ -507,12 +553,14 @@ def reconcile_derived_shse_stock_authority_input(cursor: Any, authority_input: D
     _need(type(apply) is bool and type(run_key) is str, "invalid derived reconcile controls")
     _cursor(cursor, write=apply)
     value = load_derived_shse_stock_authority_input(authority_input.to_payload(), required_membership_fresh_through=required_membership_fresh_through)
-    parent_items = _authenticate_historical_parent(cursor, value)
-    rows, sources = _load_current(cursor, value, parent_items)
-    plan = plan_derived_shse_stock_authority_input(value, rows, field_sources=sources)
     actual_key = run_key.strip() or "derived-shse:" + value.input_id
     cursor.execute("select * from audit.stock_reference_reconciliation where run_key=%s", (actual_key,))
     prior = cursor.fetchone()
+    if prior is not None and not apply:
+        _cursor(cursor, write=True)
+    _authenticate_historical_parent(cursor, value)
+    rows, sources = _load_current(cursor, value)
+    plan = plan_derived_shse_stock_authority_input(value, rows, field_sources=sources)
     if prior is not None:
         _verify_frozen(cursor, value, required=True)
         _need(prior["input_id"] == value.input_id and prior["input_sha256"] == value.content_sha256 and prior["provider"] == PROVIDER and prior["format_version"] == FORMAT_VERSION and prior["contract_version"] == CONTRACT_VERSION and prior["scope"] == SCOPE and _hash(prior["details"]) == prior["audit_content_sha256"], "derived run-key/immutable receipt conflict")
