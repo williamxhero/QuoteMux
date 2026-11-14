@@ -2950,6 +2950,7 @@ class QuoteMuxCaptureJob:
             "futures.quotes.main_continuous.1m",
             "stocks.quotes.daily",
             "stocks.quotes.intraday",
+            "indexes.quotes.daily",
             "indexes.members",
             "concepts.quotes.daily",
             "boards.quotes.daily",
