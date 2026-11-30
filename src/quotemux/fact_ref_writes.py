@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from itertools import chain
 
 from pydantic import BaseModel
 
@@ -436,42 +437,41 @@ def _repair_stock_daily_metrics(codes: Sequence[str]) -> bool:
     return execute_sql(_STOCK_DAILY_METRICS_REPAIR_SQL, (list(codes),))
 
 
-def _complete_stock_1m_items(items: Sequence[StockQuoteItem]) -> list[StockQuoteItem]:
+def _complete_stock_1m_days(items: Sequence[StockQuoteItem]) -> dict[tuple[str, str], dict[str, StockQuoteItem]]:
     expected_times = set(EXPECTED_INTRADAY_BAR_TIMES["1m"])
     grouped: dict[tuple[str, str], dict[str, StockQuoteItem]] = {}
     for item in items:
         if item.freq != "1m" or None in (item.open, item.high, item.low, item.close, item.amount):
             continue
-        code = normalize_stock_code(item.code).zfill(6)
+        code = normalize_stock_code(item.code)
         trade_time = format_datetime_value(item.trade_time, "1m")
         if code == "" or len(trade_time) < 19:
             continue
         bar_time = trade_time[11:19]
         if bar_time not in expected_times:
             continue
-        grouped.setdefault((code, trade_time[:10]), {})[bar_time] = item
+        grouped.setdefault((code.zfill(6), trade_time[:10]), {})[bar_time] = item
 
-    complete_items: list[StockQuoteItem] = []
-    for key in sorted(grouped):
-        day_items = grouped[key]
-        if set(day_items) != expected_times:
-            continue
-        # 事实表只接收完整交易日，避免 provider 短暂失败留下分钟碎片。
-        complete_items.extend(day_items[bar_time] for bar_time in EXPECTED_INTRADAY_BAR_TIMES["1m"])
-    return complete_items
+    # Every key admitted above is on the grid; a full key count means a full day.
+    return {key: day for key, day in grouped.items() if len(day) == len(expected_times)}
 
 
-def _upsert_stock_intraday(items: Sequence[StockQuoteItem]) -> bool:
+def write_stock_intraday(items: Sequence[StockQuoteItem]) -> set[tuple[str, str]] | None:
+    """Return written 1m (code, date) keys, or None if any write step failed."""
+    reject_in_strict_public_read("fact_write:stocks.quotes.intraday")
+    complete_days = _complete_stock_1m_days(items)
     params_1m: list[tuple[object, ...]] = []
     params_30m: list[tuple[object, ...]] = []
-    writable_items = _complete_stock_1m_items(items) + [item for item in items if item.freq == "30m"]
+    writable_items = chain(
+        (complete_days[key][bar_time] for key in sorted(complete_days) for bar_time in EXPECTED_INTRADAY_BAR_TIMES["1m"]),
+        (item for item in items if item.freq == "30m"),
+    )
     for item in writable_items:
-        if item.freq not in {"1m", "30m"}:
-            continue
-        code = normalize_stock_code(item.code).zfill(6)
+        code = normalize_stock_code(item.code)
         trade_time = format_datetime_value(item.trade_time, item.freq)
         if code == "" or trade_time == "":
             continue
+        code = code.zfill(6)
         open_price, high_price, low_price, close_price = item.open, item.high, item.low, item.close
         if open_price is not None and high_price is not None and low_price is not None and close_price is not None:
             open_price, high_price, low_price, close_price = _normalized_ohlc(
@@ -521,26 +521,29 @@ def _upsert_stock_intraday(items: Sequence[StockQuoteItem]) -> bool:
         fact_table="stock_bar_30m",
         bar_time_index=2,
     ):
-        return False
-    if not params_1m:
-        return True
-    if not _refresh_stock_1m_daily_coverage(params_1m):
-        return False
-    bar_times = [str(params[2]) for params in params_1m]
-    return execute_many(
-        """
-        insert into audit.stock_bar_1m_write_event
-          (source_semantics, min_bar_time, max_bar_time, row_count)
-        values (%s, %s::timestamp, %s::timestamp, %s)
-        """,
-        [("quotemux.fact_ref_writer.complete_standard_grid", min(bar_times), max(bar_times), len(params_1m))],
-    )
+        return None
+    if params_1m:
+        if not _refresh_stock_1m_daily_coverage(complete_days):
+            return None
+        bar_times = [str(params[2]) for params in params_1m]
+        if not execute_many(
+            """
+            insert into audit.stock_bar_1m_write_event
+              (source_semantics, min_bar_time, max_bar_time, row_count)
+            values (%s, %s::timestamp, %s::timestamp, %s)
+            """,
+            [("quotemux.fact_ref_writer.complete_standard_grid", min(bar_times), max(bar_times), len(params_1m))],
+        ):
+            return None
+    return set(complete_days)
 
 
-def _refresh_stock_1m_daily_coverage(params_1m: Sequence[tuple[object, ...]]) -> bool:
-    affected = sorted({(str(params[0]), str(params[1]), str(params[2])[:10]) for params in params_1m})
-    if not affected:
-        return True
+def _upsert_stock_intraday(items: Sequence[StockQuoteItem]) -> bool:
+    return write_stock_intraday(items) is not None
+
+
+def _refresh_stock_1m_daily_coverage(days: Iterable[tuple[str, str]]) -> bool:
+    affected = sorted((_stock_market(code), code, trade_date) for code, trade_date in days)
     markets = [market for market, _code, _trade_date in affected]
     codes = [code for _market, code, _trade_date in affected]
     trade_dates = [trade_date for _market, _code, trade_date in affected]
@@ -1306,9 +1309,10 @@ def _upsert_etf_daily(items: Sequence[EtfDailyQuoteItem]) -> bool:
 
 
 def get_fact_ref_writer(capability_id: str) -> Callable[[list[BaseModel]], bool] | None:
+    if capability_id == "stocks.quotes.intraday":
+        return _upsert_stock_intraday
     writers: dict[str, Callable[[Sequence[object]], bool]] = {
         "stocks.quotes.daily": _upsert_stock_daily,
-        "stocks.quotes.intraday": _upsert_stock_intraday,
         "stocks.quotes.daily_snapshot": _upsert_stock_daily,
         "stocks.factors.adj": _upsert_stock_adj_factors,
         "stocks.indicators.money_flow.snapshot": _upsert_stock_money_flow_snapshot,

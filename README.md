@@ -18,3 +18,9 @@
 ## 安装
 
 请使用 AI 安装并跑通本项目（通过 [MarketHub](https://github.com/williamxhero/MarketHub) 仓库安装），提示词示例：“阅读 https://github.com/williamxhero/MarketHub/AIREADME.md 并在本机 D:\MarketHub\ 目录中安装这个项目”
+
+## 股票分钟补数
+
+`stocks.quotes.intraday` 的补数结果中，`row_count` 是候选行情条数，不是写入证明。`coverage_count` 只计写入流程成功的完整交易日的分钟条数；缺口按证券和交易日分别关闭。同批部分写入时，只关闭已写入的证券／交易日，整批返回 `partial`；有行情却零写入时返回 `failed`。
+
+分钟补数不会复用旧版的成功回执。升级不会自动复核或重开旧缺口；历史结果仍须与同版事实及覆盖记录对账。
