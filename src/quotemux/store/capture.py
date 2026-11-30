@@ -2711,12 +2711,10 @@ class QuoteMuxCaptureJob:
 
     def _run_intraday_capture_batch(self, request: CaptureRequest) -> _CaptureBatchResult:
         result, report = self._runtime.stocks.get_quotes_query_result_with_report(
-            StockQuotesRequest(**request.request_identity),
+            StockQuotesRequest(**{**request.request_identity, "meta_detail": "full"}),
             write_fact_ref=False,
         )
-        incomplete_codes = {summary.code for summary in result.meta.codes if not summary.complete}
-        complete_items = tuple(item for item in result.items if item.code not in incomplete_codes)
-        written_days = write_stock_intraday(complete_items) if complete_items else set()
+        written_days = write_stock_intraday(result.items) if result.items else set()
         bars_per_day = len(EXPECTED_INTRADAY_BAR_TIMES["1m"])
         written_dates: dict[str, list[str]] = {}
         for code, day in written_days or ():
@@ -2728,51 +2726,54 @@ class QuoteMuxCaptureJob:
         provider_results = report.to_dict()
         provider_success_count = sum(int(item.get("success_count", 0) or 0) for item in report.package_reports())
         system_failed = report.source_error_count > 0 and provider_success_count == 0 and sum(report.source_hit_counts.values()) == 0
-        issues: list[str] = []
-        rejected_codes: list[str] = []
+        unverified = [summary for summary in result.meta.codes if not summary.complete or (
+            len(written_dates.get(summary.code.zfill(6), ())) * bars_per_day < summary.expected_bar_count
+        )]
         for summary in result.meta.codes:
-            if summary.complete:
-                code = normalize_stock_code(summary.code).zfill(6)
-                code_dates = written_dates.get(code, ())
-                if summary.expected_bar_count > 0:
-                    for day in sorted(code_dates):
-                        self._gaps.resolve(request.capability_id, summary.code, day, bars_per_day)
-                if len(code_dates) * bars_per_day < summary.expected_bar_count:
-                    rejected_codes.append(summary.code)
+            for day in sorted(written_dates.get(summary.code.zfill(6), ())):
+                self._gaps.resolve(request.capability_id, summary.code, day, bars_per_day)
+        if not unverified:
+            return _CaptureBatchResult(tuple(result.items), write_count)
+
+        codes = {summary.code.zfill(6) for summary in unverified}
+        observed: dict[str, set[str]] = {}
+        for item in result.items:
+            code = normalize_stock_code(item.code)
+            if not code or code.zfill(6) not in codes:
                 continue
-            if trade_date == "":
+            day = format_datetime_value(item.trade_time, "1m")[:10]
+            if day:
+                observed.setdefault(code.zfill(6), set()).add(day)
+        for summary in unverified:
+            code = summary.code.zfill(6)
+            missing_by_day: dict[str, int] = {}
+            for missing in summary.missing_trade_times:
+                day = missing[:10]
+                missing_by_day[day] = missing_by_day.get(day, 0) + 1
+            days = set(summary.missing_trade_dates) | missing_by_day.keys() | observed.get(code, set())
+            if not days and trade_date:
+                days.add(trade_date)
+            if not days and summary.expected_bar_count > 0:
                 raise RuntimeError(f"股票 1m 缺口缺少交易日: code={summary.code}")
-            self._gaps.record_incomplete(
-                request.capability_id,
-                summary.code,
-                trade_date,
-                summary.expected_bar_count,
-                summary.actual_bar_count,
-                provider_results,
-                system_failed,
-                "所有 provider 调用失败" if system_failed else "所有可用 provider 均未返回完整 240 根分钟线",
-            )
-        if incomplete_codes:
-            sample_codes = ",".join(sorted(incomplete_codes)[:10])
-            issues.append(f"股票 1m 分钟线覆盖不完整: incomplete_codes={len(incomplete_codes)} sample={sample_codes}")
-        if rejected_codes:
-            rejected = {normalize_stock_code(code).zfill(6): code for code in rejected_codes}
-            unwritten_days = {
-                (code, day)
-                for item in complete_items
-                if (code := normalize_stock_code(item.code).zfill(6)) in rejected
-                and (day := format_datetime_value(item.trade_time, "1m")[:10])
-                and (written_days is None or (code, day) not in written_days)
-            }
-            for code, day in sorted(unwritten_days):
+            for day in sorted(days.difference(written_dates.get(code, ()))):
+                missing_count = missing_by_day.get(day)
+                if missing_count is None and summary.expected_bar_count == bars_per_day and not summary.complete:
+                    missing_count = bars_per_day - summary.actual_bar_count
+                actual_count = bars_per_day - missing_count if missing_count is not None else 0
+                if written_days is None or system_failed:
+                    error = "股票 1m 写入失败" if written_days is None else "所有 provider 调用失败"
+                    actual_count = 0
+                elif missing_count is not None or not summary.complete:
+                    error = f"所有可用 provider 均未返回完整 {bars_per_day} 根分钟线"
+                else:
+                    error = "股票 1m 整日未通过事实写入条件"
                 self._gaps.record_incomplete(
-                    request.capability_id, rejected[code], day, bars_per_day, 0, provider_results,
-                    written_days is None,
-                    "股票 1m 写入失败" if written_days is None else "股票 1m 整日未通过事实写入条件",
+                    request.capability_id, summary.code, day, bars_per_day, actual_count, provider_results,
+                    written_days is None or system_failed, error,
                 )
-            sample_codes = ",".join(rejected_codes[:10])
-            issues.append(f"股票 1m 完整行情未写入: rejected_codes={len(rejected_codes)} sample={sample_codes}")
-        return _CaptureBatchResult(complete_items, write_count, tuple(issues))
+        sample_codes = ",".join(summary.code for summary in unverified[:10])
+        issue = f"股票 1m 覆盖不完整或未写入: incomplete_codes={len(unverified)} sample={sample_codes}"
+        return _CaptureBatchResult(tuple(result.items), write_count, (issue,))
 
     def _run_runtime_request(self, request: CaptureRequest):
         if request.capability_id == "indexes.catalog":

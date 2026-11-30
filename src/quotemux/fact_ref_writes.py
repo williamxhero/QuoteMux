@@ -440,8 +440,9 @@ def _repair_stock_daily_metrics(codes: Sequence[str]) -> bool:
 def _complete_stock_1m_days(items: Sequence[StockQuoteItem]) -> dict[tuple[str, str], dict[str, StockQuoteItem]]:
     expected_times = set(EXPECTED_INTRADAY_BAR_TIMES["1m"])
     grouped: dict[tuple[str, str], dict[str, StockQuoteItem]] = {}
+    invalid_days: set[tuple[str, str]] = set()
     for item in items:
-        if item.freq != "1m" or None in (item.open, item.high, item.low, item.close, item.amount):
+        if item.freq != "1m":
             continue
         code = normalize_stock_code(item.code)
         trade_time = format_datetime_value(item.trade_time, "1m")
@@ -450,10 +451,14 @@ def _complete_stock_1m_days(items: Sequence[StockQuoteItem]) -> dict[tuple[str, 
         bar_time = trade_time[11:19]
         if bar_time not in expected_times:
             continue
-        grouped.setdefault((code.zfill(6), trade_time[:10]), {})[bar_time] = item
+        key = (code.zfill(6), trade_time[:10])
+        if None in (item.open, item.high, item.low, item.close, item.amount):
+            invalid_days.add(key)
+            continue
+        grouped.setdefault(key, {})[bar_time] = item
 
     # Every key admitted above is on the grid; a full key count means a full day.
-    return {key: day for key, day in grouped.items() if len(day) == len(expected_times)}
+    return {key: day for key, day in grouped.items() if key not in invalid_days and len(day) == len(expected_times)}
 
 
 def write_stock_intraday(items: Sequence[StockQuoteItem]) -> set[tuple[str, str]] | None:
