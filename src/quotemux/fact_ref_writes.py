@@ -462,8 +462,14 @@ def _complete_stock_1m_days(items: Sequence[StockQuoteItem]) -> dict[tuple[str, 
     return {key: day for key, day in grouped.items() if key not in invalid_days and len(day) == len(expected_times)}
 
 
+class StockIntradayCommitUnknown(RuntimeError):
+    def __init__(self, xid: str):
+        self.xid = xid
+        super().__init__(f"stock intraday commit outcome unknown: xid={xid}")
+
+
 def write_stock_intraday(items: Sequence[StockQuoteItem]) -> set[tuple[str, str]] | None:
-    """Return written 1m (code, date) keys, or None if any write step failed."""
+    """Return confirmed 1m keys or None on failure; raise when commit is unknown."""
     reject_in_strict_public_read("fact_write:stocks.quotes.intraday")
     complete_days = _complete_stock_1m_days(items)
     params_1m: list[tuple[object, ...]] = []
@@ -573,7 +579,7 @@ def write_stock_intraday(items: Sequence[StockQuoteItem]) -> set[tuple[str, str]
         if status == "committed":
             committed = True
         elif status != "aborted":
-            print(f"stock intraday commit outcome unknown: xid={commit_xid} status={status}")
+            raise StockIntradayCommitUnknown(commit_xid)
     return set(complete_days) if committed else None
 
 

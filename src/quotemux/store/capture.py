@@ -24,7 +24,7 @@ from quotemux.infra.db.reference_reads import load_concept_catalog_frame, load_d
 from quotemux.capabilities import get_capability_config_root, is_independently_configurable_capability_id
 from quotemux.capabilities.inventory import list_capability_ids
 from quotemux.concepts import QuoteMuxConcepts
-from quotemux.fact_ref_writes import get_fact_ref_writer, write_stock_intraday
+from quotemux.fact_ref_writes import StockIntradayCommitUnknown, get_fact_ref_writer, write_stock_intraday
 from quotemux.reports import ContractReport
 from quotemux.requests.indexes import IndexMembersRequest, IndexQuotesRequest
 from quotemux.requests.markets import TradingCalendarRequest
@@ -2559,6 +2559,14 @@ class QuoteMuxCaptureJob:
                     publication = batch_result.publication
                 for issue in batch_result.partial_issues:
                     partial_batches.append({"request_identity": request.request_identity, "error": issue})
+            except StockIntradayCommitUnknown as exc:
+                failed_batches.append({
+                    "request_identity": request.request_identity,
+                    "error": str(exc), "code": "STOCK_INTRADAY_COMMIT_UNKNOWN", "xid": exc.xid,
+                })
+                if on_progress is not None:
+                    on_progress(completed, row_count, coverage_count, len(partial_batches), len(failed_batches))
+                break
             except Exception as exc:
                 if request.capability_id == "stocks.quotes.intraday":
                     trade_date = format_date_value(request.request_identity.get("start_date", request.request_identity.get("trade_date", "")))
