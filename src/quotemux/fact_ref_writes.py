@@ -8,9 +8,9 @@ from pydantic import BaseModel
 from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, stock_market_name
-from quotemux.infra.db.client import _acquire_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
+from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
-from quotemux.infra.provider_runtime.core import call_provider_api
+from quotemux.infra.provider_runtime.core import call_provider_api_once
 from quotemux.stock_reference_authority import ensure_stock_reference_authority_schema
 from quotemux.strict_read import reject_in_strict_public_read
 
@@ -520,8 +520,13 @@ def write_stock_intraday(items: Sequence[StockQuoteItem]) -> set[tuple[str, str]
     if not is_db_available():
         return None
 
-    def persist() -> bool:
+    commit_xid: str | None = None
+    committed = False
+
+    def persist() -> None:
+        nonlocal commit_xid, committed
         connection = _acquire_connection()
+        discard = False
         try:
             with connection.cursor() as cursor:
                 write_journaled_fact_batch(cursor, query_1m, params_1m, "stock_bar_1m", 2)
@@ -539,23 +544,37 @@ def write_stock_intraday(items: Sequence[StockQuoteItem]) -> set[tuple[str, str]
                         """,
                         ("quotemux.fact_ref_writer.complete_standard_grid", min(bar_times), max(bar_times), len(params_1m)),
                     )
+                commit_xid = cursor.execute("select pg_current_xact_id()::text as xid").fetchone()["xid"]
             connection.commit()
-            return True
-        except BaseException as exc:
-            connection.rollback()
-            if not isinstance(exc, Exception):
-                raise
-            # Do not replay an entire transaction after an unconfirmed commit.
-            print(f"stock intraday transaction failed: {exc}")
-            return False
+            committed = True
+        except BaseException:
+            # A failed COMMIT acknowledgement cannot establish that it rolled back.
+            discard = commit_xid is not None
+            try:
+                connection.rollback()
+            except Exception as exc:
+                discard = True
+                print(f"stock intraday rollback failed: {exc}")
+            raise
         finally:
-            _release_connection(connection)
+            if discard:
+                _drop_connection(connection)
+            else:
+                _release_connection(connection)
 
     try:
-        return set(complete_days) if call_provider_api("store_db", "write_stock_intraday", persist) else None
+        call_provider_api_once("store_db", "write_stock_intraday", persist)
     except Exception as exc:
-        print(f"stock intraday store unavailable: {exc}")
-        return None
+        print(f"stock intraday transaction or connection cleanup failed: {exc}")
+    if not committed and commit_xid is not None:
+        # Read the exact transaction, not the rows that a different batch could have written.
+        outcome = query_dataframe("select pg_xact_status(%s::xid8) as status", (commit_xid,))
+        status = outcome.iloc[0]["status"] if not outcome.empty else None
+        if status == "committed":
+            committed = True
+        elif status != "aborted":
+            print(f"stock intraday commit outcome unknown: xid={commit_xid} status={status}")
+    return set(complete_days) if committed else None
 
 
 def _upsert_stock_intraday(items: Sequence[StockQuoteItem]) -> bool:

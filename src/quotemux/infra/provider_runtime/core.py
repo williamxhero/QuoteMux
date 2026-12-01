@@ -121,6 +121,19 @@ class ProviderGate:
         return metric
 
     def run(self, api_name: str, func: Callable[..., T], *args: object, **kwargs: object) -> T:
+        return self._run(api_name, func, self.policy.max_retries, args, kwargs)
+
+    def run_once(self, api_name: str, func: Callable[..., T], *args: object, **kwargs: object) -> T:
+        return self._run(api_name, func, 0, args, kwargs)
+
+    def _run(
+        self,
+        api_name: str,
+        func: Callable[..., T],
+        max_retries: int,
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+    ) -> T:
         attempt = 0
         while True:
             try:
@@ -131,7 +144,7 @@ class ProviderGate:
                     self._api_metric(api_name)["errors"] += 1
                 raise
             except Exception:
-                if attempt >= self.policy.max_retries:
+                if attempt >= max_retries:
                     with self._lock:
                         self._total_errors += 1
                         self._api_metric(api_name)["errors"] += 1
@@ -247,6 +260,15 @@ def call_provider_api(provider: str, api_name: str, func: Callable[..., T], *arg
     if gate is None:
         return func(*args, **kwargs)
     return gate.run(api_name, func, *args, **kwargs)
+
+
+def call_provider_api_once(provider: str, api_name: str, func: Callable[..., T], *args: object, **kwargs: object) -> T:
+    """Use the normal provider limits but never repeat a non-idempotent call."""
+    reject_in_strict_public_read(f"provider:{provider}.{api_name}")
+    gate = _GATES.get(provider)
+    if gate is None:
+        return func(*args, **kwargs)
+    return gate.run_once(api_name, func, *args, **kwargs)
 
 
 def get_provider_metrics() -> dict[str, object]:

@@ -134,10 +134,12 @@ def _release_connection(connection: psycopg.Connection) -> None:
     try:
         _POOL.put_nowait(connection)
     except Exception:
-        connection.close()
-        with _POOL_LOCK:
-            _POOL_CREATED -= 1
-            _POOL_DROPPED += 1
+        try:
+            connection.close()
+        finally:
+            with _POOL_LOCK:
+                _POOL_CREATED -= 1
+                _POOL_DROPPED += 1
 
 
 def _drop_connection(connection: psycopg.Connection) -> None:
