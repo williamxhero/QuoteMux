@@ -8,7 +8,7 @@ from pydantic import BaseModel
 from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, stock_market_name
-from quotemux.infra.db.client import _acquire_connection, _release_connection, execute_many, execute_many_with_migration_journal, execute_sql, query_dataframe
+from quotemux.infra.db.client import _acquire_connection, _release_connection, execute_many, execute_sql, query_dataframe, write_journaled_fact_batch
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 from quotemux.stock_reference_authority import ensure_stock_reference_authority_schema
 from quotemux.strict_read import reject_in_strict_public_read
@@ -514,45 +514,50 @@ def write_stock_intraday(items: Sequence[StockQuoteItem]) -> set[tuple[str, str]
             amount = excluded.amount,
             loaded_at = now()
     """
-    query_30m = query_1m.replace("fact.stock_bar_1m", "fact.stock_bar_30m")
-    if not execute_many_with_migration_journal(
-        query_1m,
-        params_1m,
-        fact_table="stock_bar_1m",
-        bar_time_index=2,
-    ) or not execute_many_with_migration_journal(
-        query_30m,
-        params_30m,
-        fact_table="stock_bar_30m",
-        bar_time_index=2,
-    ):
+    if not params_1m and not params_30m:
+        return set()
+    try:
+        connection = _acquire_connection()
+    except Exception as exc:
+        print(f"stock intraday connection failed: {exc}")
         return None
-    if params_1m:
-        if not _refresh_stock_1m_daily_coverage(complete_days):
-            return None
-        bar_times = [str(params[2]) for params in params_1m]
-        if not execute_many(
-            """
-            insert into audit.stock_bar_1m_write_event
-              (source_semantics, min_bar_time, max_bar_time, row_count)
-            values (%s, %s::timestamp, %s::timestamp, %s)
-            """,
-            [("quotemux.fact_ref_writer.complete_standard_grid", min(bar_times), max(bar_times), len(params_1m))],
-        ):
-            return None
-    return set(complete_days)
+    try:
+        with connection.cursor() as cursor:
+            write_journaled_fact_batch(cursor, query_1m, params_1m, "stock_bar_1m", 2)
+            if params_30m:
+                query_30m = query_1m.replace("fact.stock_bar_1m", "fact.stock_bar_30m")
+                write_journaled_fact_batch(cursor, query_30m, params_30m, "stock_bar_30m", 2)
+            if params_1m:
+                _refresh_stock_1m_daily_coverage(cursor, complete_days)
+                bar_times = [params[2] for params in params_1m]
+                cursor.execute(
+                    """
+                    insert into audit.stock_bar_1m_write_event
+                      (source_semantics, min_bar_time, max_bar_time, row_count)
+                    values (%s, %s::timestamp, %s::timestamp, %s)
+                    """,
+                    ("quotemux.fact_ref_writer.complete_standard_grid", min(bar_times), max(bar_times), len(params_1m)),
+                )
+        connection.commit()
+        return set(complete_days)
+    except Exception as exc:
+        connection.rollback()
+        print(f"stock intraday transaction failed: {exc}")
+        return None
+    finally:
+        _release_connection(connection)
 
 
 def _upsert_stock_intraday(items: Sequence[StockQuoteItem]) -> bool:
     return write_stock_intraday(items) is not None
 
 
-def _refresh_stock_1m_daily_coverage(days: Iterable[tuple[str, str]]) -> bool:
+def _refresh_stock_1m_daily_coverage(cursor, days: Iterable[tuple[str, str]]) -> None:
     affected = sorted((_stock_market(code), code, trade_date) for code, trade_date in days)
     markets = [market for market, _code, _trade_date in affected]
     codes = [code for _market, code, _trade_date in affected]
     trade_dates = [trade_date for _market, _code, trade_date in affected]
-    return execute_sql(
+    cursor.execute(
         """
         with affected as (
             select market, code, trade_date

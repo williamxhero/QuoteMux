@@ -384,6 +384,24 @@ def enable_explicit_range_journaling(cursor: Any) -> None:
     cursor.execute("set local markethub.explicit_range_journal = 'on'")
 
 
+def write_journaled_fact_batch(
+    cursor: Any,
+    query: str,
+    params_list: list[tuple[object, ...]],
+    fact_table: str,
+    bar_time_index: int,
+) -> None:
+    """Write facts and migration ranges using the caller's transaction."""
+    if not params_list:
+        return
+    journal_state = discover_migration_range_journals(cursor, fact_table)
+    if journal_state.has_active_journal:
+        enable_explicit_range_journaling(cursor)
+    cursor.executemany(query, params_list)
+    if journal_state.has_active_journal:
+        append_migration_range_journals(cursor, journal_state, [params[bar_time_index] for params in params_list])
+
+
 def _execute_many_with_migration_journal_once(
     query: str,
     params_list: list[tuple[object, ...]],
@@ -393,15 +411,7 @@ def _execute_many_with_migration_journal_once(
     connection = _acquire_connection()
     try:
         with connection.cursor() as cursor:
-            journal_state = discover_migration_range_journals(cursor, fact_table)
-            if journal_state.has_active_journal:
-                enable_explicit_range_journaling(cursor)
-            cursor.executemany(query, params_list)
-            append_migration_range_journals(
-                cursor,
-                journal_state,
-                [params[bar_time_index] for params in params_list],
-            )
+            write_journaled_fact_batch(cursor, query, params_list, fact_table, bar_time_index)
         connection.commit()
         return True
     except Exception:
