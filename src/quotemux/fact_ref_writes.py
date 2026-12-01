@@ -8,8 +8,9 @@ from pydantic import BaseModel
 from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, stock_market_name
-from quotemux.infra.db.client import _acquire_connection, _release_connection, execute_many, execute_sql, query_dataframe, write_journaled_fact_batch
+from quotemux.infra.db.client import _acquire_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
+from quotemux.infra.provider_runtime.core import call_provider_api
 from quotemux.stock_reference_authority import ensure_stock_reference_authority_schema
 from quotemux.strict_read import reject_in_strict_public_read
 
@@ -516,36 +517,45 @@ def write_stock_intraday(items: Sequence[StockQuoteItem]) -> set[tuple[str, str]
     """
     if not params_1m and not params_30m:
         return set()
-    try:
+    if not is_db_available():
+        return None
+
+    def persist() -> bool:
         connection = _acquire_connection()
-    except Exception as exc:
-        print(f"stock intraday connection failed: {exc}")
-        return None
+        try:
+            with connection.cursor() as cursor:
+                write_journaled_fact_batch(cursor, query_1m, params_1m, "stock_bar_1m", 2)
+                if params_30m:
+                    query_30m = query_1m.replace("fact.stock_bar_1m", "fact.stock_bar_30m")
+                    write_journaled_fact_batch(cursor, query_30m, params_30m, "stock_bar_30m", 2)
+                if params_1m:
+                    _refresh_stock_1m_daily_coverage(cursor, complete_days)
+                    bar_times = [str(params[2]) for params in params_1m]
+                    cursor.execute(
+                        """
+                        insert into audit.stock_bar_1m_write_event
+                          (source_semantics, min_bar_time, max_bar_time, row_count)
+                        values (%s, %s::timestamp, %s::timestamp, %s)
+                        """,
+                        ("quotemux.fact_ref_writer.complete_standard_grid", min(bar_times), max(bar_times), len(params_1m)),
+                    )
+            connection.commit()
+            return True
+        except BaseException as exc:
+            connection.rollback()
+            if not isinstance(exc, Exception):
+                raise
+            # Do not replay an entire transaction after an unconfirmed commit.
+            print(f"stock intraday transaction failed: {exc}")
+            return False
+        finally:
+            _release_connection(connection)
+
     try:
-        with connection.cursor() as cursor:
-            write_journaled_fact_batch(cursor, query_1m, params_1m, "stock_bar_1m", 2)
-            if params_30m:
-                query_30m = query_1m.replace("fact.stock_bar_1m", "fact.stock_bar_30m")
-                write_journaled_fact_batch(cursor, query_30m, params_30m, "stock_bar_30m", 2)
-            if params_1m:
-                _refresh_stock_1m_daily_coverage(cursor, complete_days)
-                bar_times = [params[2] for params in params_1m]
-                cursor.execute(
-                    """
-                    insert into audit.stock_bar_1m_write_event
-                      (source_semantics, min_bar_time, max_bar_time, row_count)
-                    values (%s, %s::timestamp, %s::timestamp, %s)
-                    """,
-                    ("quotemux.fact_ref_writer.complete_standard_grid", min(bar_times), max(bar_times), len(params_1m)),
-                )
-        connection.commit()
-        return set(complete_days)
+        return set(complete_days) if call_provider_api("store_db", "write_stock_intraday", persist) else None
     except Exception as exc:
-        connection.rollback()
-        print(f"stock intraday transaction failed: {exc}")
+        print(f"stock intraday store unavailable: {exc}")
         return None
-    finally:
-        _release_connection(connection)
 
 
 def _upsert_stock_intraday(items: Sequence[StockQuoteItem]) -> bool:
