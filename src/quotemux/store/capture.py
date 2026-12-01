@@ -33,7 +33,7 @@ from quotemux.store.planner import CacheMissingPlanner, CacheMissingRange
 from quotemux.store.default_update_policy import get_capability_update_policy_default
 from quotemux.store.postgres import INDEX_CATALOG_OBSERVATION_PREFIX, INDEX_CATALOG_OBSERVATION_SOURCE, _ensure_schema, _field_values, _index_catalog_observation_receipt, _is_fresh, _is_index_catalog_observation_policy, _serialize_value as _serialize_cache_payload, _time_range_from_request, build_scope_identity, get_postgres_cache_store
 from quotemux.store.runtime import observe_snapshot_store_receipt, store_result
-from quotemux.store.capture_gaps import CaptureGap, CaptureGapRepository
+from quotemux.store.capture_gaps import STOCK_1M_FACT_COVERAGE_SQL, CaptureGap, CaptureGapRepository
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.strict_read import reject_in_strict_public_read
 
@@ -1001,9 +1001,9 @@ def _active_stock_codes(trade_date: str) -> tuple[str, ...]:
 
 def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
     frame = query_dataframe(
-        """
+        f"""
         with expected_codes as (
-            select distinct daily.code
+            select daily.market, daily.code
             from fact.stock_daily_1d daily
             where daily.trade_date = %s
               and not coalesce(daily.is_suspended, false)
@@ -1016,23 +1016,15 @@ def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
                     and daily.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
               )
         ), standard_coverage as (
-            select code, count(*) as bar_count
-            from fact.stock_bar_1m
-            where bar_time >= %s::date
-              and bar_time < %s::date + interval '1 day'
-              and (
-                    bar_time::time between time '09:31:00' and time '11:30:00'
-                 or bar_time::time between time '13:01:00' and time '15:00:00'
-              )
-            group by code
+            {STOCK_1M_FACT_COVERAGE_SQL}
         )
-        select expected.code
+        select distinct expected.code
         from expected_codes expected
-        left join standard_coverage coverage on coverage.code = expected.code
-        where coalesce(coverage.bar_count, 0) < 240
+        left join standard_coverage coverage on coverage.market = expected.market and coverage.code = expected.code
+        where coalesce(coverage.bar_count, 0) < %s
         order by expected.code
         """,
-        (trade_date, trade_date, trade_date),
+        (trade_date, trade_date, trade_date, list(EXPECTED_INTRADAY_BAR_TIMES["1m"]), len(EXPECTED_INTRADAY_BAR_TIMES["1m"])),
     )
     if _is_empty_dataframe(frame):
         return ()
