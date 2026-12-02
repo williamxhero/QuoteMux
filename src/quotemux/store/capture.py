@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from calendar import monthrange
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 import hashlib
@@ -18,7 +19,7 @@ from psycopg.types.json import Jsonb
 
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_stock_code
-from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe
+from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe, stream_query_batches
 from quotemux.infra.db.config import DB_CONNECT_TIMEOUT, DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER
 from quotemux.infra.db.reference_reads import load_concept_catalog_frame, load_derivable_concept_ids_frame, load_index_catalog_frame, load_stock_active_codes_frame, load_trade_calendar_frame
 from quotemux.capabilities import get_capability_config_root, is_independently_configurable_capability_id
@@ -721,7 +722,8 @@ class CaptureRunRepository:
             params.append(get_capability_config_root(capability_id))
         clauses.append("started_at <= %s")
         params.append(started_before)
-        frame = query_dataframe(
+        # Deployment distinguishes an empty ledger from a failed observation.
+        batches = stream_query_batches(
             f"""
             select id, capability_id, status, planned_time, started_at, finished_at,
                    row_count, coverage_count, error_message, detail_json
@@ -731,9 +733,8 @@ class CaptureRunRepository:
             """,
             tuple(params),
         )
-        if _is_empty_dataframe(frame):
-            return ()
-        return tuple(_run_from_row(row) for row in frame.to_dict("records"))
+        with closing(batches):
+            return tuple(_run_from_row(row) for batch in batches for row in batch)
 
     def fail_stale_running(self, run_ids: tuple[int, ...], detail_json: dict[str, object]) -> bool:
         if run_ids == ():
