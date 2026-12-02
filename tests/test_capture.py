@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
+import json
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
+from quotemux import fact_ref_writes
+from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.reports import ContractReport
 from quotemux.models import ConceptAliasGroupItem
 from quotemux.infra.db import reference_reads
@@ -1349,7 +1355,6 @@ def test_intraday_capture_fails_when_fact_ref_not_written(monkeypatch) -> None:
             ), ContractReport(contract_name="stocks.quotes.intraday")
 
     monkeypatch.setattr(capture, "build_capture_requests", lambda policy, now: (capture.CaptureRequest("stocks.quotes.intraday", {"codes": ["600000"], "freq": "1m", "start_date": "2026-07-02"}),))
-    monkeypatch.setattr(QuoteMuxCaptureJob, "_write_fact_ref_items", lambda self, capability_id, values: 0)
 
     result = _job(_policy(capability_id="stocks.quotes.intraday"), runtime=Runtime()).run_capture("stocks.quotes.intraday")
 
@@ -1359,12 +1364,38 @@ def test_intraday_capture_fails_when_fact_ref_not_written(monkeypatch) -> None:
     assert "fact.stock_bar_1m" in str(result["detail_json"])
 
 
-def test_intraday_capture_saves_complete_codes_when_batch_is_incomplete(monkeypatch) -> None:
-    write_calls: list[list[StockQuoteItem]] = []
+@pytest.mark.parametrize("case", ["provider-incomplete", "writer-rejected", "duplicate-null", "multiple-days"])
+def test_intraday_capture_saves_complete_days_when_batch_is_incomplete(monkeypatch, case) -> None:
+    day = "2026-07-02"
+    bad_day = "2026-07-03" if case == "multiple-days" else day
+    bad_code = "600000" if case == "multiple-days" else "600001"
+    bad_has_full_grid = case in {"writer-rejected", "duplicate-null"}
+    grid = EXPECTED_INTRADAY_BAR_TIMES["1m"]
     items = [
-        StockQuoteItem(code="600000", trade_time="2026-07-02 09:31:00", freq="1m"),
-        StockQuoteItem(code="600001", trade_time="2026-07-02 09:31:00", freq="1m"),
+        StockQuoteItem(
+            code=code, trade_time=f"{trade_date} {minute}", freq="1m",
+            open=10, high=10, low=10, close=10, volume=2,
+            amount=None if is_bad and minute == "10:17:00" else 20,
+        )
+        for code, trade_date, minutes, is_bad in (
+            ("600000", day, grid, False),
+            (bad_code, bad_day, grid if bad_has_full_grid else grid[:1], True),
+        )
+        for minute in minutes
     ]
+    if case == "duplicate-null":
+        null_bar = next(item for item in items if item.amount is None)
+        items.append(null_bar.model_copy(update={"amount": 20}))
+    bad_count = 240 if bad_has_full_grid else 1
+    bad_summary = StockQuoteCodeSummary(
+        code=bad_code,
+        row_count=len(items) if case == "multiple-days" else len(items) - 240,
+        expected_bar_count=480 if case == "multiple-days" else 240,
+        actual_bar_count=241 if case == "multiple-days" else bad_count,
+        complete=bad_has_full_grid,
+        truncated=False,
+        missing_trade_times=[] if bad_has_full_grid else [f"{bad_day} {minute}" for minute in grid[1:]],
+    )
 
     class Runtime:
         def __init__(self) -> None:
@@ -1375,11 +1406,11 @@ def test_intraday_capture_saves_complete_codes_when_batch_is_incomplete(monkeypa
             return StockQuotesQueryResult(
                 items=items,
                 meta=StockQuotesMeta(
-                    total_rows=2,
-                    returned_rows=2,
-                    complete=False,
+                    total_rows=len(items),
+                    returned_rows=len(items),
+                    complete=bad_has_full_grid,
                     truncated=False,
-                    codes=[
+                    codes=[bad_summary] if case == "multiple-days" else [
                         StockQuoteCodeSummary(
                             code="600000",
                             row_count=240,
@@ -1389,21 +1420,29 @@ def test_intraday_capture_saves_complete_codes_when_batch_is_incomplete(monkeypa
                             truncated=False,
                             missing_trade_times=[],
                         ),
-                        StockQuoteCodeSummary(
-                            code="600001",
-                            row_count=1,
-                            expected_bar_count=240,
-                            actual_bar_count=1,
-                            complete=False,
-                            truncated=False,
-                            missing_trade_times=["2026-07-02 15:00:00"],
-                        )
+                        bad_summary,
                     ],
                 ),
             ), ContractReport(contract_name="stocks.quotes.intraday").with_store_stats(write=True)
 
-    monkeypatch.setattr(capture, "build_capture_requests", lambda policy, now: (capture.CaptureRequest("stocks.quotes.intraday", {"codes": ["600000", "600001"], "freq": "1m", "start_date": "2026-07-02"}),))
-    monkeypatch.setattr(QuoteMuxCaptureJob, "_write_fact_ref_items", lambda self, capability_id, items: write_calls.append(list(items)) or len(items))
+    monkeypatch.setattr(capture, "build_capture_requests", lambda policy, now: (capture.CaptureRequest(
+        "stocks.quotes.intraday", {"codes": sorted({"600000", bad_code}), "freq": "1m", "start_date": day, "end_date": bad_day},
+    ),))
+    stored = {}
+
+    cursor = SimpleNamespace(execute=lambda *_: None)
+    cursor.execute = lambda *_: cursor
+    cursor.fetchone = lambda: {"xid": "42"}
+
+    def upsert(_cursor, _query, params, fact_table, bar_time_index):
+        if fact_table == "stock_bar_1m":
+            stored.update({(row[1], row[bar_time_index]): row for row in params})
+
+    connection = SimpleNamespace(cursor=lambda: nullcontext(cursor), commit=lambda: None)
+    monkeypatch.setattr(fact_ref_writes, "_acquire_connection", lambda: connection)
+    monkeypatch.setattr(fact_ref_writes, "_release_connection", lambda _: None)
+    monkeypatch.setattr(fact_ref_writes, "is_db_available", lambda: True)
+    monkeypatch.setattr(fact_ref_writes, "write_journaled_fact_batch", upsert)
 
     gaps = FakeCaptureGaps()
     job = QuoteMuxCaptureJob(
@@ -1418,15 +1457,62 @@ def test_intraday_capture_saves_complete_codes_when_batch_is_incomplete(monkeypa
     result = job.run_capture("stocks.quotes.intraday")
 
     assert result["status"] == CAPTURE_PARTIAL
-    assert result["row_count"] == 1
-    assert result["coverage_count"] == 1
-    assert "覆盖不完整" in str(result["detail_json"])
-    assert [[item.code for item in call] for call in write_calls] == [["600000"]]
-    assert [(item[1], item[2]) for item in gaps.resolved] == [("600000", "2026-07-02")]
-    assert [(str(item["code"]), str(item["trade_date"])) for item in gaps.incomplete] == [("600001", "2026-07-02")]
+    assert result["row_count"] == len(items)
+    assert result["coverage_count"] == 240
+    assert {code for code, _ in stored} == {"600000"}
+    assert len(stored) == 240
+    assert gaps.resolved == [("stocks.quotes.intraday", "600000", day, 240)]
+    assert [(item["code"], item["trade_date"], item["actual_count"]) for item in gaps.incomplete] == [
+        (bad_code, bad_day, 0 if bad_has_full_grid else 1),
+    ]
 
 
-def test_intraday_capture_does_not_resolve_non_240_complete_summary(monkeypatch) -> None:
+def test_intraday_repair_does_not_reuse_legacy_success() -> None:
+    capability = "stocks.quotes.intraday"
+    day = "2026-07-02"
+    scope = {"codes": ["600000"], "start_date": day, "freq": "1m", "adjust": "none"}
+    old_payload = json.dumps({"dataset": capability, "dataset_version": "", "scope": scope}, sort_keys=True, separators=(",", ":"))
+    old_fingerprint = hashlib.sha256(old_payload.encode()).hexdigest()
+
+    class Runs(MemoryCaptureRuns):
+        def latest_success_for_repair_fingerprint(self, capability_id, fingerprint):
+            return next((
+                run for run in self.items
+                if run.capability_id == capability_id and run.status == CAPTURE_SUCCESS
+                and run.detail_json.get("repair_fingerprint") == fingerprint
+            ), None)
+
+    class Stocks:
+        def get_quotes_query_result_with_report(self, request, *, write_fact_ref):
+            return StockQuotesQueryResult(
+                items=[],
+                meta=StockQuotesMeta(total_rows=0, returned_rows=0, complete=False, truncated=False, codes=[
+                    StockQuoteCodeSummary(code="600000", row_count=0, expected_bar_count=240, actual_bar_count=0, complete=False, truncated=False),
+                ]),
+            ), ContractReport(contract_name=capability)
+
+    class Runtime:
+        stocks = Stocks()
+
+    now = datetime(2026, 7, 2, 18, 30)
+    runs = Runs()
+    legacy = runs.create(capability, CAPTURE_SUCCESS, now, {"repair_fingerprint": old_fingerprint})
+    runs.finish(legacy.id, CAPTURE_SUCCESS, 240, 240, "", legacy.detail_json)
+    gaps = FakeCaptureGaps()
+    job = QuoteMuxCaptureJob(
+        runtime=Runtime(),
+        policies=MemoryCapturePolicies((_policy(capability_id=capability),)),
+        runs=runs, locks=FakeLocks(), now_provider=lambda: now, cache_store=FakeCacheStore(), gaps=gaps,
+    )
+
+    result = job.run_repair(capability, scope)
+
+    assert result["status"] == CAPTURE_FAILED
+    assert result["coverage_count"] == 0
+    assert [(gap["code"], gap["trade_date"]) for gap in gaps.incomplete] == [("600000", day)]
+
+
+def test_intraday_capture_does_not_resolve_when_complete_summary_cannot_be_written(monkeypatch) -> None:
     class Runtime:
         class stocks:
             @staticmethod
@@ -1453,11 +1539,11 @@ def test_intraday_capture_does_not_resolve_non_240_complete_summary(monkeypatch)
         gaps=gaps,
     )
     monkeypatch.setattr(capture, "build_capture_requests", lambda policy, now: (capture.CaptureRequest("stocks.quotes.intraday", {"codes": ["600000"], "freq": "1m", "start_date": "2026-07-02"}),))
-    monkeypatch.setattr(QuoteMuxCaptureJob, "_write_fact_ref_items", lambda self, capability_id, items: len(items))
 
     result = job.run_capture("stocks.quotes.intraday")
 
-    assert result["status"] == CAPTURE_SUCCESS
+    assert result["status"] == CAPTURE_FAILED
+    assert result["coverage_count"] == 0
     assert gaps.resolved == []
 
 
