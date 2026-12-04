@@ -327,6 +327,8 @@ def _key_fields_for_capability(capability_id: str) -> tuple[str, ...]:
 def _request_scope_fields_for_capability(capability_id: str) -> tuple[str, ...]:
     if capability_id == "indexes.catalog":
         return ("observation_scope",)
+    if capability_id == "stocks.reference.bse_code_mappings":
+        return ("reference_revision", "old_code", "new_code", "status")
     if capability_id == "futures.contracts.catalog":
         return ("codes", "include_expired")
     if capability_id == "futures.contracts.main_mapping":
@@ -1112,7 +1114,10 @@ def _time_range_from_request(request_identity: dict[str, object]) -> tuple[datet
 
 
 def _request_scopes(policy: CachePolicy, request_identity: dict[str, object]) -> tuple[CacheScope, ...]:
-    if (
+    if policy.capability_id == "stocks.reference.bse_code_mappings":
+        # These filters apply across historical switch dates.
+        time_start, time_end = datetime.min, datetime.max
+    elif (
         policy.capability_id == "stocks.finance.main_business"
         and _normalize_text(request_identity.get("report_period", "")) == ""
         and _normalize_text(request_identity.get("start_period", "")) == ""
