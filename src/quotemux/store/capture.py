@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from calendar import monthrange
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 import hashlib
@@ -9,7 +9,7 @@ import json
 import os
 from threading import Lock
 import time as time_module
-from typing import Callable, Protocol, Sequence
+from typing import Callable, Iterator, Protocol, Sequence
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -871,23 +871,53 @@ class CaptureRunRepository:
         return _run_from_row(row)
 
 
+def _connect_capture_lock_database() -> psycopg.Connection:
+    return psycopg.connect(
+        host=DB_HOST,
+        port=DB_PORT,
+        dbname=DB_NAME,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        connect_timeout=DB_CONNECT_TIMEOUT,
+        row_factory=dict_row,
+    )
+
+
+_CAPTURE_LOCK_SQL = "select pg_try_advisory_lock(hashtext(%s)) as locked"
+
+
+class CaptureMaintenanceBusy(RuntimeError):
+    """The capture locks could not be reserved for maintenance."""
+
+
+@contextmanager
+def reserve_capture_locks_for_maintenance() -> Iterator[None]:
+    """Exclude new capture work until the caller finishes stopping the old API."""
+    try:
+        with closing(_connect_capture_lock_database()) as connection:
+            connection.autocommit = True
+            persisted = connection.execute("select capability_id from capability_capture_policy").fetchall()
+            capabilities = {row["capability_id"] for row in persisted}
+            capabilities.update(spec.capability_id for spec in DEFAULT_CAPTURE_POLICY_SPECS)
+            capabilities.update(get_capability_config_root(capability) for capability in tuple(capabilities))
+            for capability in sorted(capabilities):
+                result = connection.execute(_CAPTURE_LOCK_SQL, (capability,)).fetchone()
+                if result is None or result["locked"] is not True:
+                    raise CaptureMaintenanceBusy(f"capture advisory lock is active: {capability}")
+            yield
+    except psycopg.Error as exc:
+        raise CaptureMaintenanceBusy("capture advisory lock database is unavailable") from exc
+
+
 class PostgresAdvisoryLock:
     def __init__(self, capability_id: str) -> None:
         self._capability_id = capability_id
         self._connection: psycopg.Connection | None = None
 
     def acquire(self) -> bool:
-        connection = psycopg.connect(
-            host=DB_HOST,
-            port=DB_PORT,
-            dbname=DB_NAME,
-            user=DB_USER,
-            password=DB_PASSWORD,
-            connect_timeout=DB_CONNECT_TIMEOUT,
-            row_factory=dict_row,
-        )
+        connection = _connect_capture_lock_database()
         with connection.cursor() as cursor:
-            cursor.execute("select pg_try_advisory_lock(hashtext(%s)) as locked", (self._capability_id,))
+            cursor.execute(_CAPTURE_LOCK_SQL, (self._capability_id,))
             row = cursor.fetchone()
         connection.commit()
         locked = bool(row["locked"]) if isinstance(row, dict) else False
