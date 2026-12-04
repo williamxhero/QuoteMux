@@ -7,6 +7,7 @@ from datetime import date, datetime, time, timedelta
 import hashlib
 import json
 import os
+from threading import Lock
 import time as time_module
 from typing import Callable, Protocol, Sequence
 from zoneinfo import ZoneInfo
@@ -345,7 +346,7 @@ _CACHE_MISSING_PLANNER = CacheMissingPlanner()
 
 
 _CAPTURE_SCHEMA_READY = False
-_CAPTURE_SCHEMA_FAILED = False
+_CAPTURE_SCHEMA_LOCK = Lock()
 
 _LEGACY_CAPTURE_ENABLED_OVERRIDES = {
     # This was enabled before the batch endpoint became the scheduled default.
@@ -354,17 +355,20 @@ _LEGACY_CAPTURE_ENABLED_OVERRIDES = {
 
 
 def _ensure_capture_schema() -> bool:
-    global _CAPTURE_SCHEMA_FAILED, _CAPTURE_SCHEMA_READY
+    global _CAPTURE_SCHEMA_READY
     if _CAPTURE_SCHEMA_READY:
         return True
-    if _CAPTURE_SCHEMA_FAILED:
-        return False
+    with _CAPTURE_SCHEMA_LOCK:
+        if not _CAPTURE_SCHEMA_READY:
+            _CAPTURE_SCHEMA_READY = _initialize_capture_schema()
+        return _CAPTURE_SCHEMA_READY
+
+
+def _initialize_capture_schema() -> bool:
     if not _ensure_schema():
-        _CAPTURE_SCHEMA_FAILED = True
         return False
     for statement in CAPTURE_SCHEMA_SQL:
         if not execute_sql(statement):
-            _CAPTURE_SCHEMA_FAILED = True
             return False
     # Existing rows predate provenance. Only rows that still exactly match the
     # former shipped defaults are safe to keep managing; every other row is a
@@ -402,14 +406,12 @@ def _ensure_capture_schema() -> bool:
         """,
         legacy_params,
     ):
-        _CAPTURE_SCHEMA_FAILED = True
         return False
     for statement in (
         "update capability_capture_policy set managed_by_default = false where managed_by_default is null",
         "alter table capability_capture_policy alter column managed_by_default set default true, alter column managed_by_default set not null",
     ):
         if not execute_sql(statement):
-            _CAPTURE_SCHEMA_FAILED = True
             return False
     params = [
         (
@@ -464,8 +466,6 @@ def _ensure_capture_schema() -> bool:
               )
             """
         )
-    _CAPTURE_SCHEMA_READY = ok
-    _CAPTURE_SCHEMA_FAILED = not ok
     return ok
 
 
@@ -554,6 +554,10 @@ def _validate_capture_policy(policy: CapturePolicy) -> None:
         raise ValueError("batch_size 必须大于 0")
 
 
+class CapturePolicyUnavailable(ConnectionError):
+    """Capture policy storage could not answer a lookup."""
+
+
 class CapturePolicyRepository:
     def list(self) -> tuple[CapturePolicy, ...]:
         if not _ensure_capture_schema():
@@ -573,18 +577,20 @@ class CapturePolicyRepository:
 
     def get(self, capability_id: str) -> CapturePolicy | None:
         if not _ensure_capture_schema():
-            return None
+            raise CapturePolicyUnavailable("采集策略存储暂不可用")
         root_capability_id = get_capability_config_root(capability_id)
         frame = query_dataframe(
             """
             select capability_id, enabled, cadence, run_time, timezone, weekday,
                    month, month_day, scope_profile, window_count, batch_size, notes
-            from capability_capture_policy
-            where capability_id = %s
+            from (values (%s::text)) as requested(id)
+            left join capability_capture_policy on capability_id = requested.id
             """,
             (root_capability_id,),
         )
         if _is_empty_dataframe(frame):
+            raise CapturePolicyUnavailable("采集策略存储暂不可用")
+        if pd.isna(frame.iloc[0]["capability_id"]):
             return None
         return _policy_from_row(frame.iloc[0].to_dict())
 

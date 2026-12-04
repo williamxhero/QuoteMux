@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 import hashlib
 import json
+from threading import Lock
 from typing import Sequence
 
 import pandas as pd
@@ -548,7 +549,7 @@ SCHEMA_SQL = (
 
 
 _SCHEMA_READY = False
-_SCHEMA_FAILED = False
+_SCHEMA_LOCK = Lock()
 
 
 def _serialize_value(value: object) -> object:
@@ -655,16 +656,18 @@ def _is_empty_dataframe(frame: pd.DataFrame) -> bool:
 
 
 def _ensure_schema() -> bool:
-    global _SCHEMA_FAILED, _SCHEMA_READY
-    if is_strict_public_read():
+    global _SCHEMA_READY
+    if is_strict_public_read() or _SCHEMA_READY:
         return True
-    if _SCHEMA_READY:
-        return True
-    if _SCHEMA_FAILED:
-        return False
+    with _SCHEMA_LOCK:
+        if not _SCHEMA_READY:
+            _SCHEMA_READY = _initialize_cache_schema()
+        return _SCHEMA_READY
+
+
+def _initialize_cache_schema() -> bool:
     for statement in SCHEMA_SQL:
         if not execute_sql(statement):
-            _SCHEMA_FAILED = True
             return False
     params = [
         (
@@ -681,7 +684,7 @@ def _ensure_schema() -> bool:
         )
         for spec in DEFAULT_POLICY_SPECS
     ]
-    ok = execute_many(
+    return execute_many(
         """
         insert into capability_cache_policy (
             capability_id, enabled, read_enabled, write_enabled, ttl_seconds,
@@ -697,9 +700,6 @@ def _ensure_schema() -> bool:
         """,
         params,
     )
-    _SCHEMA_READY = ok
-    _SCHEMA_FAILED = not ok
-    return ok
 
 
 class CachePolicyRepository:
