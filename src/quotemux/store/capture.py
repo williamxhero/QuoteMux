@@ -18,7 +18,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
-from quotemux.infra.common import format_date_value, format_datetime_value, normalize_stock_code
+from quotemux.infra.common import format_date_value, format_datetime_value, normalize_stock_code, parse_date_text
 from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe, stream_query_batches
 from quotemux.infra.db.config import DB_CONNECT_TIMEOUT, DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER
 from quotemux.infra.db.reference_reads import load_concept_catalog_frame, load_derivable_concept_ids_frame, load_index_catalog_frame, load_stock_active_codes_frame, load_trade_calendar_frame
@@ -2333,6 +2333,9 @@ class QuoteMuxCaptureJob:
         if root_capability_id == "stocks.quotes.intraday":
             # Old successful repairs could count unwritten input as fact coverage.
             payload_data["write_receipt"] = "stock_1m_code_day_v1"
+        if root_capability_id == "indexes.quotes.daily":
+            # The former receipt did not verify every requested code and session.
+            payload_data["write_receipt"] = "index_1d_code_day_v1"
         payload = json.dumps(
             payload_data,
             ensure_ascii=False,
@@ -2603,6 +2606,13 @@ class QuoteMuxCaptureJob:
         """An explicit repair is not successful until it has changed published storage."""
         failures = list(result.failed_batches)
         request_identity = requests[0].request_identity if requests else {}
+        partial_batches = result.partial_batches
+        if requests and requests[0].capability_id == "indexes.quotes.daily" and result.row_count > 0:
+            from quotemux.indexes import index_daily_repair_gap
+
+            issue = index_daily_repair_gap(IndexQuotesRequest(**request_identity))
+            if issue:
+                partial_batches = (*partial_batches, {"request_identity": request_identity, "error": issue})
         if result.row_count <= 0:
             failures.append({"request_identity": request_identity, "error": "repair returned zero rows"})
         if result.coverage_count <= 0:
@@ -2610,7 +2620,7 @@ class QuoteMuxCaptureJob:
         return CaptureExecutionResult(
             result.row_count,
             result.coverage_count,
-            result.partial_batches,
+            partial_batches,
             tuple(failures),
             result.publication,
             result.snapshot_receipts,
@@ -3094,6 +3104,27 @@ def _repair_scope_and_version(scope: dict[str, object], dataset_version: str) ->
 
 def _normalize_repair_scope_for_capability(capability_id: str, scope: dict[str, object]) -> dict[str, object]:
     """Keep explicit repairs aligned with the fact table they are meant to write."""
+    if capability_id == "indexes.quotes.daily":
+        request = IndexQuotesRequest(**scope)
+        if request.freq.strip().lower() not in {"", "1d"} or not request.index_codes:
+            raise ValueError("indexes.quotes.daily repair requires index_codes and freq=1d")
+        start = parse_date_text((request.trade_date or request.start_date).strip())
+        end = parse_date_text((request.trade_date or request.end_date).strip())
+        if start is None or end is None or start > end:
+            raise ValueError("indexes.quotes.daily repair requires trade_date or an ordered start_date and end_date")
+        if request.count is not None:
+            raise ValueError("indexes.quotes.daily repair covers every session in its fixed date scope and does not accept count")
+        if request.limit <= 0:
+            raise ValueError("indexes.quotes.daily repair scope.limit must be positive")
+        normalized: dict[str, object] = {
+            "index_codes": sorted(request.index_codes),
+            **request.model_dump(include={"limit"}, exclude_defaults=True),
+        }
+        if start == end:
+            normalized["trade_date"] = start.isoformat()
+        else:
+            normalized.update(start_date=start.isoformat(), end_date=end.isoformat())
+        return normalized
     if capability_id != "stocks.quotes.intraday":
         return scope
     normalized = dict(scope)

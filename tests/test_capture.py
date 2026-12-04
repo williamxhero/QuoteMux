@@ -10,12 +10,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from quotemux import fact_ref_writes
+from quotemux import fact_ref_writes, indexes
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.reports import ContractReport
 from quotemux.models import ConceptAliasGroupItem
 from quotemux.infra.db import reference_reads
-from platform_models import ConceptQuoteItem, FutureContractCatalogItem, StockQuoteCodeSummary, StockQuoteItem, StockQuotesMeta, StockQuotesQueryResult
+from platform_models import ConceptQuoteItem, FutureContractCatalogItem, IndexQuoteItem, StockQuoteCodeSummary, StockQuoteItem, StockQuotesMeta, StockQuotesQueryResult, TradingCalendarItem
 from quotemux.store import capture
 from quotemux.capabilities import is_independently_configurable_capability_id, list_capability_ids
 from quotemux.capabilities.inventory import _infer_source_order
@@ -1465,6 +1465,48 @@ def test_intraday_capture_saves_complete_days_when_batch_is_incomplete(monkeypat
     assert [(item["code"], item["trade_date"], item["actual_count"]) for item in gaps.incomplete] == [
         (bad_code, bad_day, 0 if bad_has_full_grid else 1),
     ]
+
+
+def test_index_daily_repair_fingerprint_normalizes_aliases_and_dates() -> None:
+    capability = "indexes.quotes.daily"
+    scope = {"index_codes": ["000985"], "trade_date": "2026-11-19"}
+    aliases = {
+        "index_codes": ["000985.CSI", "SHSE.000985"],
+        "start_date": "20261119", "end_date": "2026-11-19",
+        "freq": "1D",
+    }
+    fingerprint = QuoteMuxCaptureJob.repair_fingerprint(capability, scope)
+    assert fingerprint == QuoteMuxCaptureJob.repair_fingerprint(capability, aliases)
+    payload = json.dumps({"dataset": capability, "dataset_version": "", "scope": scope}, sort_keys=True, separators=(",", ":"))
+    assert fingerprint != hashlib.sha256(payload.encode()).hexdigest()
+    with pytest.raises(ValueError, match="every session"):
+        QuoteMuxCaptureJob.repair_fingerprint(capability, {**aliases, "end_date": "2026-11-23", "count": 1})
+
+
+def test_index_daily_repair_detects_missing_facts_after_a_write(monkeypatch) -> None:
+    dates = ("2026-11-20", "2026-11-21", "2026-11-22", "2026-11-23")
+    calendar = [TradingCalendarItem(exchange="SSE", trade_date=day, is_open=day in {dates[0], dates[-1]}) for day in dates]
+    facts = [IndexQuoteItem(index_code="000985", trade_time=dates[0], freq="1d", close=1000.0,
+                           pre_close=1000.0, pct_chg=0.0, amount=2000.0)]
+    monkeypatch.setattr(indexes, "get_local_trading_calendar", lambda *args: calendar)
+    monkeypatch.setattr(indexes, "get_local_index_quotes", lambda *args: facts)
+    scope = {"index_codes": ["000985", "000300"], "start_date": dates[0], "end_date": dates[-1]}
+    requests = (capture.CaptureRequest("indexes.quotes.daily", scope),)
+    write_result = capture.CaptureExecutionResult(1, 1, (), ())
+    incomplete = QuoteMuxCaptureJob._require_repair_write_result(write_result, requests)
+    issue = incomplete.partial_batches[0]["error"]
+    assert "missing=3" in issue and "000985:2026-11-23" in issue and "000300:2026-11-20" in issue
+    template = facts[0]
+    facts.extend([
+        template.model_copy(update={"trade_time": dates[-1]}),
+        template.model_copy(update={"index_code": "000300"}),
+        template.model_copy(update={"index_code": "000300", "trade_time": dates[-1]}),
+    ])
+    complete = QuoteMuxCaptureJob._require_repair_write_result(capture.CaptureExecutionResult(4, 1, (), ()), requests)
+    assert complete.partial_batches == complete.failed_batches == ()
+    calendar[1] = calendar[2]
+    duplicate_calendar_day = QuoteMuxCaptureJob._require_repair_write_result(write_result, requests)
+    assert "expected_days=4 actual_days=3" in duplicate_calendar_day.partial_batches[0]["error"]
 
 
 def test_intraday_repair_does_not_reuse_legacy_success() -> None:
