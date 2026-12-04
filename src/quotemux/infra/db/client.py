@@ -15,6 +15,7 @@ from psycopg.rows import dict_row
 
 from quotemux.infra.db.availability_gate import DbAvailabilityGate
 from quotemux.infra.db.config import DB_CONNECT_TIMEOUT, DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER
+from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 from quotemux.infra.provider_runtime.core import call_provider_api
 from quotemux.strict_read import reject_in_strict_public_read
 
@@ -283,10 +284,17 @@ def execute_sql(query: str, params: tuple[object, ...] = ()) -> bool:
         return False
 
 
-def _execute_many_once(query: str, params_list: list[tuple[object, ...]]) -> bool:
+def _execute_many_once(
+    query: str,
+    params_list: list[tuple[object, ...]],
+    *,
+    lock_stock_publication: bool = False,
+) -> bool:
     connection = _acquire_connection()
     try:
         with connection.cursor() as cursor:
+            if lock_stock_publication:
+                acquire_stock_fact_publication_lock(cursor)
             cursor.executemany(query, params_list)
         connection.commit()
         return True
@@ -297,14 +305,22 @@ def _execute_many_once(query: str, params_list: list[tuple[object, ...]]) -> boo
         _release_connection(connection)
 
 
-def execute_many(query: str, params_list: list[tuple[object, ...]]) -> bool:
+def execute_many(
+    query: str,
+    params_list: list[tuple[object, ...]],
+    *,
+    lock_stock_publication: bool = False,
+) -> bool:
     reject_in_strict_public_read("sql_write:execute_many")
     if not params_list:
         return True
     if not _db_available_for_attempt():
         return False
     try:
-        return call_provider_api("store_db", "execute_many", _execute_many_once, query, params_list)
+        return call_provider_api(
+            "store_db", "execute_many", _execute_many_once, query, params_list,
+            lock_stock_publication=lock_stock_publication,
+        )
     except Exception as exc:
         _mark_db_unavailable()
         print(f"store db batch execute failed: {exc}")

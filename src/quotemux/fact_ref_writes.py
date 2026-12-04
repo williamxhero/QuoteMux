@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from itertools import chain
+from math import isfinite
 
+from psycopg import Cursor
 from pydantic import BaseModel
 
 from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
@@ -293,41 +295,43 @@ def _write_stock_daily_transaction(
             _release_connection(connection)
 
 
-def _upsert_stock_adj_factors(items: Sequence[object]) -> bool:
-    """仅把 provider 的有效复权因子填入事实表中的空值。"""
-    if not items:
-        return False
+_STOCK_ADJ_FACTOR_UPDATE_SQL = """
+    update fact.stock_daily_1d as daily_rows
+    set adj_factor = incoming.adj_factor, loaded_at = now()
+    from (values (%s, %s, %s::date, %s)) as incoming(market, code, trade_date, adj_factor)
+    where daily_rows.market = incoming.market
+      and daily_rows.code = incoming.code
+      and daily_rows.trade_date = incoming.trade_date
+      and daily_rows.adj_factor is null
+"""
+
+
+def _upsert_stock_adj_factors(items: Sequence[object], *, cursor: Cursor | None = None) -> bool:
+    """Fill missing positive factors, optionally as part of a caller's transaction."""
     params: list[tuple[object, ...]] = []
     for item in items:
-        code = normalize_stock_code(str(getattr(item, "code", ""))).zfill(6)
+        code = normalize_stock_code(str(getattr(item, "code", "")))
         trade_date = format_date_value(str(getattr(item, "trade_date", "")))
         factor = getattr(item, "adj_factor", None)
         if code == "" or trade_date == "" or factor is None:
             continue
         try:
             factor_value = float(factor)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
-        if factor_value <= 0:
+        if not isfinite(factor_value) or factor_value <= 0:
             continue
+        code = code.zfill(6)
         params.append((_stock_market(code), code, trade_date, factor_value))
     if not params:
         return False
-    existing_columns = _existing_columns("fact", "stock_daily_1d")
-    if "adj_factor" not in existing_columns:
+    if cursor is not None:
+        reject_in_strict_public_read("stock_adj_factor_artifact_write")
+        cursor.executemany(_STOCK_ADJ_FACTOR_UPDATE_SQL, params)
+        return True
+    if "adj_factor" not in _existing_columns("fact", "stock_daily_1d"):
         return False
-    return execute_many(
-        """
-        update fact.stock_daily_1d as daily_rows
-        set adj_factor = incoming.adj_factor, loaded_at = now()
-        from (values (%s, %s, %s::date, %s)) as incoming(market, code, trade_date, adj_factor)
-        where daily_rows.market = incoming.market
-          and daily_rows.code = incoming.code
-          and daily_rows.trade_date = incoming.trade_date
-          and daily_rows.adj_factor is null
-        """,
-        params,
-    )
+    return execute_many(_STOCK_ADJ_FACTOR_UPDATE_SQL, params, lock_stock_publication=True)
 
 
 def _upsert_stock_money_flow_snapshot(items: Sequence[object]) -> bool:
