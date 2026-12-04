@@ -17,6 +17,9 @@ from quotemux.store import load_store_result, store_result
 from quotemux.store.postgres import get_postgres_cache_store
 
 
+INDEX_QUOTE_SOURCE_ORDER = ("tushare", "efinance", "akshare", "mootdx", "opentdx", "csindex")
+
+
 def _source_package_call(package_id: str, handler_name: str, *args: object) -> object:
     handler = get_default_source_package_registry().get_handler(package_id, handler_name)
     return handler(*args)
@@ -191,7 +194,7 @@ def _build_quote_steps(request_freq: str, request_count: int | None, settings: Q
     handlers = {
         "get_index_quotes": lambda instance: lambda index_codes, missing_start, missing_end: _source_package_call(instance.package_id, "get_index_quotes", index_codes, request_freq, "", missing_start, missing_end, request_count),
     }
-    return SourceInstanceExecutor(settings).build_steps("indexes.quotes.daily", handlers, ("tushare", "efinance", "akshare", "mootdx", "opentdx"))
+    return SourceInstanceExecutor(settings).build_steps("indexes.quotes.daily", handlers, INDEX_QUOTE_SOURCE_ORDER)
 
 
 def _build_member_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[IndexMemberItem], ...]:
@@ -291,7 +294,7 @@ class QuoteMuxIndexes:
                 sort_fields=("index_code", "trade_time"),
                 request_builder=lambda items: _build_missing_quote_requests(request.index_codes, items, request_freq, request.trade_date, request.start_date, request.end_date, request_count, self._settings),
                 provider_steps=lambda: _build_quote_steps(request_freq, request_count, self._settings),
-                source_order=self._settings.get_contract_source_order("indexes.quotes.daily", ("tushare", "efinance", "akshare", "mootdx", "opentdx")),
+                source_order=self._settings.get_contract_source_order("indexes.quotes.daily", INDEX_QUOTE_SOURCE_ORDER),
                 base_items=local_items,
                 base_source_name="fact.index_bar_1d",
                 store_enabled=store_enabled,
