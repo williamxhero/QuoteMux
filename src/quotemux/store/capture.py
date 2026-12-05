@@ -561,17 +561,21 @@ class CapturePolicyUnavailable(ConnectionError):
 class CapturePolicyRepository:
     def list(self) -> tuple[CapturePolicy, ...]:
         if not _ensure_capture_schema():
-            return ()
+            raise CapturePolicyUnavailable("采集策略存储暂不可用")
+        # A successful query always returns a row, even when there are no policies.
         frame = query_dataframe(
             """
             select capability_id, enabled, cadence, run_time, timezone, weekday,
                    month, month_day, scope_profile, window_count, batch_size, notes
-            from capability_capture_policy
+            from (values (1)) as storage_probe(id)
+            left join capability_capture_policy on true
             order by capability_id asc
             """,
             (),
         )
         if _is_empty_dataframe(frame):
+            raise CapturePolicyUnavailable("采集策略存储暂不可用")
+        if pd.isna(frame.iloc[0]["capability_id"]):
             return ()
         return tuple(_policy_from_row(row) for row in frame.to_dict("records") if is_independently_configurable_capability_id(str(row["capability_id"])))
 
