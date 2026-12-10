@@ -6,7 +6,11 @@ from typing import Callable
 
 from quotemux.capabilities import get_capability_config_root, is_known_capability_id
 from quotemux.store.capture import CapturePolicyUpdate, QuoteMuxCaptureJob
-from quotemux.store.postgres import CACHE_NEVER_EXPIRE_TTL_SECONDS, CachePolicy, get_postgres_cache_store
+from quotemux.store.postgres import (
+    CACHE_NEVER_EXPIRE_TTL_SECONDS,
+    CachePolicy,
+    get_postgres_cache_store,
+)
 
 
 @dataclass(frozen=True)
@@ -168,6 +172,9 @@ class QuoteMuxCaptureAdmin:
 
     def run_capture(self, capability_id: str) -> dict[str, object]:
         return self._job.run_capture(get_capability_config_root(capability_id))
+
+    def resume_capture_checkpoint(self, capability_id: str, source_run_id: int) -> dict[str, object]:
+        return self._job.resume_capture_checkpoint(get_capability_config_root(capability_id), source_run_id)
 
     def run_repair(
         self,
