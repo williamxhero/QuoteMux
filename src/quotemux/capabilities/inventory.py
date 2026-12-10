@@ -191,6 +191,7 @@ INTERNAL_CAPABILITY_IDS = (
     "funds.etf.profile",
     "stocks.factors.adj.snapshot",
     "stocks.finance.report_disclosures",
+    "stocks.indicators.price_band_snapshot",
 )
 
 _API_PATHS_BY_CAPABILITY: dict[str, list[str]] = {}
@@ -273,6 +274,8 @@ def _infer_key_fields(capability_id: str) -> tuple[str, ...]:
         return ("code", "trade_time", "freq")
     if capability_id in {"stocks.indicators.money_flow", "stocks.indicators.money_flow.snapshot"}:
         return ("code", "trade_date", "view")
+    if capability_id == "stocks.indicators.price_band_snapshot":
+        return ("market", "code", "trade_date")
     if capability_id.startswith("stocks.profile."):
         return ("code",)
     if capability_id == "stocks.finance.report_disclosures":
@@ -357,6 +360,8 @@ def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
         return ("tushare", "akshare", "mootdx", "opentdx")
     if capability_id == "stocks.quotes.daily_snapshot":
         return ("tushare", "efinance", "mootdx", "akshare", "opentdx", "a_stock_data")
+    if capability_id == "stocks.indicators.price_band_snapshot":
+        return ("a_stock_data",)
     if capability_id in {"indexes.members"}:
         return ("tushare", "efinance", "mootdx", "akshare")
     if capability_id.startswith("markets.calendar."):
@@ -488,7 +493,7 @@ def _build_capability_definitions() -> tuple[CapabilityDefinition, ...]:
                 key_fields=_infer_key_fields(capability_id),
                 default_merge_strategy=(
                     MERGE_STRATEGY_PRIORITY_FALLBACK
-                    if capability_id == "funds.etf.quotes.daily"
+                    if capability_id in {"funds.etf.quotes.daily", "stocks.indicators.price_band_snapshot"}
                     else _default_merge_strategy(result_shape)
                 ),
                 allowed_packages=_infer_allowed_packages(capability_id),

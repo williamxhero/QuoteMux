@@ -5,6 +5,7 @@ from typing import Sequence
 
 from psycopg.types.json import Jsonb
 
+from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.infra.common import format_date_value
 from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe
 
@@ -17,6 +18,23 @@ GAP_RESOLVED = "resolved"
 GAP_INELIGIBLE_SUSPENDED = "ineligible_suspended"
 
 INTRADAY_CAPABILITY_ID = "stocks.quotes.intraday"
+
+# Both audit and scheduled capture must count the same committed minute facts.
+# The fact primary key makes each (market, code, standard time) unique.
+STOCK_1M_FACT_COVERAGE_SQL = """
+    select bars.market, bars.code, count(*)::integer as bar_count
+    from fact.stock_bar_1m bars
+    where bars.bar_time >= %s::date
+      and bars.bar_time < %s::date + interval '1 day'
+      and bars.bar_time::time in (select unnest(%s::time[]))
+      and bars.open is not null
+      and bars.high is not null
+      and bars.low is not null
+      and bars.close is not null
+      and bars.volume is not null
+      and bars.amount is not null
+    group by bars.market, bars.code
+"""
 
 
 @dataclass(frozen=True)
@@ -446,7 +464,7 @@ class CaptureGapRepository:
 
     def _audit_intraday_date(self, trade_date: str) -> None:
         if not execute_sql(
-            """
+            f"""
             with expected as (
                 select daily.market, daily.code
                 from fact.stock_daily_1d daily
@@ -460,34 +478,23 @@ class CaptureGapRepository:
                         and daily.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
                   )
             ), actual as (
-                select bars.code, count(*)::integer as bar_count
-                from fact.stock_bar_1m bars
-                where bars.bar_time >= %s::date
-                  and bars.bar_time < %s::date + interval '1 day'
-                  and (
-                        bars.bar_time::time between time '09:31:00' and time '11:30:00'
-                     or bars.bar_time::time between time '13:01:00' and time '15:00:00'
-                  )
-                  and bars.open is not null
-                  and bars.high is not null
-                  and bars.low is not null
-                  and bars.close is not null
-                group by bars.code
+                {STOCK_1M_FACT_COVERAGE_SQL}
             )
             insert into market_data_intraday_coverage_daily (
                 capability_id, market, code, trade_date, expected_count, actual_count, audited_at
             )
-            select %s, expected.market, expected.code, %s::date, 240,
+            select %s, expected.market, expected.code, %s::date, %s,
                    coalesce(actual.bar_count, 0), now()
             from expected
-            left join actual on actual.code = expected.code
+            left join actual on actual.market = expected.market and actual.code = expected.code
             on conflict (capability_id, code, trade_date) do update
             set market = excluded.market,
                 expected_count = excluded.expected_count,
                 actual_count = excluded.actual_count,
                 audited_at = now()
             """,
-            (trade_date, trade_date, trade_date, INTRADAY_CAPABILITY_ID, trade_date),
+            (trade_date, trade_date, trade_date, list(EXPECTED_INTRADAY_BAR_TIMES["1m"]),
+             INTRADAY_CAPABILITY_ID, trade_date, len(EXPECTED_INTRADAY_BAR_TIMES["1m"])),
         ):
             raise RuntimeError(f"股票 1m 单日覆盖审计失败: trade_date={trade_date}")
         if not execute_sql(

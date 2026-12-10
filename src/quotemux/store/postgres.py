@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 import hashlib
 import json
+from threading import Lock
 from typing import Sequence
 
 import pandas as pd
@@ -327,6 +328,8 @@ def _key_fields_for_capability(capability_id: str) -> tuple[str, ...]:
 def _request_scope_fields_for_capability(capability_id: str) -> tuple[str, ...]:
     if capability_id == "indexes.catalog":
         return ("observation_scope",)
+    if capability_id == "stocks.reference.bse_code_mappings":
+        return ("reference_revision", "old_code", "new_code", "status")
     if capability_id == "futures.contracts.catalog":
         return ("codes", "include_expired")
     if capability_id == "futures.contracts.main_mapping":
@@ -546,7 +549,7 @@ SCHEMA_SQL = (
 
 
 _SCHEMA_READY = False
-_SCHEMA_FAILED = False
+_SCHEMA_LOCK = Lock()
 
 
 def _serialize_value(value: object) -> object:
@@ -653,16 +656,18 @@ def _is_empty_dataframe(frame: pd.DataFrame) -> bool:
 
 
 def _ensure_schema() -> bool:
-    global _SCHEMA_FAILED, _SCHEMA_READY
-    if is_strict_public_read():
+    global _SCHEMA_READY
+    if is_strict_public_read() or _SCHEMA_READY:
         return True
-    if _SCHEMA_READY:
-        return True
-    if _SCHEMA_FAILED:
-        return False
+    with _SCHEMA_LOCK:
+        if not _SCHEMA_READY:
+            _SCHEMA_READY = _initialize_cache_schema()
+        return _SCHEMA_READY
+
+
+def _initialize_cache_schema() -> bool:
     for statement in SCHEMA_SQL:
         if not execute_sql(statement):
-            _SCHEMA_FAILED = True
             return False
     params = [
         (
@@ -679,7 +684,7 @@ def _ensure_schema() -> bool:
         )
         for spec in DEFAULT_POLICY_SPECS
     ]
-    ok = execute_many(
+    return execute_many(
         """
         insert into capability_cache_policy (
             capability_id, enabled, read_enabled, write_enabled, ttl_seconds,
@@ -695,9 +700,6 @@ def _ensure_schema() -> bool:
         """,
         params,
     )
-    _SCHEMA_READY = ok
-    _SCHEMA_FAILED = not ok
-    return ok
 
 
 class CachePolicyRepository:
@@ -1112,7 +1114,10 @@ def _time_range_from_request(request_identity: dict[str, object]) -> tuple[datet
 
 
 def _request_scopes(policy: CachePolicy, request_identity: dict[str, object]) -> tuple[CacheScope, ...]:
-    if (
+    if policy.capability_id == "stocks.reference.bse_code_mappings":
+        # These filters apply across historical switch dates.
+        time_start, time_end = datetime.min, datetime.max
+    elif (
         policy.capability_id == "stocks.finance.main_business"
         and _normalize_text(request_identity.get("report_period", "")) == ""
         and _normalize_text(request_identity.get("start_period", "")) == ""

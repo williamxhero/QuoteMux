@@ -96,6 +96,7 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     _policy("stocks.indicators.money_flow.snapshot", False, "daily", 180),
     _policy("stocks.indicators.margin.snapshot", False, "daily", 365),
     _policy("stocks.indicators.premarket", True, "daily", 30),
+    _policy("stocks.indicators.price_band_snapshot", False, "daily", 0),
     _policy("stocks.indicators.risk_flags", True, "daily", 180),
     _policy("stocks.ownership.ccass_holding_details", False, "daily", 180),
     _policy("stocks.ownership.ccass_holdings", False, "daily", 180),
