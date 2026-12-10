@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from calendar import monthrange
-from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
 import hashlib
 import json
 import os
 import time as time_module
+from calendar import monthrange
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
 from typing import Callable, Protocol, Sequence
 from zoneinfo import ZoneInfo
 
@@ -16,26 +16,53 @@ from platform_models import IndexCatalogItem
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from quotemux.infra.common import format_date_value
-from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe
-from quotemux.infra.db.config import DB_CONNECT_TIMEOUT, DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER
-from quotemux.infra.db.reference_reads import load_concept_catalog_frame, load_derivable_concept_ids_frame, load_index_catalog_frame, load_stock_active_codes_frame, load_trade_calendar_frame
-from quotemux.capabilities import get_capability_config_root, is_independently_configurable_capability_id
+from quotemux.capabilities import (
+    get_capability_config_root,
+    is_independently_configurable_capability_id,
+)
 from quotemux.capabilities.inventory import list_capability_ids
 from quotemux.concepts import QuoteMuxConcepts
 from quotemux.fact_ref_writes import get_fact_ref_writer
+from quotemux.infra.common import format_date_value
+from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe
+from quotemux.infra.db.config import (
+    DB_CONNECT_TIMEOUT,
+    DB_HOST,
+    DB_NAME,
+    DB_PASSWORD,
+    DB_PORT,
+    DB_USER,
+)
+from quotemux.infra.db.reference_reads import (
+    load_concept_catalog_frame,
+    load_derivable_concept_ids_frame,
+    load_index_catalog_frame,
+    load_stock_active_codes_frame,
+    load_trade_calendar_frame,
+)
 from quotemux.reports import ContractReport
 from quotemux.requests.indexes import IndexMembersRequest, IndexQuotesRequest
 from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
-from quotemux.store.planner import CacheMissingPlanner, CacheMissingRange
-from quotemux.store.default_update_policy import get_capability_update_policy_default
-from quotemux.store.postgres import INDEX_CATALOG_OBSERVATION_PREFIX, INDEX_CATALOG_OBSERVATION_SOURCE, _ensure_schema, _field_values, _index_catalog_observation_receipt, _is_fresh, _is_index_catalog_observation_policy, _serialize_value as _serialize_cache_payload, _time_range_from_request, build_scope_identity, get_postgres_cache_store
-from quotemux.store.runtime import observe_snapshot_store_receipt, store_result
-from quotemux.store.capture_gaps import CaptureGap, CaptureGapRepository
 from quotemux.source_packages.registry import get_default_source_package_registry
+from quotemux.store.capture_gaps import CaptureGap, CaptureGapRepository
+from quotemux.store.default_update_policy import get_capability_update_policy_default
+from quotemux.store.planner import CacheMissingPlanner, CacheMissingRange
+from quotemux.store.postgres import (
+    INDEX_CATALOG_OBSERVATION_PREFIX,
+    INDEX_CATALOG_OBSERVATION_SOURCE,
+    _ensure_schema,
+    _field_values,
+    _index_catalog_observation_receipt,
+    _is_fresh,
+    _is_index_catalog_observation_policy,
+    _time_range_from_request,
+    build_scope_identity,
+    get_postgres_cache_store,
+)
+from quotemux.store.postgres import _serialize_value as _serialize_cache_payload
+from quotemux.store.runtime import observe_snapshot_store_receipt, store_result
 from quotemux.strict_read import reject_in_strict_public_read
-
 
 CAPTURE_RUNNING = "running"
 CAPTURE_SUCCESS = "success"
@@ -158,6 +185,18 @@ class DefaultCapturePolicySpec:
 class CaptureRequest:
     capability_id: str
     request_identity: dict[str, object]
+
+
+@dataclass(frozen=True)
+class CaptureRequestPlan:
+    capability_id: str
+    planned_time: datetime
+    manifest: dict[str, object]
+    manifest_sha256: str
+
+
+class CaptureCheckpointError(ValueError):
+    """A persisted capture checkpoint cannot be resumed without ambiguity."""
 
 
 @dataclass(frozen=True)
@@ -336,6 +375,16 @@ CAPTURE_SCHEMA_SQL = (
     """,
     "create index if not exists idx_capture_runs_capability_time on capability_capture_runs (capability_id, started_at desc)",
     "create index if not exists idx_capture_runs_status_time on capability_capture_runs (status, started_at desc)",
+    """
+    create table if not exists capability_capture_request_plans (
+        capability_id text not null,
+        planned_time timestamp without time zone not null,
+        manifest jsonb not null,
+        manifest_sha256 text not null,
+        created_at timestamp without time zone not null default now(),
+        primary key (capability_id, planned_time)
+    )
+    """,
 )
 
 
@@ -535,6 +584,67 @@ def _serialize_value(value: object) -> object:
     return value
 
 
+def _request_manifest(
+    capability_id: str,
+    planned_time: datetime,
+    request_limit: int,
+    requests: Sequence[CaptureRequest],
+) -> dict[str, object]:
+    return {
+        "version": 1,
+        "capability_id": get_capability_config_root(capability_id),
+        "planned_time": _serialize_value(planned_time),
+        "request_limit": request_limit,
+        "requests": [
+            {
+                "capability_id": get_capability_config_root(request.capability_id),
+                "request_identity": _serialize_value(request.request_identity),
+            }
+            for request in requests
+        ],
+    }
+
+
+def _request_manifest_sha256(manifest: dict[str, object]) -> str:
+    payload = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _requests_from_manifest(
+    capability_id: str,
+    planned_time: datetime,
+    manifest: dict[str, object],
+    manifest_sha256: str,
+) -> tuple[CaptureRequest, ...]:
+    if _request_manifest_sha256(manifest) != manifest_sha256:
+        raise CaptureCheckpointError("persisted request manifest hash mismatch")
+    version = manifest.get("version")
+    if not isinstance(version, int) or isinstance(version, bool) or version != 1:
+        raise CaptureCheckpointError("unsupported request manifest version")
+    if manifest.get("capability_id") != get_capability_config_root(capability_id):
+        raise CaptureCheckpointError("request manifest capability mismatch")
+    if manifest.get("planned_time") != _serialize_value(planned_time):
+        raise CaptureCheckpointError("request manifest planned_time mismatch")
+    rows = manifest.get("requests")
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise CaptureCheckpointError("request manifest has invalid requests")
+    request_limit = manifest.get("request_limit")
+    if not isinstance(request_limit, int) or isinstance(request_limit, bool) or request_limit < 1:
+        raise CaptureCheckpointError("request manifest has invalid request_limit")
+    requests: list[CaptureRequest] = []
+    seen_identities: set[str] = set()
+    for row in rows:
+        request_identity = row.get("request_identity")
+        if row.get("capability_id") != get_capability_config_root(capability_id) or not isinstance(request_identity, dict):
+            raise CaptureCheckpointError("request manifest request identity mismatch")
+        identity_key = json.dumps(request_identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if identity_key in seen_identities:
+            raise CaptureCheckpointError("request manifest contains duplicate request identities")
+        seen_identities.add(identity_key)
+        requests.append(CaptureRequest(capability_id, request_identity))
+    return tuple(requests)
+
+
 def _validate_capture_policy(policy: CapturePolicy) -> None:
     if policy.cadence not in VALID_CADENCES:
         raise ValueError(f"未知 capture 周期: {policy.cadence}")
@@ -662,7 +772,7 @@ class CaptureRunRepository:
                    row_count, coverage_count, error_message, detail_json
             from capability_capture_runs
             {where_sql}
-            order by started_at desc
+            order by started_at desc, id desc
             limit %s
             """,
             tuple(params),
@@ -681,7 +791,7 @@ class CaptureRunRepository:
                    row_count, coverage_count, error_message, detail_json
             from capability_capture_runs
             where capability_id = %s and planned_time = %s
-            order by started_at desc
+            order by started_at desc, id desc
             limit 1
             """,
             (root_capability_id, planned_time),
@@ -781,7 +891,7 @@ class CaptureRunRepository:
                    row_count, coverage_count, error_message, detail_json
             from capability_capture_runs
             where capability_id = %s and planned_time = %s
-            order by started_at desc
+            order by started_at desc, id desc
             limit 1
             """,
             (root_capability_id, planned_time),
@@ -861,6 +971,62 @@ class CaptureRunRepository:
         if row is None:
             raise ValueError("repair run 不存在、未成功、非 catalog 或 publication snapshot/checksum 不匹配")
         return _run_from_row(row)
+
+
+class CaptureRequestPlanRepository:
+    """Store one immutable, ordered request plan for a bounded scheduled capture."""
+
+    def get(self, capability_id: str, planned_time: datetime) -> CaptureRequestPlan | None:
+        if not _ensure_capture_schema():
+            raise RuntimeError("capture schema 初始化失败")
+        root_capability_id = get_capability_config_root(capability_id)
+        frame = query_dataframe(
+            """
+            select capability_id, planned_time, manifest, manifest_sha256
+            from capability_capture_request_plans
+            where capability_id = %s and planned_time = %s
+            limit 1
+            """,
+            (root_capability_id, planned_time),
+        )
+        if _is_empty_dataframe(frame):
+            return None
+        row = frame.iloc[0].to_dict()
+        manifest = row["manifest"]
+        if isinstance(manifest, str):
+            manifest = json.loads(manifest)
+        if not isinstance(manifest, dict):
+            raise CaptureCheckpointError("persisted request manifest is not an object")
+        return CaptureRequestPlan(
+            capability_id=str(row["capability_id"]),
+            planned_time=_datetime_from_value(row["planned_time"]),
+            manifest=manifest,
+            manifest_sha256=str(row["manifest_sha256"]),
+        )
+
+    def create_if_absent(self, plan: CaptureRequestPlan) -> CaptureRequestPlan:
+        if not _ensure_capture_schema():
+            raise RuntimeError("capture schema 初始化失败")
+        root_capability_id = get_capability_config_root(plan.capability_id)
+        if not execute_sql(
+            """
+            insert into capability_capture_request_plans (
+                capability_id, planned_time, manifest, manifest_sha256
+            ) values (%s, %s, %s, %s)
+            on conflict (capability_id, planned_time) do nothing
+            """,
+            (
+                root_capability_id,
+                plan.planned_time,
+                Jsonb(plan.manifest),
+                plan.manifest_sha256,
+            ),
+        ):
+            raise RuntimeError("capture request plan 保存失败")
+        stored = self.get(root_capability_id, plan.planned_time)
+        if stored is None:
+            raise RuntimeError("capture request plan 保存后读回失败")
+        return stored
 
 
 class PostgresAdvisoryLock:
@@ -2213,6 +2379,7 @@ class QuoteMuxCaptureJob:
         gaps: CaptureGapRepository | None = None,
         back_adjusted_repair_evidence: BackAdjustedRepairEvidenceRegistry | None = None,
         dataset_version_guard: DatasetVersionGuard | None = None,
+        request_plans: CaptureRequestPlanRepository | None = None,
     ) -> None:
         if runtime is None:
             from quotemux.runtime import QuoteMux
@@ -2222,6 +2389,7 @@ class QuoteMuxCaptureJob:
             self._runtime = runtime
         self._policies = policies or CapturePolicyRepository()
         self._runs = runs or CaptureRunRepository()
+        self._request_plans = request_plans or CaptureRequestPlanRepository()
         self._locks = locks or PostgresAdvisoryLockFactory()
         self._now_provider = now_provider or _current_datetime
         self._cache_store = cache_store or get_postgres_cache_store()
@@ -2326,7 +2494,119 @@ class QuoteMuxCaptureJob:
         if not lock.acquire():
             run = self._create_finished_run(policy, actual_planned_time, CAPTURE_SKIPPED, 0, 0, "", {"reason": "advisory_lock_busy"})
             return self._run_to_dict(run)
+        try:
+            if root_capability_id == "concepts.members":
+                previous = self._runs.latest_for_planned_time(root_capability_id, actual_planned_time)
+                if (
+                    previous is not None
+                    and previous.status == CAPTURE_PARTIAL
+                    and self._request_plans.get(root_capability_id, actual_planned_time) is None
+                ):
+                    raise CaptureCheckpointError("legacy partial capture has no immutable request manifest")
+        except Exception:
+            lock.release()
+            raise
         return self._run_capture_requests(policy, None, {"mode": "scheduled"}, actual_planned_time, lock)
+
+    def resume_capture_checkpoint(self, capability_id: str, source_run_id: int) -> dict[str, object]:
+        root_capability_id = get_capability_config_root(capability_id)
+        if root_capability_id != "concepts.members":
+            raise CaptureCheckpointError("checkpoint resume is only supported for concepts.members")
+        lock = self._locks.create(root_capability_id)
+        if not lock.acquire():
+            raise CaptureCheckpointError("capture checkpoint capability lock is busy")
+        handed_off = False
+        try:
+            source_run = self._runs.get_by_id(source_run_id)
+            if source_run is None or source_run.capability_id != root_capability_id:
+                raise CaptureCheckpointError("source run does not exist for this capability")
+            if source_run.status != CAPTURE_PARTIAL or source_run.detail_json.get("mode") != "scheduled":
+                raise CaptureCheckpointError("source run is not a scheduled partial checkpoint")
+            latest = self._runs.latest_for_planned_time(root_capability_id, source_run.planned_time)
+            if latest is None or latest.id != source_run.id or latest.status != CAPTURE_PARTIAL:
+                raise CaptureCheckpointError("source run is not the latest partial checkpoint")
+            policy = self._get_policy(root_capability_id)
+            cache_policy = self._cache_store.get_policy(root_capability_id)
+            if not policy.enabled:
+                raise CaptureCheckpointError("capture policy is disabled")
+            if cache_policy is None or not cache_policy.write_enabled:
+                raise CaptureCheckpointError("capture cache writes are disabled")
+            if policy.window_count < 1 or policy.batch_size < 1:
+                raise CaptureCheckpointError("capture checkpoint policy has an empty window")
+            plan = self._request_plans.get(root_capability_id, source_run.planned_time)
+            if plan is None:
+                raise CaptureCheckpointError("source run has no immutable request manifest")
+            if source_run.detail_json.get("request_manifest_sha256") != plan.manifest_sha256:
+                raise CaptureCheckpointError("source run request manifest hash does not match")
+            requests = _requests_from_manifest(root_capability_id, source_run.planned_time, plan.manifest, plan.manifest_sha256)
+            manifest_request_limit = plan.manifest["request_limit"]
+            detail = source_run.detail_json
+            request_total = detail.get("request_total")
+            request_start = detail.get("request_start_index")
+            request_next = detail.get("request_next_index")
+            checkpoint_request_limit = detail.get("request_limit")
+            completed = detail.get("completed_request_count")
+            if any(not isinstance(value, int) or isinstance(value, bool) for value in (request_total, request_start, request_next, checkpoint_request_limit, completed)):
+                raise CaptureCheckpointError("source run checkpoint indexes are invalid")
+            if request_total != len(requests) or request_start < 0 or request_next > request_total or request_next < request_start:
+                raise CaptureCheckpointError("source run checkpoint indexes do not match the manifest")
+            if request_total < 1 or manifest_request_limit < 1 or checkpoint_request_limit < 1:
+                raise CaptureCheckpointError("source run checkpoint window size is invalid")
+            if checkpoint_request_limit != manifest_request_limit:
+                raise CaptureCheckpointError("source run request_limit does not match its manifest")
+            if request_next != min(request_total, request_start + manifest_request_limit):
+                raise CaptureCheckpointError("source run checkpoint window size is inconsistent")
+            if completed != request_next - request_start or detail.get("failed_batches"):
+                raise CaptureCheckpointError("source run checkpoint completion is inconsistent")
+            checkpoint_source_run_id = detail.get("checkpoint_source_run_id")
+            if request_start == 0:
+                if checkpoint_source_run_id is not None:
+                    raise CaptureCheckpointError("initial checkpoint must not name a parent run")
+            else:
+                if not isinstance(checkpoint_source_run_id, int) or isinstance(checkpoint_source_run_id, bool):
+                    raise CaptureCheckpointError("non-initial checkpoint has no source run link")
+                parent = self._runs.get_by_id(checkpoint_source_run_id)
+                if (
+                    parent is None
+                    or parent.capability_id != root_capability_id
+                    or parent.planned_time != source_run.planned_time
+                    or parent.status != CAPTURE_PARTIAL
+                    or parent.detail_json.get("request_manifest_sha256") != plan.manifest_sha256
+                    or parent.detail_json.get("request_next_index") != request_start
+                    or parent.detail_json.get("request_total") != request_total
+                ):
+                    raise CaptureCheckpointError("checkpoint source run link is not contiguous")
+            partial_batches = detail.get("partial_batches")
+            if not isinstance(partial_batches, list) or len(partial_batches) != 1 or not (
+                isinstance(partial_batches[0], dict)
+                and partial_batches[0].get("checkpoint") == "pending"
+                and partial_batches[0].get("next_request_index") == request_next
+                and partial_batches[0].get("request_total") == request_total
+            ):
+                raise CaptureCheckpointError("source run has no matching pending checkpoint")
+            if request_next >= request_total:
+                raise CaptureCheckpointError("source request plan is already complete")
+            next_index = min(request_total, request_next + manifest_request_limit)
+            window = requests[request_next:next_index]
+            if len(window) != next_index - request_next:
+                raise CaptureCheckpointError("request manifest next window is incomplete")
+            run_detail = {
+                "mode": "scheduled",
+                "source_run_id": source_run.id,
+                "resume_source_run_id": source_run.id,
+                "request_manifest_sha256": plan.manifest_sha256,
+                "request_total": request_total,
+                "request_start_index": request_next,
+                "request_next_index": next_index,
+                "request_limit": manifest_request_limit,
+                "checkpoint_source_run_id": source_run.id,
+                "checkpoint_window": True,
+            }
+            handed_off = True
+            return self._run_capture_requests(policy, window, run_detail, source_run.planned_time, lock)
+        finally:
+            if not handed_off:
+                lock.release()
 
     @staticmethod
     def repair_fingerprint(dataset: str, scope: dict[str, object], dataset_version: str = "") -> str:
@@ -2436,7 +2716,60 @@ class QuoteMuxCaptureJob:
         run: CaptureRun | None = None
         try:
             all_requests = build_capture_requests(policy, _policy_local_now(policy, self._now_provider())) if requests is None else tuple(requests)
-            actual_requests, checkpoint = self._request_checkpoint_window(policy, actual_planned_time, all_requests)
+            if (
+                policy.capability_id == "concepts.members"
+                and run_detail.get("mode") == "scheduled"
+                and run_detail.get("checkpoint_window") is not True
+            ):
+                plan = self._request_plans.get(policy.capability_id, actual_planned_time)
+                if plan is None:
+                    manifest = _request_manifest(
+                        policy.capability_id,
+                        actual_planned_time,
+                        policy.batch_size,
+                        all_requests,
+                    )
+                    plan = self._request_plans.create_if_absent(
+                        CaptureRequestPlan(
+                            capability_id=policy.capability_id,
+                            planned_time=actual_planned_time,
+                            manifest=manifest,
+                            manifest_sha256=_request_manifest_sha256(manifest),
+                        )
+                    )
+                all_requests = _requests_from_manifest(
+                    policy.capability_id,
+                    actual_planned_time,
+                    plan.manifest,
+                    plan.manifest_sha256,
+                )
+                run_detail = {**run_detail, "request_manifest_sha256": plan.manifest_sha256}
+            if run_detail.get("checkpoint_window") is True:
+                actual_requests = all_requests
+                checkpoint = {
+                    key: run_detail[key]
+                    for key in (
+                        "request_total",
+                        "request_start_index",
+                        "request_next_index",
+                        "request_limit",
+                        "checkpoint_source_run_id",
+                    )
+                    if key in run_detail
+                }
+                if checkpoint.get("request_next_index", 0) - checkpoint.get("request_start_index", 0) != len(actual_requests):
+                    raise CaptureCheckpointError("explicit checkpoint window length does not match its indexes")
+            else:
+                actual_requests, checkpoint = self._request_checkpoint_window(
+                    policy,
+                    actual_planned_time,
+                    all_requests,
+                    request_limit=(
+                        int(plan.manifest["request_limit"])
+                        if policy.capability_id == "concepts.members" and run_detail.get("mode") == "scheduled"
+                        else None
+                    ),
+                )
             starting_detail = {"phase": "执行中", **run_detail, **checkpoint}
             run = self._runs.create(policy.capability_id, CAPTURE_RUNNING, actual_planned_time, starting_detail)
             update_progress = getattr(self._runs, "update_progress", None)
@@ -2512,6 +2845,7 @@ class QuoteMuxCaptureJob:
         policy: CapturePolicy,
         planned_time: datetime,
         requests: Sequence[CaptureRequest],
+        request_limit: int | None = None,
     ) -> tuple[tuple[CaptureRequest, ...], dict[str, int]]:
         """Bound long captures; minute gaps are rebuilt from facts on each retry."""
         all_requests = tuple(requests)
@@ -2527,15 +2861,47 @@ class QuoteMuxCaptureJob:
             return all_requests, {"request_total": len(all_requests), "request_start_index": 0, "request_next_index": len(all_requests)}
         previous = self._runs.latest_for_planned_time(policy.capability_id, planned_time)
         previous_detail = previous.detail_json if previous is not None and previous.status == CAPTURE_PARTIAL else {}
-        start_index = max(0, min(len(all_requests), int(previous_detail.get("request_next_index", 0) or 0)))
-        request_limit = max(1, policy.batch_size)
+        previous_start = previous_detail.get("request_start_index")
+        previous_next = previous_detail.get("request_next_index")
+        previous_total = previous_detail.get("request_total")
+        previous_partial = previous_detail.get("partial_batches")
+        has_contiguous_checkpoint = (
+            isinstance(previous_start, int)
+            and not isinstance(previous_start, bool)
+            and isinstance(previous_next, int)
+            and not isinstance(previous_next, bool)
+            and previous_total == len(all_requests)
+            and isinstance(previous_partial, list)
+            and len(previous_partial) == 1
+            and isinstance(previous_partial[0], dict)
+            and previous_partial[0].get("checkpoint") == "pending"
+            and previous_partial[0].get("next_request_index") == previous_next
+            and previous_partial[0].get("request_total") == len(all_requests)
+            and previous_next > previous_start
+            and not previous_detail.get("failed_batches")
+        )
+        retry_window_start = (
+            previous_start
+            if isinstance(previous_start, int)
+            and not isinstance(previous_start, bool)
+            and isinstance(previous_next, int)
+            and not isinstance(previous_next, bool)
+            and previous_total == len(all_requests)
+            and 0 <= previous_start < previous_next <= len(all_requests)
+            else 0
+        )
+        start_index = previous_next if has_contiguous_checkpoint else retry_window_start
+        request_limit = max(1, request_limit if request_limit is not None else policy.batch_size)
         selected = all_requests[start_index:start_index + request_limit]
-        return selected, {
+        checkpoint = {
             "request_total": len(all_requests),
             "request_start_index": start_index,
             "request_next_index": start_index + len(selected),
             "request_limit": request_limit,
         }
+        if start_index > 0 and previous is not None:
+            checkpoint["checkpoint_source_run_id"] = previous.id
+        return selected, checkpoint
 
     def _execute_requests(
         self,

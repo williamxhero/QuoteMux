@@ -2,8 +2,17 @@ from __future__ import annotations
 
 from datetime import time
 
-from quotemux.store.admin import CachePolicyUpdate, CapturePolicyPayload, QuoteMuxCacheAdmin, QuoteMuxCaptureAdmin
-from quotemux.store.timeout_admin import CapabilityTimeoutPolicyUpdate, ProviderTimeoutPolicyUpdate, QuoteMuxTimeoutAdmin
+from quotemux.store.admin import (
+    CachePolicyUpdate,
+    CapturePolicyPayload,
+    QuoteMuxCacheAdmin,
+    QuoteMuxCaptureAdmin,
+)
+from quotemux.store.timeout_admin import (
+    CapabilityTimeoutPolicyUpdate,
+    ProviderTimeoutPolicyUpdate,
+    QuoteMuxTimeoutAdmin,
+)
 
 
 def get_admin_cache_policies() -> tuple[dict[str, object], ...]:
@@ -87,6 +96,10 @@ def get_admin_capture_runs(capability_id: str = "", status: str = "", limit: int
 
 def post_admin_run_capture(capability_id: str) -> dict[str, object]:
     return QuoteMuxCaptureAdmin().run_capture(capability_id)
+
+
+def post_admin_resume_capture_checkpoint(capability_id: str, source_run_id: int) -> dict[str, object]:
+    return QuoteMuxCaptureAdmin().resume_capture_checkpoint(capability_id, source_run_id)
 
 
 def post_admin_run_repair(dataset: str, scope: dict[str, object], dataset_version: str = "") -> dict[str, object]:
