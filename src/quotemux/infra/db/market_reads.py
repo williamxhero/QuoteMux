@@ -702,6 +702,7 @@ def load_index_daily_frame(index_codes: list[str], start_date: str, end_date: st
             day_rows.low,
             day_rows.close,
             {_optional_column(existing_columns, "pre_close")},
+            {_optional_column(existing_columns, "change")},
             {_optional_column(existing_columns, "pct_chg")},
             {_optional_column(existing_columns, "volume")},
             {_optional_column(existing_columns, "amount")}

@@ -39,6 +39,7 @@ MONEY_FLOW_REQUEST_CODE_BATCH_SIZE = 10
 HL_SIGNAL_RECENT_WINDOW_DAYS = 20
 LIMIT_PRICE_TOLERANCE = 0.001
 LIMIT_ORDER_AMOUNT_CAPABILITY = "stocks.signals.limit_order_amount"
+BSE_CODE_MAPPING_CACHE_REVISION = 1
 DAILY_QUOTE_SOURCE_ORDER = ("tushare", "efinance", "mootdx", "akshare", "opentdx")
 INTRADAY_QUOTE_SOURCE_ORDER = ("opentdx", "mootdx", "efinance", "akshare", "tushare")
 
@@ -2250,7 +2251,14 @@ class QuoteMuxStocks:
         )
 
     def get_bse_code_mappings(self, old_code: str, new_code: str, status: str) -> list[BSECodeMappingItem]:
-        store_identity = {"old_code": old_code, "new_code": new_code, "status": status}
+        old_code = normalize_stock_code(old_code)
+        new_code = normalize_stock_code(new_code)
+        store_identity = {
+            "reference_revision": BSE_CODE_MAPPING_CACHE_REVISION,
+            "old_code": old_code,
+            "new_code": new_code,
+            "status": status,
+        }
         handlers = {
             "get_bse_code_mappings": lambda instance: lambda: _source_package_call(instance.package_id, "get_bse_code_mappings", old_code, new_code, status),
         }
@@ -2260,7 +2268,14 @@ class QuoteMuxStocks:
             BSECodeMappingItem,
             ("old_code", "new_code", "effective_date"),
             ("effective_date", "old_code", "new_code"),
-            lambda: self._source_list("stocks.reference.bse_code_mappings", handlers, ("tushare",), ("old_code", "new_code", "effective_date")),
+            lambda: self._source_list(
+                "stocks.reference.bse_code_mappings", handlers, ("exchange_official", "tushare"),
+                ("old_code", "new_code", "effective_date"),
+            ),
+            payload_builder=lambda items: [
+                {**item.model_dump(), "reference_revision": BSE_CODE_MAPPING_CACHE_REVISION}
+                for item in items
+            ],
         )
 
     def get_hk_connect_targets(self, direction: str, status: str, effective_date: str) -> list[HKConnectTargetItem]:

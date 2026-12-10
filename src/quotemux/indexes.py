@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 
 from platform_models import IndexCatalogItem, IndexMemberItem, IndexQuoteItem
-from quotemux.infra.common import build_time_bounds, parse_date_text
+from quotemux.infra.common import build_time_bounds, normalize_index_code, parse_date_text
 from quotemux.runtime_core.executor import ProviderStep, SourceInstanceExecutor, run_fallback_chain_with_report
 from quotemux.common import build_missing_expected_date_ranges, ensure_limit, has_enough_stock_quote_rows, merge_model_lists, sort_items, trim_items_per_key
 from quotemux.fact_ref_writes import get_fact_ref_writer
-from quotemux.local_store import get_local_index_catalog, get_local_index_profile, get_local_index_quotes, get_local_stock_catalog
+from quotemux.local_store import get_local_index_catalog, get_local_index_profile, get_local_index_quotes, get_local_stock_catalog, get_local_trading_calendar
 from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query
 from quotemux.reports import ContractReport
 from quotemux.requests.indexes import IndexMembersRequest, IndexQuotesRequest
@@ -15,6 +15,9 @@ from quotemux.source_packages.registry import get_default_source_package_registr
 from quotemux.settings import QuoteMuxSettings
 from quotemux.store import load_store_result, store_result
 from quotemux.store.postgres import get_postgres_cache_store
+
+
+INDEX_QUOTE_SOURCE_ORDER = ("tushare", "efinance", "akshare", "mootdx", "opentdx", "csindex")
 
 
 def _source_package_call(package_id: str, handler_name: str, *args: object) -> object:
@@ -187,11 +190,38 @@ def _filter_usable_local_index_items(items: list[IndexQuoteItem], freq: str) -> 
     return [item for item in items if _is_index_quote_row_usable(item)]
 
 
+def index_daily_repair_gap(request: IndexQuotesRequest) -> str:
+    """Verify the fixed repair scope against durable daily facts and calendar rows."""
+    start = request.trade_date or request.start_date
+    end = request.trade_date or request.end_date
+    calendar = get_local_trading_calendar("SSE", start, end, None)
+    expected_days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+    calendar_dates = {item.trade_date for item in calendar}
+    if len(calendar_dates) != expected_days or any(day < start or day > end for day in calendar_dates):
+        return f"指数日线补采交易日历缺失: expected_days={expected_days} actual_days={len(calendar_dates)}"
+    open_dates = sorted(item.trade_date for item in calendar if item.is_open)
+    if not open_dates:
+        return "指数日线补采区间没有开市日"
+    items = get_local_index_quotes(request.index_codes, "1d", request.trade_date, request.start_date, request.end_date, None)
+    present = {(item.index_code, item.trade_time) for item in _filter_usable_local_index_items(items, "1d")}
+    missing_count = 0
+    samples = []
+    for code in request.index_codes:
+        for day in open_dates:
+            if (code, day) not in present:
+                missing_count += 1
+                if len(samples) < 10:
+                    samples.append(f"{code}:{day}")
+    if missing_count:
+        return f"指数日线补采事实覆盖不完整: missing={missing_count} sample={','.join(samples)}"
+    return ""
+
+
 def _build_quote_steps(request_freq: str, request_count: int | None, settings: QuoteMuxSettings) -> tuple[ProviderStep[IndexQuoteItem], ...]:
     handlers = {
         "get_index_quotes": lambda instance: lambda index_codes, missing_start, missing_end: _source_package_call(instance.package_id, "get_index_quotes", index_codes, request_freq, "", missing_start, missing_end, request_count),
     }
-    return SourceInstanceExecutor(settings).build_steps("indexes.quotes.daily", handlers, ("tushare", "efinance", "akshare", "mootdx", "opentdx"))
+    return SourceInstanceExecutor(settings).build_steps("indexes.quotes.daily", handlers, INDEX_QUOTE_SOURCE_ORDER)
 
 
 def _build_member_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[IndexMemberItem], ...]:
@@ -238,6 +268,10 @@ class QuoteMuxIndexes:
 
     def get_profile(self, index_code: str) -> IndexCatalogItem | None:
         store_identity = {"index_code": index_code}
+        local_items = get_local_index_profile(index_code)
+        canonical_code = normalize_index_code(index_code)
+        if not local_items and canonical_code and canonical_code != index_code:
+            local_items = get_local_index_profile(canonical_code)
         handlers = {
             "get_index_catalog": lambda instance: lambda: _source_package_call(instance.package_id, "get_index_catalog", index_code, "", "", "", ""),
         }
@@ -251,7 +285,7 @@ class QuoteMuxIndexes:
                 request_builder=lambda current_items: [()] if current_items == [] else [],
                 provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("indexes.profile", handlers, ("tushare",)),
                 source_order=self._settings.get_contract_source_order("indexes.profile", ("tushare",)),
-                base_items=get_local_index_profile(index_code),
+                base_items=local_items,
                 base_source_name="ref.index",
                 fact_ref_writer=get_fact_ref_writer("indexes.profile"),
             )
@@ -291,7 +325,7 @@ class QuoteMuxIndexes:
                 sort_fields=("index_code", "trade_time"),
                 request_builder=lambda items: _build_missing_quote_requests(request.index_codes, items, request_freq, request.trade_date, request.start_date, request.end_date, request_count, self._settings),
                 provider_steps=lambda: _build_quote_steps(request_freq, request_count, self._settings),
-                source_order=self._settings.get_contract_source_order("indexes.quotes.daily", ("tushare", "efinance", "akshare", "mootdx", "opentdx")),
+                source_order=self._settings.get_contract_source_order("indexes.quotes.daily", INDEX_QUOTE_SOURCE_ORDER),
                 base_items=local_items,
                 base_source_name="fact.index_bar_1d",
                 store_enabled=store_enabled,

@@ -5,9 +5,11 @@ import json
 import os
 import time as time_module
 from calendar import monthrange
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from typing import Callable, Protocol, Sequence
+from threading import Lock
+from typing import Callable, Iterator, Protocol, Sequence
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -21,10 +23,25 @@ from quotemux.capabilities import (
     is_independently_configurable_capability_id,
 )
 from quotemux.capabilities.inventory import list_capability_ids
+from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.concepts import QuoteMuxConcepts
-from quotemux.fact_ref_writes import get_fact_ref_writer
-from quotemux.infra.common import format_date_value
-from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe
+from quotemux.fact_ref_writes import (
+    StockIntradayCommitUnknown,
+    get_fact_ref_writer,
+    write_stock_intraday,
+)
+from quotemux.infra.common import (
+    format_date_value,
+    format_datetime_value,
+    normalize_stock_code,
+    parse_date_text,
+)
+from quotemux.infra.db.client import (
+    execute_many,
+    execute_sql,
+    query_dataframe,
+    stream_query_batches,
+)
 from quotemux.infra.db.config import (
     DB_CONNECT_TIMEOUT,
     DB_HOST,
@@ -34,7 +51,6 @@ from quotemux.infra.db.config import (
     DB_USER,
 )
 from quotemux.infra.db.reference_reads import (
-    load_concept_catalog_frame,
     load_derivable_concept_ids_frame,
     load_index_catalog_frame,
     load_stock_active_codes_frame,
@@ -45,7 +61,7 @@ from quotemux.requests.indexes import IndexMembersRequest, IndexQuotesRequest
 from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
 from quotemux.source_packages.registry import get_default_source_package_registry
-from quotemux.store.capture_gaps import CaptureGap, CaptureGapRepository
+from quotemux.store.capture_gaps import STOCK_1M_FACT_COVERAGE_SQL, CaptureGap, CaptureGapRepository
 from quotemux.store.default_update_policy import get_capability_update_policy_default
 from quotemux.store.planner import CacheMissingPlanner, CacheMissingRange
 from quotemux.store.postgres import (
@@ -392,7 +408,7 @@ _CACHE_MISSING_PLANNER = CacheMissingPlanner()
 
 
 _CAPTURE_SCHEMA_READY = False
-_CAPTURE_SCHEMA_FAILED = False
+_CAPTURE_SCHEMA_LOCK = Lock()
 
 _LEGACY_CAPTURE_ENABLED_OVERRIDES = {
     # This was enabled before the batch endpoint became the scheduled default.
@@ -401,17 +417,20 @@ _LEGACY_CAPTURE_ENABLED_OVERRIDES = {
 
 
 def _ensure_capture_schema() -> bool:
-    global _CAPTURE_SCHEMA_FAILED, _CAPTURE_SCHEMA_READY
+    global _CAPTURE_SCHEMA_READY
     if _CAPTURE_SCHEMA_READY:
         return True
-    if _CAPTURE_SCHEMA_FAILED:
-        return False
+    with _CAPTURE_SCHEMA_LOCK:
+        if not _CAPTURE_SCHEMA_READY:
+            _CAPTURE_SCHEMA_READY = _initialize_capture_schema()
+        return _CAPTURE_SCHEMA_READY
+
+
+def _initialize_capture_schema() -> bool:
     if not _ensure_schema():
-        _CAPTURE_SCHEMA_FAILED = True
         return False
     for statement in CAPTURE_SCHEMA_SQL:
         if not execute_sql(statement):
-            _CAPTURE_SCHEMA_FAILED = True
             return False
     # Existing rows predate provenance. Only rows that still exactly match the
     # former shipped defaults are safe to keep managing; every other row is a
@@ -449,14 +468,12 @@ def _ensure_capture_schema() -> bool:
         """,
         legacy_params,
     ):
-        _CAPTURE_SCHEMA_FAILED = True
         return False
     for statement in (
         "update capability_capture_policy set managed_by_default = false where managed_by_default is null",
         "alter table capability_capture_policy alter column managed_by_default set default true, alter column managed_by_default set not null",
     ):
         if not execute_sql(statement):
-            _CAPTURE_SCHEMA_FAILED = True
             return False
     params = [
         (
@@ -511,8 +528,6 @@ def _ensure_capture_schema() -> bool:
               )
             """
         )
-    _CAPTURE_SCHEMA_READY = ok
-    _CAPTURE_SCHEMA_FAILED = not ok
     return ok
 
 
@@ -688,37 +703,47 @@ def _validate_capture_policy(policy: CapturePolicy) -> None:
         raise ValueError("batch_size 必须大于 0")
 
 
+class CapturePolicyUnavailable(ConnectionError):
+    """Capture policy storage could not answer a lookup."""
+
+
 class CapturePolicyRepository:
     def list(self) -> tuple[CapturePolicy, ...]:
         if not _ensure_capture_schema():
-            return ()
+            raise CapturePolicyUnavailable("采集策略存储暂不可用")
+        # A successful query always returns a row, even when there are no policies.
         frame = query_dataframe(
             """
             select capability_id, enabled, cadence, run_time, timezone, weekday,
                    month, month_day, scope_profile, window_count, batch_size, notes
-            from capability_capture_policy
+            from (values (1)) as storage_probe(id)
+            left join capability_capture_policy on true
             order by capability_id asc
             """,
             (),
         )
         if _is_empty_dataframe(frame):
+            raise CapturePolicyUnavailable("采集策略存储暂不可用")
+        if pd.isna(frame.iloc[0]["capability_id"]):
             return ()
         return tuple(_policy_from_row(row) for row in frame.to_dict("records") if is_independently_configurable_capability_id(str(row["capability_id"])))
 
     def get(self, capability_id: str) -> CapturePolicy | None:
         if not _ensure_capture_schema():
-            return None
+            raise CapturePolicyUnavailable("采集策略存储暂不可用")
         root_capability_id = get_capability_config_root(capability_id)
         frame = query_dataframe(
             """
             select capability_id, enabled, cadence, run_time, timezone, weekday,
                    month, month_day, scope_profile, window_count, batch_size, notes
-            from capability_capture_policy
-            where capability_id = %s
+            from (values (%s::text)) as requested(id)
+            left join capability_capture_policy on capability_id = requested.id
             """,
             (root_capability_id,),
         )
         if _is_empty_dataframe(frame):
+            raise CapturePolicyUnavailable("采集策略存储暂不可用")
+        if pd.isna(frame.iloc[0]["capability_id"]):
             return None
         return _policy_from_row(frame.iloc[0].to_dict())
 
@@ -872,7 +897,8 @@ class CaptureRunRepository:
             params.append(get_capability_config_root(capability_id))
         clauses.append("started_at <= %s")
         params.append(started_before)
-        frame = query_dataframe(
+        # Deployment distinguishes an empty ledger from a failed observation.
+        batches = stream_query_batches(
             f"""
             select id, capability_id, status, planned_time, started_at, finished_at,
                    row_count, coverage_count, error_message, detail_json
@@ -882,9 +908,8 @@ class CaptureRunRepository:
             """,
             tuple(params),
         )
-        if _is_empty_dataframe(frame):
-            return ()
-        return tuple(_run_from_row(row) for row in frame.to_dict("records"))
+        with closing(batches):
+            return tuple(_run_from_row(row) for batch in batches for row in batch)
 
     def fail_stale_running(self, run_ids: tuple[int, ...], detail_json: dict[str, object]) -> bool:
         if run_ids == ():
@@ -1067,23 +1092,53 @@ class CaptureRequestPlanRepository:
         return stored
 
 
+def _connect_capture_lock_database() -> psycopg.Connection:
+    return psycopg.connect(
+        host=DB_HOST,
+        port=DB_PORT,
+        dbname=DB_NAME,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        connect_timeout=DB_CONNECT_TIMEOUT,
+        row_factory=dict_row,
+    )
+
+
+_CAPTURE_LOCK_SQL = "select pg_try_advisory_lock(hashtext(%s)) as locked"
+
+
+class CaptureMaintenanceBusy(RuntimeError):
+    """The capture locks could not be reserved for maintenance."""
+
+
+@contextmanager
+def reserve_capture_locks_for_maintenance() -> Iterator[None]:
+    """Exclude new capture work until the caller finishes stopping the old API."""
+    try:
+        with closing(_connect_capture_lock_database()) as connection:
+            connection.autocommit = True
+            persisted = connection.execute("select capability_id from capability_capture_policy").fetchall()
+            capabilities = {row["capability_id"] for row in persisted}
+            capabilities.update(spec.capability_id for spec in DEFAULT_CAPTURE_POLICY_SPECS)
+            capabilities.update(get_capability_config_root(capability) for capability in tuple(capabilities))
+            for capability in sorted(capabilities):
+                result = connection.execute(_CAPTURE_LOCK_SQL, (capability,)).fetchone()
+                if result is None or result["locked"] is not True:
+                    raise CaptureMaintenanceBusy(f"capture advisory lock is active: {capability}")
+            yield
+    except psycopg.Error as exc:
+        raise CaptureMaintenanceBusy("capture advisory lock database is unavailable") from exc
+
+
 class PostgresAdvisoryLock:
     def __init__(self, capability_id: str) -> None:
         self._capability_id = capability_id
         self._connection: psycopg.Connection | None = None
 
     def acquire(self) -> bool:
-        connection = psycopg.connect(
-            host=DB_HOST,
-            port=DB_PORT,
-            dbname=DB_NAME,
-            user=DB_USER,
-            password=DB_PASSWORD,
-            connect_timeout=DB_CONNECT_TIMEOUT,
-            row_factory=dict_row,
-        )
+        connection = _connect_capture_lock_database()
         with connection.cursor() as cursor:
-            cursor.execute("select pg_try_advisory_lock(hashtext(%s)) as locked", (self._capability_id,))
+            cursor.execute(_CAPTURE_LOCK_SQL, (self._capability_id,))
             row = cursor.fetchone()
         connection.commit()
         locked = bool(row["locked"]) if isinstance(row, dict) else False
@@ -1204,9 +1259,9 @@ def _active_stock_codes(trade_date: str) -> tuple[str, ...]:
 
 def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
     frame = query_dataframe(
-        """
+        f"""
         with expected_codes as (
-            select distinct daily.code
+            select daily.market, daily.code
             from fact.stock_daily_1d daily
             where daily.trade_date = %s
               and not coalesce(daily.is_suspended, false)
@@ -1219,23 +1274,15 @@ def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
                     and daily.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
               )
         ), standard_coverage as (
-            select code, count(*) as bar_count
-            from fact.stock_bar_1m
-            where bar_time >= %s::date
-              and bar_time < %s::date + interval '1 day'
-              and (
-                    bar_time::time between time '09:31:00' and time '11:30:00'
-                 or bar_time::time between time '13:01:00' and time '15:00:00'
-              )
-            group by code
+            {STOCK_1M_FACT_COVERAGE_SQL}
         )
-        select expected.code
+        select distinct expected.code
         from expected_codes expected
-        left join standard_coverage coverage on coverage.code = expected.code
-        where coalesce(coverage.bar_count, 0) < 240
+        left join standard_coverage coverage on coverage.market = expected.market and coverage.code = expected.code
+        where coalesce(coverage.bar_count, 0) < %s
         order by expected.code
         """,
-        (trade_date, trade_date, trade_date),
+        (trade_date, trade_date, trade_date, list(EXPECTED_INTRADAY_BAR_TIMES["1m"]), len(EXPECTED_INTRADAY_BAR_TIMES["1m"])),
     )
     if _is_empty_dataframe(frame):
         return ()
@@ -2653,8 +2700,15 @@ class QuoteMuxCaptureJob:
         canonical_scope = _normalize_repair_scope_for_capability(root_capability_id, canonical_scope)
         if root_capability_id == "futures.quotes.back_adjusted_continuous.1m":
             canonical_scope = QuoteMuxCaptureJob._validate_back_adjusted_repair_scope(canonical_scope)
+        payload_data = {"dataset": root_capability_id, "dataset_version": actual_dataset_version, "scope": canonical_scope}
+        if root_capability_id == "stocks.quotes.intraday":
+            # Old successful repairs could count unwritten input as fact coverage.
+            payload_data["write_receipt"] = "stock_1m_code_day_v1"
+        if root_capability_id == "indexes.quotes.daily":
+            # The former receipt did not verify every requested code and session.
+            payload_data["write_receipt"] = "index_1d_code_day_v1"
         payload = json.dumps(
-            {"dataset": root_capability_id, "dataset_version": actual_dataset_version, "scope": canonical_scope},
+            payload_data,
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
@@ -2671,8 +2725,8 @@ class QuoteMuxCaptureJob:
         """Run one explicit, idempotent repair through the existing capture executor."""
         root_capability_id = get_capability_config_root(dataset)
         policy = self._get_policy(root_capability_id)
-        canonical_scope, actual_dataset_version = _repair_scope_and_version(scope, dataset_version)
-        canonical_scope = _normalize_repair_scope_for_capability(root_capability_id, canonical_scope)
+        supplied_scope, actual_dataset_version = _repair_scope_and_version(scope, dataset_version)
+        canonical_scope = _normalize_repair_scope_for_capability(root_capability_id, supplied_scope)
         if root_capability_id == "futures.quotes.back_adjusted_continuous.1m":
             canonical_scope = self._validate_back_adjusted_repair_scope(canonical_scope)
         fingerprint = self.repair_fingerprint(root_capability_id, canonical_scope, actual_dataset_version)
@@ -2717,6 +2771,8 @@ class QuoteMuxCaptureJob:
             request_scope = canonical_scope
             if root_capability_id == "futures.quotes.back_adjusted_continuous.1m":
                 request_scope = {**canonical_scope, "_repair_dataset_version": actual_dataset_version}
+            if root_capability_id == "indexes.quotes.daily":
+                request_scope = {**canonical_scope, "index_codes": supplied_scope["index_codes"], "freq": "1d"}
             return self._run_capture_requests(
                 policy,
                 (CaptureRequest(root_capability_id, request_scope),),
@@ -3007,6 +3063,14 @@ class QuoteMuxCaptureJob:
                     publication = batch_result.publication
                 for issue in batch_result.partial_issues:
                     partial_batches.append({"request_identity": request.request_identity, "error": issue})
+            except StockIntradayCommitUnknown as exc:
+                failed_batches.append({
+                    "request_identity": request.request_identity,
+                    "error": str(exc), "code": "STOCK_INTRADAY_COMMIT_UNKNOWN", "xid": exc.xid,
+                })
+                if on_progress is not None:
+                    on_progress(completed, row_count, coverage_count, len(partial_batches), len(failed_batches))
+                break
             except Exception as exc:
                 if request.capability_id == "stocks.quotes.intraday":
                     trade_date = format_date_value(request.request_identity.get("start_date", request.request_identity.get("trade_date", "")))
@@ -3042,6 +3106,13 @@ class QuoteMuxCaptureJob:
         """An explicit repair is not successful until it has changed published storage."""
         failures = list(result.failed_batches)
         request_identity = requests[0].request_identity if requests else {}
+        partial_batches = result.partial_batches
+        if requests and requests[0].capability_id == "indexes.quotes.daily" and result.row_count > 0:
+            from quotemux.indexes import index_daily_repair_gap
+
+            issue = index_daily_repair_gap(IndexQuotesRequest(**request_identity))
+            if issue:
+                partial_batches = (*partial_batches, {"request_identity": request_identity, "error": issue})
         if result.row_count <= 0:
             failures.append({"request_identity": request_identity, "error": "repair returned zero rows"})
         if result.coverage_count <= 0:
@@ -3049,7 +3120,7 @@ class QuoteMuxCaptureJob:
         return CaptureExecutionResult(
             result.row_count,
             result.coverage_count,
-            result.partial_batches,
+            partial_batches,
             tuple(failures),
             result.publication,
             result.snapshot_receipts,
@@ -3151,50 +3222,69 @@ class QuoteMuxCaptureJob:
 
     def _run_intraday_capture_batch(self, request: CaptureRequest) -> _CaptureBatchResult:
         result, report = self._runtime.stocks.get_quotes_query_result_with_report(
-            StockQuotesRequest(**request.request_identity),
+            StockQuotesRequest(**{**request.request_identity, "meta_detail": "full"}),
             write_fact_ref=False,
         )
-        incomplete_codes = tuple(item.code for item in result.meta.codes if not item.complete)
-        if incomplete_codes == ():
-            complete_items = tuple(result.items)
-        else:
-            incomplete_code_set = set(incomplete_codes)
-            complete_items = tuple(item for item in result.items if item.code not in incomplete_code_set)
-        write_count = self._write_fact_ref_items(request.capability_id, complete_items)
+        written_days = write_stock_intraday(result.items) if result.items else set()
+        bars_per_day = len(EXPECTED_INTRADAY_BAR_TIMES["1m"])
+        written_dates: dict[str, list[str]] = {}
+        for code, day in written_days or ():
+            written_dates.setdefault(code, []).append(day)
+        write_count = len(written_days or ()) * bars_per_day
         trade_date = format_date_value(
-            request.request_identity.get(
-                "start_date",
-                request.request_identity.get("trade_date", request.request_identity.get("start_time", "")),
-            )
-        )
-        if len(trade_date) > 10:
-            trade_date = trade_date[:10]
+            next((request.request_identity[key] for key in ("start_date", "trade_date", "start_time") if request.request_identity.get(key)), "")
+        )[:10]
         provider_results = report.to_dict()
         provider_success_count = sum(int(item.get("success_count", 0) or 0) for item in report.package_reports())
         system_failed = report.source_error_count > 0 and provider_success_count == 0 and sum(report.source_hit_counts.values()) == 0
+        unverified = [summary for summary in result.meta.codes if not summary.complete or (
+            len(written_dates.get(summary.code.zfill(6), ())) * bars_per_day < summary.expected_bar_count
+        )]
         for summary in result.meta.codes:
-            if summary.complete:
-                if summary.actual_bar_count == summary.expected_bar_count == 240 and write_count > 0 and trade_date != "":
-                    self._gaps.resolve(request.capability_id, summary.code, trade_date, summary.actual_bar_count)
+            for day in sorted(written_dates.get(summary.code.zfill(6), ())):
+                self._gaps.resolve(request.capability_id, summary.code, day, bars_per_day)
+        if not unverified:
+            return _CaptureBatchResult(tuple(result.items), write_count)
+
+        codes = {summary.code.zfill(6) for summary in unverified}
+        observed: dict[str, set[str]] = {}
+        for item in result.items:
+            code = normalize_stock_code(item.code)
+            if not code or code.zfill(6) not in codes:
                 continue
-            if trade_date == "":
+            day = format_datetime_value(item.trade_time, "1m")[:10]
+            if day:
+                observed.setdefault(code.zfill(6), set()).add(day)
+        for summary in unverified:
+            code = summary.code.zfill(6)
+            missing_by_day: dict[str, int] = {}
+            for missing in summary.missing_trade_times:
+                day = missing[:10]
+                missing_by_day[day] = missing_by_day.get(day, 0) + 1
+            days = set(summary.missing_trade_dates) | missing_by_day.keys() | observed.get(code, set())
+            if not days and trade_date:
+                days.add(trade_date)
+            if not days and summary.expected_bar_count > 0:
                 raise RuntimeError(f"股票 1m 缺口缺少交易日: code={summary.code}")
-            error = "所有 provider 调用失败" if system_failed else "所有可用 provider 均未返回完整 240 根分钟线"
-            self._gaps.record_incomplete(
-                request.capability_id,
-                summary.code,
-                trade_date,
-                summary.expected_bar_count,
-                summary.actual_bar_count,
-                provider_results,
-                system_failed,
-                error,
-            )
-        if incomplete_codes == ():
-            return _CaptureBatchResult(complete_items, write_count)
-        sample_codes = ",".join(incomplete_codes[:10])
-        issue = f"股票 1m 分钟线覆盖不完整: incomplete_codes={len(incomplete_codes)} sample={sample_codes}"
-        return _CaptureBatchResult(complete_items, write_count, (issue,))
+            for day in sorted(days.difference(written_dates.get(code, ()))):
+                missing_count = missing_by_day.get(day)
+                if missing_count is None and summary.expected_bar_count == bars_per_day and not summary.complete:
+                    missing_count = bars_per_day - summary.actual_bar_count
+                actual_count = bars_per_day - missing_count if missing_count is not None else 0
+                if written_days is None or system_failed:
+                    error = "股票 1m 写入失败" if written_days is None else "所有 provider 调用失败"
+                    actual_count = 0
+                elif missing_count is not None or not summary.complete:
+                    error = f"所有可用 provider 均未返回完整 {bars_per_day} 根分钟线"
+                else:
+                    error = "股票 1m 整日未通过事实写入条件"
+                self._gaps.record_incomplete(
+                    request.capability_id, summary.code, day, bars_per_day, actual_count, provider_results,
+                    written_days is None or system_failed, error,
+                )
+        sample_codes = ",".join(summary.code for summary in unverified[:10])
+        issue = f"股票 1m 覆盖不完整或未写入: incomplete_codes={len(unverified)} sample={sample_codes}"
+        return _CaptureBatchResult(tuple(result.items), write_count, (issue,))
 
     def _run_runtime_request(self, request: CaptureRequest):
         if request.capability_id == "indexes.catalog":
@@ -3514,6 +3604,27 @@ def _repair_scope_and_version(scope: dict[str, object], dataset_version: str) ->
 
 def _normalize_repair_scope_for_capability(capability_id: str, scope: dict[str, object]) -> dict[str, object]:
     """Keep explicit repairs aligned with the fact table they are meant to write."""
+    if capability_id == "indexes.quotes.daily":
+        request = IndexQuotesRequest(**scope)
+        if request.freq.strip().lower() not in {"", "1d"} or not request.index_codes:
+            raise ValueError("indexes.quotes.daily repair requires index_codes and freq=1d")
+        start = parse_date_text((request.trade_date or request.start_date).strip())
+        end = parse_date_text((request.trade_date or request.end_date).strip())
+        if start is None or end is None or start > end:
+            raise ValueError("indexes.quotes.daily repair requires trade_date or an ordered start_date and end_date")
+        if request.count is not None:
+            raise ValueError("indexes.quotes.daily repair covers every session in its fixed date scope and does not accept count")
+        if request.limit <= 0:
+            raise ValueError("indexes.quotes.daily repair scope.limit must be positive")
+        normalized: dict[str, object] = {
+            "index_codes": sorted(request.index_codes),
+            **request.model_dump(include={"limit"}, exclude_defaults=True),
+        }
+        if start == end:
+            normalized["trade_date"] = start.isoformat()
+        else:
+            normalized.update(start_date=start.isoformat(), end_date=end.isoformat())
+        return normalized
     if capability_id != "stocks.quotes.intraday":
         return scope
     normalized = dict(scope)
