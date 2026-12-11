@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 from platform_models import IndexCatalogItem, IndexMemberItem, IndexQuoteItem
+from quotemux.index_scope import index_item_in_scope, member_in_scope, require_index_scope
 from quotemux.infra.common import build_time_bounds, normalize_index_code, parse_date_text
 from quotemux.runtime_core.executor import ProviderStep, SourceInstanceExecutor, run_fallback_chain_with_report
 from quotemux.common import build_missing_expected_date_ranges, ensure_limit, has_enough_stock_quote_rows, merge_model_lists, sort_items, trim_items_per_key
@@ -44,9 +45,17 @@ def _normalize_catalog_market(market: str) -> str:
     return text
 
 
+def _scoped_indexes(items):
+    return [item for item in items if index_item_in_scope(item)]
+
+
+def _scoped_members(items: list[IndexMemberItem]) -> list[IndexMemberItem]:
+    return [item for item in items if index_item_in_scope(item) and member_in_scope(item.code)]
+
+
 def _filter_catalog_items(items: list[IndexCatalogItem], category: str, market: str, publisher: str, status: str) -> list[IndexCatalogItem]:
     actual_market = _normalize_catalog_market(market)
-    result = items
+    result = _scoped_indexes(items)
     if category:
         result = [item for item in result if item.category == category]
     if actual_market:
@@ -185,6 +194,7 @@ def _build_index_member_requests(index_code: str, trade_date: str, current_items
 
 
 def _filter_usable_local_index_items(items: list[IndexQuoteItem], freq: str) -> list[IndexQuoteItem]:
+    items = _scoped_indexes(items)
     if freq != "1d":
         return items
     return [item for item in items if _is_index_quote_row_usable(item)]
@@ -192,6 +202,8 @@ def _filter_usable_local_index_items(items: list[IndexQuoteItem], freq: str) -> 
 
 def index_daily_repair_gap(request: IndexQuotesRequest) -> str:
     """Verify the fixed repair scope against durable daily facts and calendar rows."""
+    for code in request.index_codes:
+        require_index_scope(code)
     start = request.trade_date or request.start_date
     end = request.trade_date or request.end_date
     calendar = get_local_trading_calendar("SSE", start, end, None)
@@ -219,14 +231,14 @@ def index_daily_repair_gap(request: IndexQuotesRequest) -> str:
 
 def _build_quote_steps(request_freq: str, request_count: int | None, settings: QuoteMuxSettings) -> tuple[ProviderStep[IndexQuoteItem], ...]:
     handlers = {
-        "get_index_quotes": lambda instance: lambda index_codes, missing_start, missing_end: _source_package_call(instance.package_id, "get_index_quotes", index_codes, request_freq, "", missing_start, missing_end, request_count),
+        "get_index_quotes": lambda instance: lambda index_codes, missing_start, missing_end: _scoped_indexes(_source_package_call(instance.package_id, "get_index_quotes", index_codes, request_freq, "", missing_start, missing_end, request_count)),
     }
     return SourceInstanceExecutor(settings).build_steps("indexes.quotes.daily", handlers, INDEX_QUOTE_SOURCE_ORDER)
 
 
 def _build_member_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[IndexMemberItem], ...]:
     def fetch(instance, index_code: str, trade_date: str) -> list[IndexMemberItem]:
-        items = _source_package_call(instance.package_id, "get_index_members", index_code, trade_date)
+        items = _scoped_members(_source_package_call(instance.package_id, "get_index_members", index_code, trade_date))
         if trade_date and any(item.trade_date != trade_date or item.index_code != index_code for item in items):
             raise ValueError("index member provider did not supply the exact requested historical date")
         return items
@@ -242,11 +254,12 @@ class QuoteMuxIndexes:
         self._settings = settings
 
     def get_catalog(self, category: str, market: str, publisher: str, status: str, limit: int, offset: int) -> list[IndexCatalogItem]:
+        require_index_scope("", market, publisher)
         actual_limit = ensure_limit(limit)
         actual_market = _normalize_catalog_market(market)
         store_identity = {"category": category, "market": actual_market, "publisher": publisher, "status": status}
         handlers = {
-            "get_index_catalog": lambda instance: lambda: _source_package_call(instance.package_id, "get_index_catalog", "", category, actual_market, publisher, status),
+            "get_index_catalog": lambda instance: lambda: _scoped_indexes(_source_package_call(instance.package_id, "get_index_catalog", "", category, actual_market, publisher, status)),
         }
         items, _ = execute_capability_query(
             CapabilityQuerySpec(
@@ -258,7 +271,8 @@ class QuoteMuxIndexes:
                 request_builder=lambda current_items: [()] if current_items == [] else [],
                 provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("indexes.catalog", handlers, ("tushare",)),
                 source_order=self._settings.get_contract_source_order("indexes.catalog", ("tushare",)),
-                base_items=get_local_index_catalog([]),
+                base_items=_scoped_indexes(get_local_index_catalog([])),
+                filter_items=_scoped_indexes,
                 base_source_name="ref.index",
                 fact_ref_writer=get_fact_ref_writer("indexes.catalog"),
             )
@@ -267,13 +281,14 @@ class QuoteMuxIndexes:
         return sorted(filtered_items, key=lambda item: item.index_code)[offset: offset + actual_limit]
 
     def get_profile(self, index_code: str) -> IndexCatalogItem | None:
+        require_index_scope(index_code)
         store_identity = {"index_code": index_code}
-        local_items = get_local_index_profile(index_code)
+        local_items = _scoped_indexes(get_local_index_profile(index_code))
         canonical_code = normalize_index_code(index_code)
         if not local_items and canonical_code and canonical_code != index_code:
-            local_items = get_local_index_profile(canonical_code)
+            local_items = _scoped_indexes(get_local_index_profile(canonical_code))
         handlers = {
-            "get_index_catalog": lambda instance: lambda: _source_package_call(instance.package_id, "get_index_catalog", index_code, "", "", "", ""),
+            "get_index_catalog": lambda instance: lambda: _scoped_indexes(_source_package_call(instance.package_id, "get_index_catalog", index_code, "", "", "", "")),
         }
         items, _ = execute_capability_query(
             CapabilityQuerySpec(
@@ -286,17 +301,20 @@ class QuoteMuxIndexes:
                 provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("indexes.profile", handlers, ("tushare",)),
                 source_order=self._settings.get_contract_source_order("indexes.profile", ("tushare",)),
                 base_items=local_items,
+                filter_items=_scoped_indexes,
                 base_source_name="ref.index",
                 fact_ref_writer=get_fact_ref_writer("indexes.profile"),
             )
         )
-        return items[0] if items else None
+        return next(iter(_scoped_indexes(items)), None)
 
     def get_quotes(self, request: IndexQuotesRequest) -> list[IndexQuoteItem]:
         items, _ = self.get_quotes_with_report(request)
         return items
 
     def get_quotes_with_report(self, request: IndexQuotesRequest) -> tuple[list[IndexQuoteItem], ContractReport]:
+        for code in request.index_codes:
+            require_index_scope(code)
         if request.index_codes == []:
             return [], ContractReport.empty("indexes.quotes.daily")
         actual_limit = ensure_limit(request.limit)
@@ -327,12 +345,13 @@ class QuoteMuxIndexes:
                 provider_steps=lambda: _build_quote_steps(request_freq, request_count, self._settings),
                 source_order=self._settings.get_contract_source_order("indexes.quotes.daily", INDEX_QUOTE_SOURCE_ORDER),
                 base_items=local_items,
+                filter_items=_scoped_indexes,
                 base_source_name="fact.index_bar_1d",
                 store_enabled=store_enabled,
                 fact_ref_writer=get_fact_ref_writer("indexes.quotes.daily") if request_freq == "1d" else None,
             )
         )
-        trimmed_items = trim_items_per_key(merged_items, "index_code", "trade_time", request.count)
+        trimmed_items = trim_items_per_key(_scoped_indexes(merged_items), "index_code", "trade_time", request.count)
         sorted_items = sort_items(trimmed_items, ("index_code", "trade_time"))
         return sorted_items[:actual_limit], report
 
@@ -343,17 +362,19 @@ class QuoteMuxIndexes:
     def get_members_with_report(self, request: IndexMembersRequest) -> tuple[list[IndexMemberItem], ContractReport]:
         from quotemux.index_member_capture import cache_identity, capture_members
 
+        require_index_scope(request.index_code)
         cache = get_postgres_cache_store()
         cached = cache.read("indexes.members", cache_identity(request))
         if cached.hit:
-            items = [IndexMemberItem(**payload) for payload in cached.items]
-            return _fill_index_member_names(items), ContractReport(contract_name="indexes.members").with_store_stats(hit=True)
+            items = _scoped_members([IndexMemberItem(**payload) for payload in cached.items])
+            if items or request.trade_date:
+                return _fill_index_member_names(items), ContractReport(contract_name="indexes.members").with_store_stats(hit=True)
         if cached.partial_hit or (request.trade_date and cached.detail.get("reason") == "audited_namespace_required"):
             raise ValueError("audited historical index member cache is incomplete or requires migration")
         if request.trade_date:
             captured = capture_members(request, self._settings, cache)
             report = ContractReport(contract_name="indexes.members").with_store_stats(miss=True, write=captured.store_write_count > 0)
-            return _fill_index_member_names(list(captured.items)), report
+            return _fill_index_member_names(_scoped_members(list(captured.items))), report
         # Undated provider results describe current membership only.  They cannot
         # enter the versioned historical cache or acquire an invented trade_date.
         store_identity = {"index_code": request.index_code, "trade_date": request.trade_date}
@@ -362,6 +383,7 @@ class QuoteMuxIndexes:
                 capability_id="indexes.members",
                 store_identity=store_identity,
                 model_type=IndexMemberItem,
+                filter_items=_scoped_members,
                 key_fields=("index_code", "code"),
                 sort_fields=("code", "trade_date"),
                 request_builder=lambda current_items: _build_index_member_requests(request.index_code, request.trade_date, current_items),
@@ -370,7 +392,7 @@ class QuoteMuxIndexes:
                 store_enabled=False,
             )
         )
-        normalized_items = _merge_index_members(merged_items)
+        normalized_items = _merge_index_members(_scoped_members(merged_items))
         if normalized_items == []:
             return [], report
         named_items = _fill_index_member_names(normalized_items)

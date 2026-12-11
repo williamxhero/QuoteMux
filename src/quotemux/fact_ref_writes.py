@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
+from quotemux.index_scope import index_item_in_scope, is_bse_market
 from quotemux.stock_scope import scoped_stock_code, stock_in_scope, stock_market_condition
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, stock_market_name
 from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
@@ -161,15 +162,13 @@ def _fallback_index_market(index_code: str) -> str:
         return "SHSE"
     if index_code.startswith("3"):
         return "SZSE"
-    if index_code.startswith("8"):
-        return "BJSE"
     return ""
 
 
 def _index_catalog_from_quotes(items: Sequence[IndexQuoteItem]) -> list[IndexCatalogItem]:
     index_codes = []
     for item in items:
-        if item.freq != "1d":
+        if item.freq != "1d" or not index_item_in_scope(item):
             continue
         index_code = normalize_index_code(item.index_code)
         if index_code != "":
@@ -648,6 +647,9 @@ def _normalized_ohlc(open_price: float, high_price: float, low_price: float, clo
 
 
 def _upsert_index_daily(items: Sequence[IndexQuoteItem]) -> bool:
+    items = [item for item in items if item.freq == "1d" and index_item_in_scope(item)]
+    if not items:
+        return True
     existing_columns = _existing_columns("fact", "index_bar_1d")
     optional_columns = tuple(column_name for column_name in ("pre_close", "change", "pct_chg") if column_name in existing_columns)
     params: list[tuple[object, ...]] = []
@@ -882,7 +884,10 @@ def _upsert_trading_calendar(items: Sequence[TradingCalendarItem]) -> bool:
         trade_date = format_date_value(item.trade_date)
         if trade_date == "":
             continue
-        params.append((_exchange_to_ref(item.exchange), trade_date, item.is_open))
+        if not is_bse_market(item.exchange):
+            params.append((_exchange_to_ref(item.exchange), trade_date, item.is_open))
+    if not params:
+        return True
     return execute_many(
         """
         insert into ref.trade_calendar (exchange, trade_date, is_open)
@@ -1272,11 +1277,15 @@ def _upsert_concept_member_history(items: Sequence[ConceptMemberHistoryItem]) ->
 def _upsert_index_catalog(items: Sequence[IndexCatalogItem]) -> bool:
     params: list[tuple[object, ...]] = []
     for item in items:
+        if not index_item_in_scope(item):
+            continue
         index_code = normalize_index_code(item.index_code)
         if index_code == "":
             continue
         stable_item = KNOWN_INDEX_CATALOG.get(index_code, item)
         params.append((index_code, stable_item.index_name, stable_item.category, stable_item.market, stable_item.publisher, format_date_value(stable_item.list_date), stable_item.status))
+    if not params:
+        return True
     return execute_many(
         """
         insert into ref.index (index_code, index_name, category, market, publisher, list_date, status)

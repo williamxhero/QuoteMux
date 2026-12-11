@@ -2,6 +2,7 @@
 
 from pydantic import BaseModel, Field, field_validator
 
+from quotemux.index_scope import require_index_scope
 from quotemux.infra.common import normalize_index_code
 
 
@@ -22,13 +23,16 @@ class IndexQuotesRequest(BaseModel):
         items = value if isinstance(value, list) else [value]
         normalized: list[str] = []
         for item in items:
+            require_index_scope(item)
             code = normalize_index_code(str(item))
             if code:
                 normalized.append(code)
         return list(dict.fromkeys(normalized))
 
 
-class IndexMembersRequest(BaseModel):
+class IndexMemberIdentity(BaseModel):
+    """Original identity, also used to verify archived audit receipts."""
+
     index_code: str
     trade_date: str = ""
 
@@ -36,4 +40,12 @@ class IndexMembersRequest(BaseModel):
     @classmethod
     def _normalize_index_code(cls, value: object) -> str:
         return normalize_index_code(str(value or ""))
+
+
+class IndexMembersRequest(IndexMemberIdentity):
+    @field_validator("index_code", mode="before")
+    @classmethod
+    def _require_scope(cls, value: object) -> object:
+        require_index_scope(value)
+        return value
 

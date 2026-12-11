@@ -116,7 +116,7 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     _policy("stocks.quotes.daily", True, "daily", 30),
     _policy("stocks.quotes.daily_snapshot", True, "daily", 30),
     _policy("stocks.quotes.intraday", True, "daily", CACHE_NEVER_EXPIRE_TTL_DAYS),
-    _policy("stocks.reference.bse_code_mappings", True, "monthly", CACHE_NEVER_EXPIRE_TTL_DAYS),
+    _policy("stocks.reference.bse_code_mappings", False, "monthly", CACHE_NEVER_EXPIRE_TTL_DAYS),
     _policy("stocks.reference.hk_connect_targets", True, "monthly", 365),
     _policy("stocks.research.reports", False, "daily", 180),
     _policy("stocks.research.surveys", False, "daily", 180),
