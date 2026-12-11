@@ -5,14 +5,13 @@ from contextlib import redirect_stderr, redirect_stdout
 from importlib import import_module
 from importlib import invalidate_caches
 from io import StringIO
-import json
-import os
 from pathlib import Path
 import pickle
 import sys
 import traceback
 
 from quotemux.config_runtime.models import SourceInstanceConfig
+from quotemux.infra.provider_config import _env_source_instance
 from quotemux.source_packages.instance_context import use_source_instance
 
 
@@ -30,6 +29,9 @@ def _run_request(request: dict[str, object]) -> dict[str, object]:
     error_output = StringIO()
     try:
         with redirect_stdout(output), redirect_stderr(error_output):
+            source_instance = _load_source_instance(request)
+            if source_instance is not None and not source_instance.enabled:
+                raise ValueError("source instance enabled must be true to run a handler")
             _activate_import_paths(
                 tuple(str(item) for item in request["sys_paths"]),
                 tuple(str(item) for item in request["import_roots"]),
@@ -40,7 +42,6 @@ def _run_request(request: dict[str, object]) -> dict[str, object]:
             kwargs = request["kwargs"]
             if not isinstance(args, tuple) or not isinstance(kwargs, dict):
                 raise TypeError("handler 鍙傛暟涓嶆槸鍚堟硶璋冪敤鍙傛暟")
-            source_instance = _load_source_instance(request)
             if source_instance is None:
                 result = _call_handler(target, args, kwargs)
             else:
@@ -114,18 +115,11 @@ def _call_handler(target: str, args: tuple[object, ...], kwargs: dict[str, objec
 
 def _load_source_instance(request: dict[str, object]) -> SourceInstanceConfig | None:
     source_instance = request.get("source_instance", {})
-    if isinstance(source_instance, dict) and source_instance != {}:
+    if not isinstance(source_instance, dict):
+        raise ValueError("source_instance must be an object for enabled validation")
+    if source_instance:
         return SourceInstanceConfig.from_dict(source_instance)
-    source_instance_text = os.getenv("QUOTEMUX_SOURCE_INSTANCE", "")
-    if source_instance_text == "":
-        return None
-    try:
-        payload = json.loads(source_instance_text)
-    except Exception:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    return SourceInstanceConfig.from_dict(payload)
+    return _env_source_instance()
 
 
 if __name__ == "__main__":

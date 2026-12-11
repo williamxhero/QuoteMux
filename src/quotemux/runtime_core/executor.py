@@ -137,9 +137,12 @@ class SourceInstanceExecutor:
         handlers: Mapping[str, object],
         fallback_order: tuple[str, ...],
     ) -> tuple[ProviderStep[T], ...]:
+        instances = self._settings.get_contract_source_instances(contract_name, fallback_order)
+        if not instances:
+            return ()
         registry = get_default_source_package_registry()
         steps: list[ProviderStep[T]] = []
-        for instance in self._settings.get_contract_source_instances(contract_name, fallback_order):
+        for instance in instances:
             try:
                 manifest = registry.get_manifest(instance.package_id)
                 handler_name = manifest.get_handler_name_for_capability(contract_name)
@@ -341,7 +344,7 @@ def _run_consensus_race_internal(
 ) -> tuple[list[T], FallbackReport]:
     snapshot = get_config_runtime().get_active_snapshot()
     budget = _start_capability_budget(contract_name)
-    ordered_steps = _order_steps(steps, source_order)
+    ordered_steps = _order_steps(steps, source_order, snapshot.source_instances)
     results: list[ProviderFetchResult[T]] = []
     merge_strategy = normalize_merge_strategy(merge_strategy)
     merged_probe_items = [item.model_copy(deep=True) for item in base_items]
@@ -445,7 +448,7 @@ def _run_fallback_chain_internal(
     if merge_strategy != MERGE_STRATEGY_PRIORITY_FALLBACK:
         return _run_consensus_race_internal(contract_name, base_items, key_fields, request_builder, steps, ordered_names, merge_strategy)
     budget = _start_capability_budget(contract_name)
-    ordered_steps = _order_steps(steps, ordered_names)
+    ordered_steps = _order_steps(steps, ordered_names, snapshot.source_instances)
     merged_items = [item.model_copy(deep=True) for item in base_items]
     reports: list[ProviderMergeStats] = []
     source_instances = {item.instance_id: item for item in snapshot.source_instances}
@@ -617,7 +620,15 @@ def _record_capability_timeout_result(contract_name: str, budget: CapabilityTime
     )
 
 
-def _order_steps(steps: Sequence[ProviderStep[T]], ordered_names: tuple[str, ...]) -> tuple[ProviderStep[T], ...]:
+def _order_steps(
+    steps: Sequence[ProviderStep[T]],
+    ordered_names: tuple[str, ...],
+    instances: tuple[SourceInstanceConfig, ...],
+) -> tuple[ProviderStep[T], ...]:
+    # Steps may predate a profile switch. Only explicitly disabled IDs are
+    # excluded; legacy steps without an instance keep their existing route.
+    disabled = {instance.instance_id for instance in instances if not instance.enabled}
+    steps = tuple(step for step in steps if not step.source_instance_id or step.source_instance_id not in disabled)
     ordered: list[ProviderStep[T]] = []
     for source_id in ordered_names:
         for step in steps:
