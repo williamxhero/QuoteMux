@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import pandas as pd
 
+from quotemux.stock_scope import scoped_stock_code
+
 from platform_models import AdjFactorItem, StockQuoteItem
-from quotemux.infra.common import INTRADAY_RULES, build_time_bounds, format_date_value, format_datetime_value, normalize_stock_code
+from quotemux.infra.common import INTRADAY_RULES, build_time_bounds, format_date_value, format_datetime_value
 from quotemux.infra.db.market_reads import load_stock_adj_factor_frame, load_stock_adjustment_base_factor_frame, load_stock_daily_frame, load_stock_daily_local_window_frame, load_stock_daily_snapshot_full_frame
 
 
@@ -86,7 +88,7 @@ def get_stock_quotes(codes: list[str], freq: str, trade_date: str, start_date: s
     start_dt, end_dt = build_time_bounds(trade_date, start_date, end_date, start_time, end_time, count, False)
     start_text = start_dt.strftime("%Y-%m-%d") if start_dt is not None else ""
     end_text = end_dt.strftime("%Y-%m-%d") if end_dt is not None else ""
-    normalized_codes = [normalize_stock_code(code) for code in codes]
+    normalized_codes = [scoped_stock_code(code) for code in codes if str(code).strip()]
     normalized_codes = [code for code in dict.fromkeys(normalized_codes) if code]
     raw_frame = load_stock_daily_frame(normalized_codes, start_text, end_text)
     adjustment_base_factors: dict[str, float] = {}
@@ -131,9 +133,9 @@ def get_stock_daily_local_window(start_date: str, end_date: str, limit: int | No
 
 
 def get_local_stock_adj_factors(code: str, start_date: str, end_date: str) -> list[AdjFactorItem]:
-    normalized_code = normalize_stock_code(code)
-    if normalized_code == "":
+    if not code.strip():
         return []
+    normalized_code = scoped_stock_code(code)
     frame = load_stock_adj_factor_frame(normalized_code, format_date_value(start_date), format_date_value(end_date))
     if frame.empty:
         return []
@@ -150,7 +152,7 @@ def get_local_stock_adj_factors(code: str, start_date: str, end_date: str) -> li
 
 def get_stock_codes_missing_adj_factors(codes: list[str], start_date: str, end_date: str) -> list[str]:
     """返回窗口内存在日线但缺少有效复权因子的证券。"""
-    normalized_codes = [normalize_stock_code(code) for code in codes]
+    normalized_codes = [scoped_stock_code(code) for code in codes if str(code).strip()]
     normalized_codes = [code for code in dict.fromkeys(normalized_codes) if code]
     if not normalized_codes:
         return []

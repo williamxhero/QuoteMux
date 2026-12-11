@@ -10,17 +10,12 @@ from typing import Any
 from contextlib import nullcontext
 from zoneinfo import ZoneInfo
 
+from quotemux.stock_scope import scoped_stock_code as _stock_code, stock_market_condition
 from quotemux.infra.db.read_client import QueryBatch, ReadOnlyClient, StageCallback
 from quotemux.futures_partial_contract import DATASET_ID as _CONTRACT_PARTIAL_DATASET_ID, admitted_rows_cte
 
 
-_CANONICAL_MARKET = """
-(
-    (day_rows.market = 'SHSE' and (left(day_rows.code, 1) in ('5', '6') or left(day_rows.code, 3) = '900'))
-    or (day_rows.market = 'BJSE' and (left(day_rows.code, 1) in ('4', '8') or left(day_rows.code, 3) = '920'))
-    or (day_rows.market = 'SZSE' and left(day_rows.code, 1) not in ('4', '5', '6', '8', '9'))
-)
-"""
+_CANONICAL_MARKET = stock_market_condition("day_rows")
 
 
 def _daily_metric_selects() -> str:
@@ -90,23 +85,25 @@ def _daily_target_query(*, snapshot: bool, skip_suspended: bool, skip_st: bool) 
     """
 
 
-_STOCK_1M_QUERY = """
+_STOCK_1M_QUERY = f"""
     select bars.code, bars.bar_time as trade_time,
            bars.open, bars.high, bars.low, bars.close, bars.volume, bars.amount
     from fact.stock_bar_1m bars
     where bars.code = any(%s::character(6)[])
+      and {stock_market_condition("bars")}
       and bars.bar_time >= %s::timestamp
       and bars.bar_time <= %s::timestamp
     order by bars.code, bars.bar_time
 """
 
-_STOCK_1M_COVERAGE_QUERY = """
+_STOCK_1M_COVERAGE_QUERY = f"""
     select coverage.code,
            sum(coverage.row_count)::bigint as row_count,
            min(coverage.first_bar_time) as first_trade_time,
            max(coverage.last_bar_time) as last_trade_time
     from readmodel.stock_bar_1m_daily_coverage coverage
     where coverage.code = any(%s::character(6)[])
+      and {stock_market_condition("coverage")}
       and coverage.trade_date >= (%s::timestamp)::date
       and coverage.trade_date <= (%s::timestamp)::date
     group by coverage.code
@@ -370,16 +367,6 @@ def _partial_cursor_decode(value: str | None, kind: str, query_hash: str) -> dic
     except (TypeError, ValueError):
         raise FuturesPartialPublicationQueryError("partial cursor has invalid values") from None
     return payload
-
-
-def _stock_code(value: object) -> str:
-    text = str(value).strip().upper()
-    if "." in text:
-        left, right = text.split(".", 1)
-        text = right if left in {"SH", "SZ", "BJ", "SHSE", "SZSE", "BJSE"} else left
-    if len(text) != 6 or not text.isdigit():
-        raise ValueError(f"invalid stock code: {value}")
-    return text
 
 
 def _stock_codes(values: list[str]) -> list[str]:

@@ -6,7 +6,8 @@ from typing import Union
 import pandas as pd
 
 from platform_models import IndexQuoteItem, StockQuoteItem
-from quotemux.infra.common import normalize_index_code, normalize_stock_code
+from quotemux.infra.common import normalize_index_code
+from quotemux.stock_scope import scoped_stock_code, stock_in_scope
 from quotemux.runtime_core.executor import SourceInstanceExecutor, run_fallback_chain_with_report
 from quotemux.runtime_core.quality import summarize_minute_completeness, validate_quote_frame
 from quotemux.markets import QuoteMuxMarkets
@@ -27,11 +28,17 @@ def _source_package_call(package_id: str, handler_name: str, *args: object) -> o
     return handler(*args)
 
 
+def _stock_quotes(package_id: str, codes: list[str], *args: object) -> list[StockQuoteItem]:
+    items = _source_package_call(package_id, "get_stock_quotes", codes, *args)
+    return [item for item in items if stock_in_scope(item.code) and scoped_stock_code(item.code) in codes]
+
+
 def _stock_items_to_frame(items: list[StockQuoteItem]) -> pd.DataFrame:
+    items = [item for item in items if stock_in_scope(item.code)]
     if items == []:
         return pd.DataFrame(columns=["code", "bar_time", "trade_date", "open", "high", "low", "close", "volume", "amount"])
     frame = pd.DataFrame([item.model_dump() for item in items])
-    frame["code"] = frame["code"].astype(str).str.zfill(6)
+    frame["code"] = frame["code"].map(scoped_stock_code)
     frame["bar_time"] = pd.to_datetime(frame["trade_time"], errors="coerce")
     frame["trade_date"] = frame["bar_time"].dt.date
     for column in ["open", "high", "low", "close", "volume", "amount"]:
@@ -74,6 +81,9 @@ def _base_stock_items(code: str, base_df: pd.DataFrame) -> list[StockQuoteItem]:
     base_items: list[StockQuoteItem] = []
     if not normalized_base.empty:
         for _, row in normalized_base.sort_values("bar_time").iterrows():
+            row_code = row.get("code", code)
+            if not stock_in_scope(row_code, row.get("market", "")) or scoped_stock_code(row_code) != code:
+                continue
             base_items.append(
                 StockQuoteItem(
                     code=str(code).zfill(6),
@@ -147,16 +157,17 @@ class QuoteMuxDatasets:
         return open_dates[0]
 
     def fetch_stock_minute_bars_seed(self, code: str, start_date: date, end_date: date) -> pd.DataFrame:
+        code = scoped_stock_code(code)
         if start_date > end_date:
             return pd.DataFrame(columns=["bar_time", "open", "high", "low", "close", "volume", "amount"])
         handlers = {
-            "get_stock_quotes": lambda instance: lambda codes, start_text, end_text: _source_package_call(instance.package_id, "get_stock_quotes", codes, "1m", "", start_text, end_text, "", "", None, "none"),
+            "get_stock_quotes": lambda instance: lambda codes, start_text, end_text: _stock_quotes(instance.package_id, codes, "1m", "", start_text, end_text, "", "", None, "none"),
         }
         items, _ = run_fallback_chain_with_report(
             CONTRACT_STOCK_INTRADAY,
             [],
             ("code", "trade_time", "freq"),
-            lambda current_items: [([normalize_stock_code(code)], _trade_date_text(start_date), _trade_date_text(end_date))] if current_items == [] else [],
+            lambda current_items: [([code], _trade_date_text(start_date), _trade_date_text(end_date))] if current_items == [] else [],
             SourceInstanceExecutor(self._settings).build_steps(CONTRACT_STOCK_INTRADAY, handlers, ("tushare", "opentdx", "efinance", "mootdx", "akshare")),
             self._settings.get_contract_source_order(CONTRACT_STOCK_INTRADAY, ("tushare", "opentdx", "efinance", "mootdx", "akshare")),
         )
@@ -187,7 +198,8 @@ class QuoteMuxDatasets:
         return frame[["trade_date", "open", "high", "low", "close", "amount"]].reset_index(drop=True)
 
     def get_stock_bar_1m(self, request: StockBar1mRequest, base_df: pd.DataFrame) -> tuple[pd.DataFrame, ContractReport]:
-        base_items = _base_stock_items(request.code, base_df)
+        code = scoped_stock_code(request.code)
+        base_items = _base_stock_items(code, base_df)
         expected_dates = _expected_trade_dates(request.start_date, request.end_date, self._settings)
 
         def _needs_more(items: list[StockQuoteItem]) -> bool:
@@ -204,13 +216,13 @@ class QuoteMuxDatasets:
             return completeness["missing_bar_count"] > 0
 
         handlers = {
-            "get_stock_quotes": lambda instance: lambda codes, start_text, end_text: _source_package_call(instance.package_id, "get_stock_quotes", codes, "1m", "", start_text, end_text, "", "", None, "none"),
+            "get_stock_quotes": lambda instance: lambda codes, start_text, end_text: _stock_quotes(instance.package_id, codes, "1m", "", start_text, end_text, "", "", None, "none"),
         }
         merged_items, fallback_report = run_fallback_chain_with_report(
             CONTRACT_STOCK_INTRADAY,
             base_items,
             ("code", "trade_time", "freq"),
-            lambda items: [([str(request.code).zfill(6)], _trade_date_text(request.start_date), _trade_date_text(request.end_date))] if _needs_more(items) else [],
+            lambda items: [([code], _trade_date_text(request.start_date), _trade_date_text(request.end_date))] if _needs_more(items) else [],
             SourceInstanceExecutor(self._settings).build_steps(CONTRACT_STOCK_INTRADAY, handlers, ("tushare", "opentdx", "efinance", "mootdx", "akshare")),
             self._settings.get_contract_source_order(CONTRACT_STOCK_INTRADAY, ("tushare", "opentdx", "efinance", "mootdx", "akshare")),
         )
@@ -275,7 +287,13 @@ class QuoteMuxDatasets:
     def repair_stock_daily_ohlcva(self, request: StockDailyOhlcvaRepairRequest, df_day: pd.DataFrame) -> tuple[pd.DataFrame, ContractReport]:
         if df_day.empty:
             return df_day, ContractReport.empty(CONTRACT_STOCK_DAILY, "seed", False)
-        work = df_day.copy()
+        codes = df_day["code"].astype(str).str.zfill(6)
+        markets = df_day["market"] if "market" in df_day else [""] * len(df_day)
+        mask = [stock_in_scope(code, market) for code, market in zip(codes, markets)]
+        work = df_day.loc[mask].copy()
+        if work.empty:
+            return work, ContractReport.empty(CONTRACT_STOCK_DAILY, "seed", False)
+        work["code"] = codes.loc[mask].map(scoped_stock_code)
         quote_columns = ["open", "high", "low", "close", "volume", "amount"]
         active_mask = ~work["is_suspended"].fillna(False).astype(bool)
         missing_mask = active_mask & work[quote_columns].isna().any(axis=1)
@@ -314,7 +332,7 @@ class QuoteMuxDatasets:
             return [code for code in missing_codes if code not in ready_codes]
 
         handlers = {
-            "get_stock_quotes": lambda instance: lambda codes, start_text, end_text: _source_package_call(instance.package_id, "get_stock_quotes", codes, "1d", start_text, "", "", "", "", None, "none"),
+            "get_stock_quotes": lambda instance: lambda codes, start_text, end_text: _stock_quotes(instance.package_id, codes, "1d", start_text, "", "", "", "", None, "none"),
         }
         merged_items, fallback_report = run_fallback_chain_with_report(
             CONTRACT_STOCK_DAILY,

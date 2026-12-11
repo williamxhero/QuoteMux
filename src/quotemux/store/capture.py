@@ -61,6 +61,7 @@ from quotemux.requests.indexes import IndexMembersRequest, IndexQuotesRequest
 from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
 from quotemux.source_packages.registry import get_default_source_package_registry
+from quotemux.stock_scope import scoped_stock_code, stock_in_scope, stock_market_condition
 from quotemux.store.capture_gaps import STOCK_1M_FACT_COVERAGE_SQL, CaptureGap, CaptureGapRepository
 from quotemux.store.default_update_policy import get_capability_update_policy_default
 from quotemux.store.planner import CacheMissingPlanner, CacheMissingRange
@@ -1336,7 +1337,7 @@ def _active_stock_codes(trade_date: str) -> tuple[str, ...]:
     frame = load_stock_active_codes_frame(trade_date)
     if _is_empty_dataframe(frame):
         return ()
-    return tuple(str(row["code"]) for row in frame.to_dict("records") if str(row["code"]) != "")
+    return tuple(scoped_stock_code(row["code"]) for row in frame.to_dict("records") if stock_in_scope(row["code"], row.get("market", "")))
 
 
 def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
@@ -1346,6 +1347,7 @@ def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
             select daily.market, daily.code
             from fact.stock_daily_1d daily
             where daily.trade_date = %s
+              and {stock_market_condition("daily")}
               and not coalesce(daily.is_suspended, false)
               and not exists (
                   select 1 from fact.stock_suspension_history suspension
@@ -1368,18 +1370,19 @@ def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
     )
     if _is_empty_dataframe(frame):
         return ()
-    return tuple(str(row["code"]) for row in frame.to_dict("records") if str(row["code"]) != "")
+    return tuple(scoped_stock_code(row["code"]) for row in frame.to_dict("records") if stock_in_scope(row["code"], row.get("market", "")))
 
 
 def _intraday_missing_universe_dates(trading_days: Sequence[str]) -> tuple[str, ...]:
     if trading_days == ():
         return ()
     frame = query_dataframe(
-        """
+        f"""
         select requested.trade_date
         from unnest(%s::date[]) as requested(trade_date)
         left join fact.stock_daily_1d daily
           on daily.trade_date = requested.trade_date
+         and {stock_market_condition("daily")}
          and not coalesce(daily.is_suspended, false)
          and not exists (
              select 1 from fact.stock_suspension_history suspension
@@ -1401,7 +1404,7 @@ def _intraday_missing_universe_dates(trading_days: Sequence[str]) -> tuple[str, 
 
 def _intraday_request_identity(codes: Sequence[str], trade_date: str) -> dict[str, object]:
     return {
-        "codes": list(codes),
+        "codes": [scoped_stock_code(code) for code in codes],
         "freq": "1m",
         "trade_date": "",
         "start_date": trade_date,
@@ -1417,7 +1420,8 @@ def _intraday_request_identity(codes: Sequence[str], trade_date: str) -> dict[st
 def _intraday_gap_requests(policy: CapturePolicy, gaps: Sequence[CaptureGap]) -> tuple[CaptureRequest, ...]:
     codes_by_date: dict[str, list[str]] = {}
     for gap in gaps:
-        codes_by_date.setdefault(gap.trade_date, []).append(gap.code)
+        if stock_in_scope(gap.code, gap.market):
+            codes_by_date.setdefault(gap.trade_date, []).append(scoped_stock_code(gap.code))
     requests: list[CaptureRequest] = []
     for trade_date in sorted(codes_by_date, reverse=True):
         for batch in _chunk(tuple(dict.fromkeys(codes_by_date[trade_date])), policy.batch_size):
@@ -1576,10 +1580,11 @@ def _complete_stock_daily_count(trade_date: str) -> int:
     if actual_trade_date == "":
         return 0
     frame = query_dataframe(
-        """
+        f"""
         select count(*) as row_count
-        from fact.stock_daily_1d
+        from fact.stock_daily_1d daily
         where trade_date = %s::date
+          and {stock_market_condition("daily")}
           and open is not null
           and high is not null
           and low is not null
@@ -1601,12 +1606,13 @@ def _recent_stock_daily_count(trade_date: str) -> int:
     if actual_trade_date == "":
         return 0
     frame = query_dataframe(
-        """
+        f"""
         select coalesce(max(day_count), 0) as row_count
         from (
             select count(*) as day_count
-            from fact.stock_daily_1d
+            from fact.stock_daily_1d daily
             where trade_date < %s::date
+              and {stock_market_condition("daily")}
               and trade_date >= %s::date - interval '45 days'
               and open is not null
               and high is not null

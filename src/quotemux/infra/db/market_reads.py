@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pandas as pd
 
+from quotemux.stock_scope import scoped_stock_code, stock_in_scope, stock_market_condition as _canonical_stock_market_condition
 from quotemux.infra.common import stock_market_name
 from quotemux.infra.db.client import execute_many_with_migration_journal, query_dataframe
 
@@ -55,20 +56,11 @@ def _daily_metric_selects(existing_columns: set[str], row_alias: str, previous_c
     """
 
 
-def _canonical_stock_market_condition(row_alias: str) -> str:
-    return f"""
-                (
-                    ({row_alias}.market = 'SHSE' and (left({row_alias}.code, 1) in ('5', '6') or left({row_alias}.code, 3) = '900'))
-                    or ({row_alias}.market = 'BJSE' and (left({row_alias}.code, 1) in ('4', '8') or left({row_alias}.code, 3) = '920'))
-                    or ({row_alias}.market = 'SZSE' and left({row_alias}.code, 1) not in ('4', '5', '6', '8', '9'))
-                )
-    """
-
-
 def load_stock_daily_frame(codes: list[str], start_date: str, end_date: str) -> pd.DataFrame:
     """读取正式股票日线表。"""
     if not codes:
         return pd.DataFrame()
+    codes = [scoped_stock_code(code) for code in codes]
     existing_columns = _existing_columns("fact", "stock_daily_1d")
     source_where_clauses = [
         "day_rows.code = any(%s)",
@@ -143,16 +135,18 @@ def load_stock_daily_frame(codes: list[str], start_date: str, end_date: str) -> 
 
 def load_stock_suspension_history_frame(codes: list[str]) -> pd.DataFrame:
     """Load authoritative non-trading windows used by quote coverage checks."""
+    codes = [scoped_stock_code(code) for code in codes]
     if not codes or not _table_exists("fact", "stock_suspension_history"):
         return pd.DataFrame()
     return query_dataframe(
-        """
+        f"""
         select
             code,
             suspend_start_date::text as suspend_start_date,
             suspend_end_date::text as suspend_end_date
-        from fact.stock_suspension_history
+        from fact.stock_suspension_history suspension
         where code = any(%s)
+          and {_canonical_stock_market_condition("suspension")}
           and status = 'suspended'
         order by code, suspend_start_date, suspend_end_date
         """,
@@ -163,6 +157,7 @@ def load_stock_suspension_history_frame(codes: list[str]) -> pd.DataFrame:
 def load_stock_adj_factor_frame(code: str, start_date: str, end_date: str) -> pd.DataFrame:
     if code == "":
         return pd.DataFrame()
+    code = scoped_stock_code(code)
     clauses = ["day_rows.code = %s", _canonical_stock_market_condition("day_rows"), "day_rows.adj_factor is not null"]
     params: list[object] = [code]
     if start_date != "":
@@ -188,6 +183,7 @@ def load_stock_adj_factor_frame(code: str, start_date: str, end_date: str) -> pd
 def load_stock_adjustment_base_factor_frame(codes: list[str], base_date: str) -> pd.DataFrame:
     if codes == [] or base_date == "":
         return pd.DataFrame()
+    codes = [scoped_stock_code(code) for code in codes]
     return query_dataframe(
         f"""
         select distinct on (day_rows.code)
@@ -382,8 +378,8 @@ def load_stock_intraday_frame(codes: list[str], start_time: object, end_time: ob
         return pd.DataFrame()
     if freq in {"5m", "30m"}:
         return _load_stock_aggregated_bar_frame(codes, start_time, end_time, freq)
-    requested_codes = sorted(set(codes))
-    where_clauses = ["bars.code = any(%s::character(6)[])"]
+    requested_codes = sorted({scoped_stock_code(code) for code in codes})
+    where_clauses = ["bars.code = any(%s::character(6)[])", _canonical_stock_market_condition("bars")]
     params: list[object] = [requested_codes]
     if start_time is not None:
         where_clauses.append("bars.bar_time >= %s::timestamp")
@@ -418,7 +414,8 @@ def _load_stock_aggregated_bar_frame(codes: list[str], start_time: object, end_t
     table_name = {"5m": "stock_bar_5m", "30m": "stock_bar_30m"}.get(freq, "")
     if table_name == "":
         return pd.DataFrame()
-    where_clauses = ["code = any(%s)"]
+    codes = [scoped_stock_code(code) for code in codes]
+    where_clauses = ["code = any(%s)", _canonical_stock_market_condition("bars")]
     params: list[object] = [codes]
     if start_time is not None:
         where_clauses.append("bar_time >= %s")
@@ -436,7 +433,7 @@ def _load_stock_aggregated_bar_frame(codes: list[str], start_time: object, end_t
             close,
             volume,
             amount
-        from fact.{table_name}
+        from fact.{table_name} bars
         where {' and '.join(where_clauses)}
         order by code, bar_time
     """
@@ -450,7 +447,9 @@ def _stock_market(code: str) -> str:
 def upsert_stock_bar_30m_rows(rows: list[dict[str, object]]) -> bool:
     params: list[tuple[object, ...]] = []
     for row in rows:
-        code = str(row["code"])
+        if not stock_in_scope(row["code"], row.get("market", "")):
+            continue
+        code = scoped_stock_code(row["code"])
         params.append(
             (
                 _stock_market(code),
@@ -464,6 +463,8 @@ def upsert_stock_bar_30m_rows(rows: list[dict[str, object]]) -> bool:
                 row["amount"],
             )
         )
+    if not params:
+        return True
     return execute_many_with_migration_journal(
         """
         insert into fact.stock_bar_30m (market, code, bar_time, open, high, low, close, volume, amount)

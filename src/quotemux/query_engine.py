@@ -31,6 +31,7 @@ class CapabilityQuerySpec(Generic[T]):
     write_empty_coverage: bool = False
     payload_builder: Callable[[list[T]], list[object]] | None = None
     fact_ref_writer: Callable[[list[T]], bool] | None = None
+    filter_items: Callable[[list[T]], list[T]] | None = None
 
 
 def _store_hit_report(capability_id: str) -> ContractReport:
@@ -106,6 +107,8 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
     cache_enabled = spec.store_enabled and not uses_fact_ref
     if cache_enabled:
         store_items, store_read = load_store_result(spec.capability_id, spec.store_identity, spec.model_type)
+        if spec.filter_items is not None:
+            store_items = spec.filter_items(store_items)
         store_items = merge_model_lists([], store_items, spec.key_fields)
         store_status = store_read.status
         if store_read.hit:
@@ -133,6 +136,8 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
         _provider_steps(spec),
         spec.source_order,
     )
+    if spec.filter_items is not None:
+        merged_items = spec.filter_items(merged_items)
     sorted_items = sort_items(merged_items, spec.sort_fields) if spec.sort_fields else merged_items
     report = ContractReport.from_fallback_report(spec.capability_id, fallback_report, spec.base_source_name, _has_items(spec.base_items))
     if spec.fact_ref_writer is not None:
