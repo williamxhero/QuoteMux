@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from platform_models import AuctionItem, BlockTradeItem, ConnectActiveTop10Item, ConnectCapitalFlowItem, ConnectQuotaItem, DragonTigerInstitutionItem, DragonTigerItem, HotMoneyDetailItem, HotMoneyProfileItem, MarketCapitalFlowItem, TradingCalendarItem, TradingSessionItem
+from quotemux.index_scope import is_bse_market
 from quotemux.infra.common import format_date_value, parse_date_text
 from quotemux.runtime_core.executor import ProviderStep, SourceInstanceExecutor, run_fallback_chain_with_report
 from quotemux.common import ensure_limit
@@ -120,6 +121,15 @@ def _connect_flow_source_order(settings: QuoteMuxSettings) -> tuple[str, ...]:
     return ("akshare", "tushare")
 
 
+def _scoped_calendar(items: list[TradingCalendarItem]) -> list[TradingCalendarItem]:
+    return [item for item in items if not is_bse_market(item.exchange)]
+
+
+def _require_calendar_scope(exchange: str) -> None:
+    if is_bse_market(exchange):
+        raise ValueError("北交所交易日历已暂停采集")
+
+
 class QuoteMuxMarkets:
     def __init__(self, settings: QuoteMuxSettings) -> None:
         self._settings = settings
@@ -184,8 +194,9 @@ class QuoteMuxMarkets:
         return items
 
     def get_trading_calendar_with_report(self, request: TradingCalendarRequest) -> tuple[list[TradingCalendarItem], ContractReport]:
+        _require_calendar_scope(request.exchange)
         actual_start, actual_end = _resolve_calendar_range(request.start_date, request.end_date)
-        local_items = get_local_trading_calendar(request.exchange, actual_start, actual_end, None)
+        local_items = _scoped_calendar(get_local_trading_calendar(request.exchange, actual_start, actual_end, None))
         if request.data_version != "":
             expected_days = (datetime.fromisoformat(actual_end) - datetime.fromisoformat(actual_start)).days + 1
             if len(local_items) != expected_days:
@@ -200,13 +211,14 @@ class QuoteMuxMarkets:
             "is_open": None,
         }
         handlers = {
-            "get_trading_calendar": lambda instance: lambda missing_start, missing_end: _source_package_call(instance.package_id, "get_trading_calendar", request.exchange, missing_start, missing_end, None),
+            "get_trading_calendar": lambda instance: lambda missing_start, missing_end: _scoped_calendar(_source_package_call(instance.package_id, "get_trading_calendar", request.exchange, missing_start, missing_end, None)),
         }
         merged_items, report = execute_capability_query(
             CapabilityQuerySpec(
                 capability_id="markets.calendar.trading",
                 store_identity=store_identity,
                 model_type=TradingCalendarItem,
+                filter_items=_scoped_calendar,
                 key_fields=("exchange", "trade_date"),
                 sort_fields=("trade_date",),
                 request_builder=lambda items: [(actual_start, actual_end)] if items == [] else _build_missing_calendar_ranges(actual_start, actual_end, {item.trade_date for item in items}),
@@ -217,21 +229,25 @@ class QuoteMuxMarkets:
                 fact_ref_writer=get_fact_ref_writer("markets.calendar.trading"),
             )
         )
+        merged_items = _scoped_calendar(merged_items)
         if request.is_open is not None:
             merged_items = [item for item in merged_items if item.is_open == request.is_open]
         return sorted(merged_items, key=lambda item: item.trade_date), report
 
     def get_previous_trading_days(self, request: PreviousTradingDaysRequest) -> list[TradingCalendarItem]:
+        _require_calendar_scope(request.exchange)
         items = _source_package_call("derived_core", "get_previous_trading_days", request.exchange, request.trade_date, request.n)
-        return items if isinstance(items, list) else []
+        return _scoped_calendar(items) if isinstance(items, list) else []
 
     def get_next_trading_days(self, request: NextTradingDaysRequest) -> list[TradingCalendarItem]:
+        _require_calendar_scope(request.exchange)
         items = _source_package_call("derived_core", "get_next_trading_days", request.exchange, request.trade_date, request.n)
-        return items if isinstance(items, list) else []
+        return _scoped_calendar(items) if isinstance(items, list) else []
 
     def get_yearly_trading_calendar(self, request: YearlyTradingCalendarRequest) -> list[TradingCalendarItem]:
+        _require_calendar_scope(request.exchange)
         items = _source_package_call("derived_core", "get_yearly_trading_calendar", request.exchange, request.start_year, request.end_year)
-        return items if isinstance(items, list) else []
+        return _scoped_calendar(items) if isinstance(items, list) else []
 
     def get_connect_capital_flow(self, trade_date: str, start_date: str, end_date: str) -> list[ConnectCapitalFlowItem]:
         store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date}

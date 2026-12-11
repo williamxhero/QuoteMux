@@ -17,7 +17,8 @@ from quotemux.config_runtime.runtime import get_config_runtime
 from quotemux.migration_contracts import query as query_migration
 from quotemux.migration_contracts.query import _validate_page
 from quotemux.reports import ContractReport, SourceInstanceReport
-from quotemux.requests.indexes import IndexMembersRequest
+from quotemux.index_scope import member_in_scope, require_index_scope
+from quotemux.requests.indexes import IndexMemberIdentity, IndexMembersRequest
 from quotemux.settings import QuoteMuxSettings
 from quotemux.strict_read import reject_in_strict_public_read
 
@@ -76,7 +77,7 @@ def snapshot_receipt(payloads: Sequence[dict[str, object]]) -> dict[str, object]
     identity = receipt.get("request_identity")
     if not isinstance(identity, dict):
         raise ValueError("audited index member request identity is missing")
-    target = IndexMembersRequest(**identity)
+    target = IndexMemberIdentity(**identity)
     date.fromisoformat(target.trade_date)
     captured_at = datetime.fromisoformat(str(receipt.get("captured_at", "")))
     if captured_at.tzinfo is None or captured_at.utcoffset() != timedelta(0):
@@ -155,6 +156,7 @@ def snapshot_receipt(payloads: Sequence[dict[str, object]]) -> dict[str, object]
 
 
 def capture_members(request: IndexMembersRequest, settings: QuoteMuxSettings, store: object) -> CapturedMembers:
+    require_index_scope(request.index_code)
     reject_in_strict_public_read("capture:indexes.members")
     date.fromisoformat(request.trade_date)
     policy = store.get_policy("indexes.members")
@@ -197,6 +199,9 @@ def capture_members(request: IndexMembersRequest, settings: QuoteMuxSettings, st
             data = record.data
             if data.as_of_date != request.trade_date or data.index_code != request.index_code or data.code in codes or record.source_event_id in events or not math.isfinite(float(data.weight)):
                 raise RuntimeError("indexes.members audited date/identity/duplicate mismatch")
+            # Dropping just one row would invalidate the native page digest.
+            if not member_in_scope(data.code):
+                raise RuntimeError("indexes.members audited page contains an out-of-scope member")
             codes.add(data.code)
             events.add(record.source_event_id)
             payloads.append({

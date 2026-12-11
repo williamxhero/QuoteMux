@@ -41,7 +41,6 @@ FIRST_BATCH_CAPTURE_POLICIES = (
     FirstBatchCapturePolicy("stocks.catalog", CADENCE_DAILY, DEFAULT_RUN_TIME, None, None, None, 1, 1, "第一批：股票目录，每日同步新上市和退市状态"),
     FirstBatchCapturePolicy("stocks.catalog.archive", CADENCE_MONTHLY, DEFAULT_RUN_TIME, None, None, 31, 1, 1, "第一批：股票目录归档，采集股票范围依赖"),
     FirstBatchCapturePolicy("stocks.profile.basic", CADENCE_MONTHLY, DEFAULT_RUN_TIME, None, None, 31, 1, 100, "第一批：股票基础资料，目录和展示依赖"),
-    FirstBatchCapturePolicy("stocks.reference.bse_code_mappings", CADENCE_MONTHLY, DEFAULT_RUN_TIME, None, None, 31, 1, 1, "第一批：北交所代码映射，低频参考数据"),
     FirstBatchCapturePolicy("stocks.reference.hk_connect_targets", CADENCE_MONTHLY, DEFAULT_RUN_TIME, None, None, 31, 1, 1, "第一批：沪深港通标的，低频参考数据"),
     FirstBatchCapturePolicy("indexes.catalog", CADENCE_MONTHLY, DEFAULT_RUN_TIME, None, None, 31, 1, 1, "第一批：指数目录，指数日线采集依赖"),
     FirstBatchCapturePolicy("indexes.profile", CADENCE_MONTHLY, DEFAULT_RUN_TIME, None, None, 31, 1, 100, "第一批：指数资料，指数展示依赖"),

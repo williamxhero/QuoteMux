@@ -6,6 +6,7 @@ from typing import Union
 import pandas as pd
 
 from platform_models import IndexQuoteItem, StockQuoteItem
+from quotemux.index_scope import index_in_scope, index_item_in_scope, require_index_scope
 from quotemux.infra.common import normalize_index_code
 from quotemux.stock_scope import scoped_stock_code, stock_in_scope
 from quotemux.runtime_core.executor import SourceInstanceExecutor, run_fallback_chain_with_report
@@ -49,7 +50,12 @@ def _stock_items_to_frame(items: list[StockQuoteItem]) -> pd.DataFrame:
     return frame.sort_values(["code", "bar_time"]).reset_index(drop=True)
 
 
+def _scoped_index_quotes(items: list[IndexQuoteItem]) -> list[IndexQuoteItem]:
+    return [item for item in items if index_item_in_scope(item)]
+
+
 def _index_items_to_frame(items: list[IndexQuoteItem]) -> pd.DataFrame:
+    items = _scoped_index_quotes(items)
     if items == []:
         return pd.DataFrame(columns=["index_code", "trade_date", "open", "high", "low", "close", "amount"])
     frame = pd.DataFrame([item.model_dump() for item in items])
@@ -102,6 +108,7 @@ def _base_stock_items(code: str, base_df: pd.DataFrame) -> list[StockQuoteItem]:
 
 
 def _base_index_items(index_code: str, base_df: pd.DataFrame) -> list[IndexQuoteItem]:
+    require_index_scope(index_code)
     normalized_base = base_df.copy() if not base_df.empty else pd.DataFrame(columns=["trade_date", "open", "high", "low", "close", "amount"])
     if not normalized_base.empty:
         normalized_base["trade_date"] = pd.to_datetime(normalized_base["trade_date"], errors="coerce").dt.date
@@ -109,6 +116,11 @@ def _base_index_items(index_code: str, base_df: pd.DataFrame) -> list[IndexQuote
     base_items: list[IndexQuoteItem] = []
     if not normalized_base.empty:
         for _, row in normalized_base.sort_values("trade_date").iterrows():
+            code = row.get("index_code", index_code)
+            if not index_in_scope(code, row.get("market", ""), row.get("publisher", "")):
+                continue
+            if pd.notna(code) and normalize_index_code(str(code)) != normalize_index_code(index_code):
+                continue
             base_items.append(
                 IndexQuoteItem(
                     index_code=index_code,
@@ -178,10 +190,11 @@ class QuoteMuxDatasets:
         return frame[["bar_time", "open", "high", "low", "close", "volume", "amount"]].reset_index(drop=True)
 
     def fetch_index_daily_bars_seed(self, index_code: str, start_date: date, end_date: date) -> pd.DataFrame:
+        require_index_scope(index_code)
         if start_date > end_date:
             return pd.DataFrame(columns=["trade_date", "open", "high", "low", "close", "amount"])
         handlers = {
-            "get_index_quotes": lambda instance: lambda index_codes, start_text, end_text: _source_package_call(instance.package_id, "get_index_quotes", index_codes, "1d", "", start_text, end_text, None),
+            "get_index_quotes": lambda instance: lambda index_codes, start_text, end_text: _scoped_index_quotes(_source_package_call(instance.package_id, "get_index_quotes", index_codes, "1d", "", start_text, end_text, None)),
         }
         items, _ = run_fallback_chain_with_report(
             CONTRACT_INDEX_DAILY,
@@ -257,7 +270,7 @@ class QuoteMuxDatasets:
             return not expected_dates.issubset(actual_dates)
 
         handlers = {
-            "get_index_quotes": lambda instance: lambda index_codes, start_text, end_text: _source_package_call(instance.package_id, "get_index_quotes", index_codes, "1d", "", start_text, end_text, None),
+            "get_index_quotes": lambda instance: lambda index_codes, start_text, end_text: _scoped_index_quotes(_source_package_call(instance.package_id, "get_index_quotes", index_codes, "1d", "", start_text, end_text, None)),
         }
         merged_items, fallback_report = run_fallback_chain_with_report(
             CONTRACT_INDEX_DAILY,

@@ -2280,24 +2280,9 @@ class QuoteMuxStocks:
             "new_code": new_code,
             "status": status,
         }
-        handlers = {
-            "get_bse_code_mappings": lambda instance: lambda: _source_package_call(instance.package_id, "get_bse_code_mappings", old_code, new_code, status),
-        }
-        return self._store_list(
-            "stocks.reference.bse_code_mappings",
-            store_identity,
-            BSECodeMappingItem,
-            ("old_code", "new_code", "effective_date"),
-            ("effective_date", "old_code", "new_code"),
-            lambda: self._source_list(
-                "stocks.reference.bse_code_mappings", handlers, ("exchange_official", "tushare"),
-                ("old_code", "new_code", "effective_date"),
-            ),
-            payload_builder=lambda items: [
-                {**item.model_dump(), "reference_revision": BSE_CODE_MAPPING_CACHE_REVISION}
-                for item in items
-            ],
-        )
+        # Archived code mappings are read-only, including on a miss or partial hit.
+        items, read = load_store_result("stocks.reference.bse_code_mappings", store_identity, BSECodeMappingItem)
+        return sorted(items, key=lambda item: (item.effective_date, item.old_code, item.new_code)) if read.hit else []
 
     def get_hk_connect_targets(self, direction: str, status: str, effective_date: str) -> list[HKConnectTargetItem]:
         store_identity = {"direction": direction, "status": status, "effective_date": effective_date}
