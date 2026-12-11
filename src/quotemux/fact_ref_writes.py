@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
+from quotemux.stock_scope import scoped_stock_code, stock_in_scope, stock_market_condition
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, stock_market_name
 from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
@@ -193,14 +194,15 @@ def _index_catalog_from_quotes(items: Sequence[IndexQuoteItem]) -> list[IndexCat
 
 
 def _upsert_stock_daily(items: Sequence[StockQuoteItem]) -> bool:
+    items = [item for item in items if item.freq == "1d" and stock_in_scope(item.code)]
+    if not items:
+        return True
     existing_columns = _existing_columns("fact", "stock_daily_1d")
     optional_columns = tuple(column_name for column_name in ("pre_close", "change", "pct_chg") if column_name in existing_columns)
     params: list[tuple[object, ...]] = []
     daily_codes: list[str] = []
     for item in items:
-        if item.freq != "1d":
-            continue
-        code = normalize_stock_code(item.code).zfill(6)
+        code = scoped_stock_code(item.code)
         trade_date = format_date_value(item.trade_time)
         if code == "" or trade_date == "":
             continue
@@ -310,7 +312,9 @@ def _upsert_stock_adj_factors(items: Sequence[object], *, cursor: Cursor | None 
     """Fill missing positive factors, optionally as part of a caller's transaction."""
     params: list[tuple[object, ...]] = []
     for item in items:
-        code = normalize_stock_code(str(getattr(item, "code", "")))
+        if not stock_in_scope(getattr(item, "code", "")):
+            continue
+        code = scoped_stock_code(item.code)
         trade_date = format_date_value(str(getattr(item, "trade_date", "")))
         factor = getattr(item, "adj_factor", None)
         if code == "" or trade_date == "" or factor is None:
@@ -373,7 +377,7 @@ def _upsert_stock_money_flow_snapshot(items: Sequence[object]) -> bool:
     )
 
 
-_STOCK_LISTED_DATE_REPAIR_SQL = """
+_STOCK_LISTED_DATE_REPAIR_SQL = f"""
     with target_codes as (
         select unnest(%s::text[]) as code
     ),
@@ -381,6 +385,7 @@ _STOCK_LISTED_DATE_REPAIR_SQL = """
         select day_rows.market, day_rows.code, min(day_rows.trade_date) as listed_date
         from fact.stock_daily_1d day_rows
         join target_codes target on target.code = day_rows.code
+        where {stock_market_condition("day_rows")}
         group by day_rows.market, day_rows.code
     )
     update ref.stock stock_ref
@@ -400,7 +405,7 @@ def _repair_stock_listed_dates_from_daily(codes: Sequence[str]) -> bool:
     return execute_sql(_STOCK_LISTED_DATE_REPAIR_SQL, (list(codes),))
 
 
-_STOCK_DAILY_METRICS_REPAIR_SQL = """
+_STOCK_DAILY_METRICS_REPAIR_SQL = f"""
     with target_codes as (
         select unnest(%s::text[]) as code
     ),
@@ -415,6 +420,7 @@ _STOCK_DAILY_METRICS_REPAIR_SQL = """
             ) as previous_close
         from fact.stock_daily_1d daily_rows
         join target_codes target on target.code = daily_rows.code
+        where {stock_market_condition("daily_rows")}
     )
     update fact.stock_daily_1d target
     set pre_close = coalesce(target.pre_close, metric_rows.previous_close, metric_rows.close),
@@ -448,9 +454,9 @@ def _complete_stock_1m_days(items: Sequence[StockQuoteItem]) -> dict[tuple[str, 
     grouped: dict[tuple[str, str], dict[str, StockQuoteItem]] = {}
     invalid_days: set[tuple[str, str]] = set()
     for item in items:
-        if item.freq != "1m":
+        if item.freq != "1m" or not stock_in_scope(item.code):
             continue
-        code = normalize_stock_code(item.code)
+        code = scoped_stock_code(item.code)
         trade_time = format_datetime_value(item.trade_time, "1m")
         if code == "" or len(trade_time) < 19:
             continue
@@ -481,10 +487,10 @@ def write_stock_intraday(items: Sequence[StockQuoteItem]) -> set[tuple[str, str]
     params_30m: list[tuple[object, ...]] = []
     writable_items = chain(
         (complete_days[key][bar_time] for key in sorted(complete_days) for bar_time in EXPECTED_INTRADAY_BAR_TIMES["1m"]),
-        (item for item in items if item.freq == "30m"),
+        (item for item in items if item.freq == "30m" and stock_in_scope(item.code)),
     )
     for item in writable_items:
-        code = normalize_stock_code(item.code)
+        code = scoped_stock_code(item.code)
         trade_time = format_datetime_value(item.trade_time, item.freq)
         if code == "" or trade_time == "":
             continue

@@ -3,6 +3,7 @@
 import pandas as pd
 
 from quotemux.infra.db.client import query_dataframe
+from quotemux.stock_scope import scoped_stock_code, stock_market_condition
 
 
 def _normalize_exchange(value: str) -> str:
@@ -17,11 +18,11 @@ def _normalize_exchange(value: str) -> str:
 
 
 def load_stock_catalog_frame(codes: list[str], name: str, market: str, listed_filter: str) -> pd.DataFrame:
-    where_clauses = ["code <> '000000'", "identity_status = 'authoritative'"]
+    where_clauses = ["code <> '000000'", "identity_status = 'authoritative'", stock_market_condition("stock")]
     params: list[object] = []
     if codes:
         where_clauses.append("code = any(%s)")
-        params.append(codes)
+        params.append([scoped_stock_code(code) for code in codes])
     if name:
         where_clauses.append("name ilike %s")
         params.append(f"%{name}%")
@@ -90,7 +91,7 @@ def load_etf_catalog_frame(ts_codes: list[str], name: str, include_delisted: boo
 def load_stock_active_codes_frame(trade_date: str) -> pd.DataFrame:
     if not trade_date:
         return pd.DataFrame()
-    query = """
+    query = f"""
         select
             s.code,
             coalesce(d.is_suspended, false) as is_suspended,
@@ -109,6 +110,7 @@ def load_stock_active_codes_frame(trade_date: str) -> pd.DataFrame:
          and d.code = s.code
          and d.trade_date = %s
         where s.code <> '000000'
+          and {stock_market_condition("s")}
           and s.listed_date <= %s
           and (s.delisted_date is null or s.delisted_date > %s)
           and s.identity_status = 'authoritative'

@@ -4,7 +4,8 @@ from datetime import date
 
 from pydantic import BaseModel, field_validator
 
-from quotemux.infra.common import normalize_index_code, normalize_stock_code
+from quotemux.infra.common import normalize_index_code
+from quotemux.stock_scope import scoped_stock_code
 
 
 class StockBar1mRequest(BaseModel):
@@ -15,7 +16,7 @@ class StockBar1mRequest(BaseModel):
     @field_validator("code", mode="before")
     @classmethod
     def _normalize_code(cls, value: object) -> str:
-        return normalize_stock_code(str(value or ""))
+        return scoped_stock_code(value)
 
 
 class IndexBar1dRequest(BaseModel):
