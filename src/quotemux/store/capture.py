@@ -634,6 +634,72 @@ def _matches_pending_checkpoint(batch: object, end: int, request_total: int) -> 
     )
 
 
+def _has_terminal_checkpoint_result(run: CaptureRun) -> bool:
+    # Maintenance can mark an orphan failed even after the provider committed.
+    # Only the normal completion path records the outcome of the whole window.
+    detail = run.detail_json
+    return (
+        run.finished_at is not None
+        and detail.get("phase") == "后处理"
+        and not any(
+            key in detail
+            for key in ("reason", "reconciled_at", "is_base_exception", "error_type", "error")
+        )
+        and not run.error_message.startswith(
+            ("auto-superseded:", "stale-reconciled:", "interrupted(", "exception(")
+        )
+    )
+
+
+def _checkpoint_needs_retry(
+    run: CaptureRun, window: Sequence[CaptureRequest], end: int, total: int,
+) -> bool:
+    detail = run.detail_json
+    completed = detail.get("completed_request_count")
+    failed = detail.get("failed_batches")
+    partial = detail.get("partial_batches")
+    if (
+        run.status not in {CAPTURE_FAILED, CAPTURE_PARTIAL}
+        or not _has_terminal_checkpoint_result(run)
+        or type(completed) is not int
+        or completed != len(window)
+        or not isinstance(failed, list)
+        or not isinstance(partial, list)
+        or bool(failed) != (run.status == CAPTURE_FAILED)
+        or not (failed or partial)
+    ):
+        raise CaptureCheckpointError("capture checkpoint has no confirmed window result")
+    if run.status == CAPTURE_PARTIAL and end < total:
+        if not _matches_pending_checkpoint(partial[-1], end, total):
+            raise CaptureCheckpointError("source run has no matching pending checkpoint")
+        partial = partial[:-1]
+
+    # A pending marker alone advances the chain. Every other issue must name
+    # an actual request in this exact manifest window.
+    positions = {
+        json.dumps(request.request_identity, sort_keys=True): i
+        for i, request in enumerate(window)
+    }
+    failed_positions: set[int] = set()
+    for batches in (failed, partial):
+        previous_position = -1
+        for batch in batches:
+            if (
+                not isinstance(batch, dict)
+                or set(batch) != {"request_identity", "error"}
+                or not isinstance(batch["error"], str)
+                or not batch["error"].strip()
+            ):
+                raise CaptureCheckpointError("capture checkpoint has invalid batch results")
+            position = positions.get(json.dumps(batch["request_identity"], sort_keys=True))
+            if position is None or position in failed_positions or position < previous_position:
+                raise CaptureCheckpointError("capture checkpoint batch does not match its window")
+            if batches is failed:
+                failed_positions.add(position)
+            previous_position = position
+    return bool(failed or partial)
+
+
 def _requests_from_manifest(
     capability_id: str,
     planned_time: datetime,
@@ -848,11 +914,27 @@ class CaptureRunRepository:
                        row_count, coverage_count, error_message, detail_json
                 from capability_capture_runs
                 where capability_id = %s and planned_time = %s
-                  and (not %s or (
-                      status <> 'skipped'
-                      and detail_json ->> 'mode' is distinct from 'repair'
-                      and (status <> 'failed' or detail_json ->> 'phase' is distinct from '准备失败')
-                  ))
+                  and (not %s or case
+                      -- A misleading audit label must not hide a later scheduled window.
+                      when detail_json ?| array[
+                          'request_manifest_sha256', 'checkpoint_window',
+                          'checkpoint_source_run_id', 'resume_source_run_id', 'source_run_id'
+                      ] then true
+                      -- Explicit repairs have their own scope and share generic progress fields.
+                      when detail_json ->> 'mode' = 'repair'
+                          and jsonb_typeof(detail_json -> 'repair_scope') = 'object'
+                          and detail_json ->> 'repair_fingerprint' <> '' then false
+                      when row_count <> 0 or coverage_count <> 0 or detail_json ?| array[
+                          'request_total', 'request_limit', 'request_start_index',
+                          'request_next_index', 'completed_request_count', 'row_count_so_far',
+                          'coverage_count_so_far', 'partial_batch_count_so_far',
+                          'failed_batch_count_so_far', 'partial_batches', 'failed_batches'
+                      ] then true
+                      else status <> 'skipped'
+                          and detail_json ->> 'mode' is distinct from 'repair'
+                          and (status <> 'failed'
+                              or detail_json ->> 'phase' is distinct from '准备失败')
+                  end)
                 order by started_at desc, id desc
                 limit 1
             ) as latest on true
@@ -2660,6 +2742,7 @@ class QuoteMuxCaptureJob:
                 run.capability_id != plan.capability_id
                 or run.planned_time != plan.planned_time
                 or run.status != CAPTURE_PARTIAL
+                or not _has_terminal_checkpoint_result(run)
                 or detail.get("mode") != "scheduled"
                 or detail.get("request_manifest_sha256") != plan.manifest_sha256
                 or any(type(value) is not int for value in (
@@ -2977,7 +3060,7 @@ class QuoteMuxCaptureJob:
         request_limit = plan.manifest["request_limit"] if plan is not None else policy.batch_size
         start_index = 0
         parent_id = None
-        if previous is not None and previous.status in {CAPTURE_PARTIAL, CAPTURE_FAILED, CAPTURE_RUNNING}:
+        if previous is not None:
             if plan is None:
                 raise CaptureCheckpointError("partial capture has no immutable request manifest")
             detail = previous.detail_json
@@ -2999,20 +3082,7 @@ class QuoteMuxCaptureJob:
                 or (start == end and request_total != 0)
             ):
                 raise CaptureCheckpointError("capture checkpoint window does not match its request manifest")
-            retry = previous.status != CAPTURE_PARTIAL
-            if not retry:
-                partial_batches = detail.get("partial_batches")
-                if not isinstance(partial_batches, list) or not partial_batches or detail.get("failed_batches") != []:
-                    raise CaptureCheckpointError("partial capture has invalid batch results")
-                issues = partial_batches
-                if end < request_total:
-                    if not _matches_pending_checkpoint(issues[-1], end, request_total):
-                        raise CaptureCheckpointError("source run has no matching pending checkpoint")
-                    issues = issues[:-1]
-                if any(not isinstance(issue, dict) or set(issue) != {"request_identity", "error"} for issue in issues):
-                    raise CaptureCheckpointError("partial capture has invalid batch results")
-                retry = bool(issues)
-            if retry:
+            if _checkpoint_needs_retry(previous, all_requests[start:end], end, request_total):
                 # Retry the same window from the last completed checkpoint.
                 start_index = start
                 parent_id = detail.get("checkpoint_source_run_id")
