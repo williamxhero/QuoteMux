@@ -641,12 +641,19 @@ def _has_terminal_checkpoint_result(run: CaptureRun) -> bool:
     return (
         run.finished_at is not None
         and detail.get("phase") == "后处理"
-        and not any(key in detail for key in ("reason", "reconciled_at", "is_base_exception", "error_type", "error"))
-        and not run.error_message.startswith(("auto-superseded:", "stale-reconciled:", "interrupted(", "exception("))
+        and not any(
+            key in detail
+            for key in ("reason", "reconciled_at", "is_base_exception", "error_type", "error")
+        )
+        and not run.error_message.startswith(
+            ("auto-superseded:", "stale-reconciled:", "interrupted(", "exception(")
+        )
     )
 
 
-def _checkpoint_needs_retry(run: CaptureRun, window: Sequence[CaptureRequest], end: int, total: int) -> bool:
+def _checkpoint_needs_retry(
+    run: CaptureRun, window: Sequence[CaptureRequest], end: int, total: int,
+) -> bool:
     detail = run.detail_json
     completed = detail.get("completed_request_count")
     failed = detail.get("failed_batches")
@@ -669,7 +676,10 @@ def _checkpoint_needs_retry(run: CaptureRun, window: Sequence[CaptureRequest], e
 
     # A pending marker alone advances the chain. Every other issue must name
     # an actual request in this exact manifest window.
-    positions = {json.dumps(request.request_identity, sort_keys=True): i for i, request in enumerate(window)}
+    positions = {
+        json.dumps(request.request_identity, sort_keys=True): i
+        for i, request in enumerate(window)
+    }
     failed_positions: set[int] = set()
     for batches in (failed, partial):
         previous_position = -1
@@ -904,11 +914,27 @@ class CaptureRunRepository:
                        row_count, coverage_count, error_message, detail_json
                 from capability_capture_runs
                 where capability_id = %s and planned_time = %s
-                  and (not %s or (
-                      status <> 'skipped'
-                      and detail_json ->> 'mode' is distinct from 'repair'
-                      and (status <> 'failed' or detail_json ->> 'phase' is distinct from '准备失败')
-                  ))
+                  and (not %s or case
+                      -- A misleading audit label must not hide a later scheduled window.
+                      when detail_json ?| array[
+                          'request_manifest_sha256', 'checkpoint_window',
+                          'checkpoint_source_run_id', 'resume_source_run_id', 'source_run_id'
+                      ] then true
+                      -- Explicit repairs have their own scope and share generic progress fields.
+                      when detail_json ->> 'mode' = 'repair'
+                          and jsonb_typeof(detail_json -> 'repair_scope') = 'object'
+                          and detail_json ->> 'repair_fingerprint' <> '' then false
+                      when row_count <> 0 or coverage_count <> 0 or detail_json ?| array[
+                          'request_total', 'request_limit', 'request_start_index',
+                          'request_next_index', 'completed_request_count', 'row_count_so_far',
+                          'coverage_count_so_far', 'partial_batch_count_so_far',
+                          'failed_batch_count_so_far', 'partial_batches', 'failed_batches'
+                      ] then true
+                      else status <> 'skipped'
+                          and detail_json ->> 'mode' is distinct from 'repair'
+                          and (status <> 'failed'
+                              or detail_json ->> 'phase' is distinct from '准备失败')
+                  end)
                 order by started_at desc, id desc
                 limit 1
             ) as latest on true
