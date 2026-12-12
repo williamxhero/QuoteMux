@@ -5,7 +5,7 @@ from typing import Literal
 from platform_models import BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, ConceptCatalogItem, ConceptCategoryItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptMoneyFlowItem, ConceptQuoteItem
 from quotemux.infra.common import build_time_bounds, format_date_value
 from quotemux.infra.db.reference_reads import concept_capture_market_allowed, load_concept_calendar_bounds, load_dated_concept_stock_codes, load_scoped_concept_alias_catalog_frame
-from quotemux.infra.db.reference_reads import concept_member_source_scope_allowed
+from quotemux.infra.db.reference_reads import load_active_concept_member_aliases
 from quotemux.common import ensure_limit, trim_items_per_key
 from quotemux.concepts import ConceptBoardAlias, QuoteMuxConcepts, _source_instance, is_concept_id
 from quotemux.fact_ref_writes import write_scoped_concept_money_flow, write_scoped_concept_quotes
@@ -262,13 +262,8 @@ class QuoteMuxConceptRuntime:
         return get_local_concept_members(_concept_key(concept_id), trade_date)
 
     def read_approved_members(self, bundle: ApprovedMemberSource) -> list[ConceptMemberItem]:
-        if not concept_member_source_scope_allowed(bundle.concept_id):
-            raise ValueError("批准的概念成分补数缺少沪深概念目录身份")
-        aliases = self._concepts.list_concept_aliases(
-            bundle.concept_id, bundle.trade_date, CONCEPT_MEMBERS_SOURCE_ORDER,
-        )
-        keys = [(alias.board_type, alias.board_code) for alias in _crawler_provider_aliases(aliases)]
-        return read_approved_member_observations(bundle, keys)
+        aliases = load_active_concept_member_aliases(bundle.concept_id, bundle.trade_date)
+        return read_approved_member_observations(bundle, aliases)
 
     def refresh_members(
         self, concept_id: str, trade_date: str, *, verified_repair: bool = False,

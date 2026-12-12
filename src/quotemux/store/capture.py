@@ -3169,9 +3169,7 @@ class QuoteMuxCaptureJob:
                     if existing.detail_json.get("repair_scope") != canonical_scope:
                         raise CaptureCheckpointError("概念成分历史补数范围与当前沪深请求不匹配")
                     if verify_member_observations:
-                        snapshot = self._verify_member_repair(existing, canonical_scope)
-                        if member_source is not None:
-                            self._verify_member_source_reuse(snapshot, member_source)
+                        self._verify_member_repair(existing, canonical_scope, member_source)
                 if root_capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES:
                     _require_concept_value_run_scope(existing)
                     if existing.detail_json.get("repair_scope") != canonical_scope:
@@ -3219,30 +3217,28 @@ class QuoteMuxCaptureJob:
             raise KeyError(f"未知 repair run: {run_id}")
         return self._run_to_dict(run)
 
-    @staticmethod
-    def _verify_member_repair(run: CaptureRun, scope: dict[str, object]) -> dict[str, object]:
+    def _verify_member_repair(
+        self, run: CaptureRun, scope: dict[str, object], bundle: ApprovedMemberSource | None,
+    ) -> None:
         if run.status != CAPTURE_SUCCESS or not _has_terminal_checkpoint_result(run):
             raise CaptureCheckpointError("概念成分补数缺少已完成的持久终态")
         snapshot = _fact_repair_snapshot(
             run.detail_json.get("snapshot_receipts"), scope, run.row_count, run.coverage_count,
             receipt_key="member_observations", receipt_version=CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION,
         )
+        if bundle is not None:
+            self._require_approved_member_source_snapshot(snapshot, bundle)
+            try:
+                self._runtime.concepts.read_approved_members(bundle)
+            except (RuntimeError, ValueError, OSError, ImportError, psycopg.Error) as exc:
+                raise CaptureCheckpointError("概念成分补数已审核的来源分片无法复核") from exc
         try:
             verify_concept_member_repair_receipt(
                 snapshot["member_observations"], str(scope["concept_id"]), str(scope["trade_date"]),
+                approved_aliases=bundle.aliases if bundle is not None else None,
             )
         except (RuntimeError, ValueError, psycopg.Error) as exc:
             raise CaptureCheckpointError("概念成分补数回执无法复核已保存的事实") from exc
-        return snapshot
-
-    def _verify_member_source_reuse(
-        self, snapshot: dict[str, object], bundle: ApprovedMemberSource,
-    ) -> None:
-        self._require_approved_member_source_snapshot(snapshot, bundle)
-        try:
-            self._runtime.concepts.read_approved_members(bundle)
-        except (RuntimeError, ValueError, OSError, ImportError, psycopg.Error) as exc:
-            raise CaptureCheckpointError("概念成分补数已审核的来源分片无法复核") from exc
 
     @staticmethod
     def _require_approved_member_source_snapshot(
@@ -3958,6 +3954,7 @@ class QuoteMuxCaptureJob:
                         observations = self._runtime.concepts.read_approved_members(bundle)
                     accepted, receipt = write_verified_concept_member_observations(
                         observations, str(identity["concept_id"]), str(identity["trade_date"]),
+                        approved_aliases=bundle.aliases if bundle is not None else None,
                     )
                     snapshot: dict[str, object] = {"member_observations": receipt}
                     if bundle is not None:

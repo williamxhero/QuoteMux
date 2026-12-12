@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib import import_module
@@ -51,6 +53,10 @@ class ApprovedMemberSource:
     partitions: tuple[_Partition, ...]
     expected_members: tuple[tuple[str, str], ...]
 
+    @property
+    def aliases(self) -> tuple[tuple[str, str], ...]:
+        return tuple(partition.alias for partition in self.partitions)
+
     def receipt(self) -> dict[str, object]:
         return {
             "format": MEMBER_SOURCE_MANIFEST_FORMAT,
@@ -82,7 +88,7 @@ def _partition(value: object) -> _Partition:
     if (
         board_type not in ("em", "ths")
         or not isinstance(board_code, str)
-        or re.fullmatch(r"[A-Za-z0-9_-]+", board_code) is None
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", board_code) is None
         or not is_member_source_sha256(digest)
         or type(count) is not int or count < 0
     ):
@@ -102,6 +108,26 @@ def _member_key(value: object) -> tuple[str, str]:
     return market, code
 
 
+def _read_local_manifest(root: Path) -> bytes:
+    path = root / "manifest.json"
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
+        root_fd = os.open(root, flags | os.O_NOFOLLOW | os.O_DIRECTORY)
+        try:
+            descriptor = os.open(path.name, flags | os.O_NOFOLLOW, dir_fd=root_fd)
+        finally:
+            os.close(root_fd)
+    else:
+        if path.resolve(strict=True) != path:
+            raise ValueError("概念成分原始清单必须是包内普通文件")
+        descriptor = os.open(path, flags)
+    with os.fdopen(descriptor, "rb") as manifest:
+        opened = os.fstat(manifest.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(opened, path.lstat()):
+            raise ValueError("概念成分原始清单必须是包内普通文件")
+        return manifest.read()
+
+
 def load_approved_member_source(
     directory: str | Path,
     manifest_sha256: str,
@@ -113,10 +139,7 @@ def load_approved_member_source(
         raise ValueError("概念成分原始清单必须提供标准 SHA-256")
     try:
         root = Path(directory).resolve(strict=True)
-        manifest = (root / "manifest.json").resolve(strict=True)
-        if not root.is_dir() or not manifest.is_relative_to(root) or not manifest.is_file():
-            raise ValueError("概念成分原始清单必须位于本地数据包目录")
-        content = manifest.read_bytes()
+        content = _read_local_manifest(root)
     except OSError as exc:
         raise ValueError("概念成分本地数据包缺少可读清单") from exc
     if sha256(content).hexdigest() != manifest_sha256:
@@ -166,7 +189,7 @@ def _installed_partition_reader():
 def read_approved_member_observations(
     bundle: ApprovedMemberSource, current_aliases: Sequence[tuple[str, str]],
 ) -> list[ConceptMemberItem]:
-    if set(current_aliases) != {part.alias for part in bundle.partitions}:
+    if set(current_aliases) != set(bundle.aliases):
         raise ValueError("成分原始清单与目标日有效来源别名清单不符")
     reader = _installed_partition_reader()
     rows: list[BoardMemberItem] = []
@@ -183,10 +206,10 @@ def read_approved_member_observations(
             raise ValueError("成分原始分片回读与确切来源、日期或行数不符")
         rows.extend(cast(list[BoardMemberItem], selected))
 
-    # Bare stock codes still require an unambiguous authoritative venue on the observation date.
+    # The independent manifest pins the venue. Recheck its dated authority in the approved markets.
     source_codes = {item.code for item in rows if member_in_scope(item.code)}
     bare = sorted(code for code in source_codes if "." not in code)
-    dated = load_dated_concept_stock_codes(bare, bundle.trade_date)
+    dated = load_dated_concept_stock_codes(bare, bundle.trade_date, exclude_bse_competitors=True)
     if not set(bare).issubset(dated):
         raise ValueError("成分原件含无法核实当日沪深身份的裸代码")
     codes = {scoped_stock_code(code) for code in source_codes}

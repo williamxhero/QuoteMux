@@ -19,6 +19,7 @@ from quotemux.stock_scope import dated_concept_stock_condition, scoped_stock_cod
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, stock_market_name
 from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
+from quotemux.infra.db.reference_reads import load_active_concept_member_aliases
 from quotemux.infra.provider_runtime.core import call_provider_api_once
 from quotemux.stock_reference_authority import ensure_stock_reference_authority_schema
 from quotemux.strict_read import reject_in_strict_public_read
@@ -1394,7 +1395,11 @@ def _require_persisted_concept_member_repair(
 
 
 def write_verified_concept_member_observations(
-    items: Sequence[ConceptMemberItem], concept_id: str, trade_date: str
+    items: Sequence[ConceptMemberItem],
+    concept_id: str,
+    trade_date: str,
+    *,
+    approved_aliases: tuple[tuple[str, str], ...] | None = None,
 ) -> tuple[list[ConceptMemberItem], dict[str, object]]:
     """Commit an exact scoped observation batch and return its persisted coverage."""
     reject_in_strict_public_read("sql_write:verified_concept_member_observations")
@@ -1425,6 +1430,12 @@ def write_verified_concept_member_observations(
     try:
         with connection.cursor() as cursor:
             acquire_stock_fact_publication_lock(cursor)
+            if approved_aliases is not None:
+                # Prevent alias refreshes and catalog market changes until these facts commit.
+                cursor.execute(
+                    "lock table derived.concept_alias_members, derived.concept_alias_groups, ref.concept in share mode"
+                )
+                _require_approved_concept_member_aliases(cursor, concept_id, trade_date, approved_aliases)
             cursor.execute(
                 _CONCEPT_MEMBER_REPAIR_ELIGIBLE_SQL + """
                 insert into ref.concept_stock_membership
@@ -1453,7 +1464,20 @@ def write_verified_concept_member_observations(
     }
 
 
-def verify_concept_member_repair_receipt(receipt: object, concept_id: str, trade_date: str) -> int:
+def _require_approved_concept_member_aliases(
+    cursor: Cursor, concept_id: str, trade_date: str, aliases: tuple[tuple[str, str], ...],
+) -> None:
+    if load_active_concept_member_aliases(concept_id, trade_date, cursor=cursor) != aliases:
+        raise RuntimeError("成分原始清单与当前事实事务中的有效来源别名不符")
+
+
+def verify_concept_member_repair_receipt(
+    receipt: object,
+    concept_id: str,
+    trade_date: str,
+    *,
+    approved_aliases: tuple[tuple[str, str], ...] | None = None,
+) -> int:
     """Recheck receipt identities against published facts without changing storage."""
     _validate_concept_member_repair_scope(concept_id, trade_date)
     if (
@@ -1490,7 +1514,11 @@ def verify_concept_member_repair_receipt(receipt: object, concept_id: str, trade
     connection = _acquire_connection()
     try:
         with connection.cursor() as cursor:
-            cursor.execute("set transaction read only")
+            if approved_aliases is None:
+                cursor.execute("set transaction read only")
+            else:
+                cursor.execute("set transaction isolation level repeatable read, read only")
+                _require_approved_concept_member_aliases(cursor, concept_id, trade_date, approved_aliases)
             _require_persisted_concept_member_repair(cursor, params, expected)
     finally:
         try:
