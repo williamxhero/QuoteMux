@@ -19,6 +19,7 @@ CONCEPT_MONEY_FLOW_FINANCE_REVIEW_DAY = "2026-11-19"
 CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION = 1
 _HOST_MODULES = {
     ("concepts.quotes.daily", "get_shsz_concept_daily_report"): "concept_reports",
+    ("concepts.quotes.daily", "get_shsz_concept_daily_repair_report"): "concept_reports",
     (_CONCEPT_MONEY_FLOW_CAPABILITY, "get_shsz_concept_money_flow_report"): "concept_reports",
     (_STRATEGY_CAPABILITY, "get_strategy_factor_window"): "source",
 }
