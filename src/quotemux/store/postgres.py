@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import json
 from threading import Lock
@@ -13,7 +13,11 @@ from pydantic import BaseModel
 
 from quotemux.capabilities import get_capability_config_root, get_capability_definition, is_independently_configurable_capability_id, list_capability_definitions
 from quotemux.reports import ContractReport
-from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE, STOCK_FINANCIAL_SCOPED_COVERAGE
+from quotemux.stock_scope import (
+    BLOCK_TRADES_CAPABILITY, BLOCK_TRADE_CACHE_SCOPE, BLOCK_TRADE_KEY_FIELDS,
+    STOCK_FINANCIAL_MARKET_SCOPE, STOCK_FINANCIAL_SCOPED_COVERAGE,
+    block_trade_in_scope, scoped_stock_code, scoped_stock_item_code,
+)
 from quotemux.store.cache_db import execute_many, execute_sql, query_dataframe
 from quotemux.store.default_update_policy import cache_enabled_from_ttl_days, get_capability_update_policy_default, ttl_seconds_from_days
 from quotemux.store.payload_store import CachePayloadRef, get_payload, put_payload
@@ -310,7 +314,7 @@ def _key_fields_for_capability(capability_id: str) -> tuple[str, ...]:
     if capability_id == "markets.connect.active_top10":
         return ("market", "trade_date", "code", "rank")
     if capability_id == "markets.events.block_trades":
-        return ("trade_date", "code", "buyer", "seller")
+        return BLOCK_TRADE_KEY_FIELDS
     if capability_id == "markets.participants.dragon_tiger":
         return ("trade_date", "code", "reason")
     if capability_id == "markets.participants.dragon_tiger.institutions":
@@ -849,8 +853,28 @@ class CacheCoverageRepository:
             """,
             (capability_id, scope_identity),
         )
-        if _is_empty_dataframe(frame):
+        return self._from_frame(frame)
+
+    def find_block_trade_overlaps(self, scope: CacheScope) -> tuple[CacheCoverage, ...]:
+        if not _ensure_schema():
             return ()
+        frame = query_dataframe(
+            """
+            select scope_identity, time_start, time_end, fresh_until, row_count, source_json
+            from capability_cache_coverage
+            where capability_id = %s and time_end >= %s and time_start <= %s
+              and (scope_identity in (%s, %s) or (%s and scope_identity like %s escape '\\'))
+            """,
+            (
+                BLOCK_TRADES_CAPABILITY, scope.time_start, scope.time_end,
+                BLOCK_TRADE_CACHE_SCOPE, scope.scope_identity, scope.scope_identity == BLOCK_TRADE_CACHE_SCOPE,
+                _sql_like_descendant_prefix(BLOCK_TRADE_CACHE_SCOPE),
+            ),
+        )
+        return self._from_frame(frame)
+
+    @staticmethod
+    def _from_frame(frame: pd.DataFrame) -> tuple[CacheCoverage, ...]:
         return tuple(
             CacheCoverage(
                 scope_identity=str(row["scope_identity"]),
@@ -882,8 +906,11 @@ class CacheCoverageRepository:
                 row_count = excluded.row_count,
                 source_json = excluded.source_json,
                 updated_at = now()
+            where excluded.capability_id <> %s
+               or coalesce(capability_cache_coverage.source_json->>'block_trade_stored_at', '') <=
+                  coalesce(excluded.source_json->>'block_trade_stored_at', '')
             """,
-            params,
+            [(*row, BLOCK_TRADES_CAPABILITY) for row in params],
         )
 
 
@@ -959,6 +986,9 @@ class CacheRowRepository:
         if identity_prefix != "":
             clauses.append("(identity_value = %s or identity_value like %s escape '\\')")
             params.extend((identity_prefix, _sql_like_descendant_prefix(identity_prefix)))
+        elif capability_id == BLOCK_TRADES_CAPABILITY:
+            clauses.append("identity_value not like %s escape '\\'")
+            params.append(_sql_like_descendant_prefix(BLOCK_TRADE_CACHE_SCOPE))
         frame = query_dataframe(
             f"""
             select payload_sha256, payload_path, source_sha256, source_path
@@ -1208,6 +1238,40 @@ def _scope_identity_prefix(policy: CachePolicy, scope: CacheScope) -> str:
     return build_identity_value(scope.criteria, scope_fields)
 
 
+def _block_trade_row_key(payload: dict[str, object]) -> str:
+    # A raw delimiter inside a counterparty name must not alias another trade.
+    fields = [payload.get(field) for field in BLOCK_TRADE_KEY_FIELDS]
+    return json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+
+
+def _block_trade_rowset_digest(payloads: Sequence[dict[str, object]]) -> str:
+    ordered = sorted(payloads, key=_block_trade_row_key)
+    encoded = json.dumps(ordered, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def block_trade_coverage_digest(coverage: CacheCoverage) -> str:
+    digest = coverage.source_json.get("block_trade_rowset_sha256", "")
+    if coverage.row_count > 0 and isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+        return digest
+    return ""
+
+
+def _latest_block_trade_coverage(scope: CacheScope, coverages: Sequence[CacheCoverage]) -> CacheCoverage | None:
+    latest = None
+    latest_time = None
+    for coverage in coverages:
+        if coverage.time_start > scope.time_end or coverage.time_end < scope.time_start:
+            continue
+        try:
+            stored_at = datetime.fromisoformat(str(coverage.source_json.get("block_trade_stored_at", "")))
+        except ValueError:
+            continue
+        if stored_at.tzinfo is not None and (latest_time is None or stored_at > latest_time):
+            latest, latest_time = coverage, stored_at
+    return latest
+
+
 def _build_actual_coverage_rows(
     policy: CachePolicy,
     scopes: Sequence[CacheScope],
@@ -1355,6 +1419,8 @@ class UnifiedPostgresCacheStore:
             return self._read_audited_index_members(policy, request_identity)
         scopes = _request_scopes(policy, request_identity)
         now = datetime.now()
+        if capability_id == BLOCK_TRADES_CAPABILITY and request_identity.get("market_scope") == STOCK_FINANCIAL_MARKET_SCOPE:
+            return self._read_scoped_block_trades(policy, scopes[0], now)
         full_coverages: list[tuple[CacheScope, CacheCoverage]] = []
         partial_coverages: list[tuple[CacheScope, CacheCoverage]] = []
         stale_count = 0
@@ -1386,6 +1452,70 @@ class UnifiedPostgresCacheStore:
         self.audit.write(capability_id, event_type, scope_identity, first_scope.time_start, first_scope.time_end, {"stale_count": stale_count})
         status = CACHE_STALE if stale_count else CACHE_MISS
         return CacheReadResult(status, (), scope_identity, first_scope.time_start, first_scope.time_end, {"stale_count": stale_count})
+
+    def _read_scoped_block_trades(self, policy: CachePolicy, scope: CacheScope, now: datetime) -> CacheReadResult:
+        coverages = self.coverage.find_block_trade_overlaps(scope)
+        newest = _latest_block_trade_coverage(scope, coverages)
+        if (
+            newest is not None
+            and newest.scope_identity in {BLOCK_TRADE_CACHE_SCOPE, scope.scope_identity}
+            and _coverage_covers(policy, newest, scope, now)
+        ):
+            digest = block_trade_coverage_digest(newest)
+            payloads = self._verified_block_trade_payloads(policy, newest)
+            if payloads is not None:
+                items = tuple(
+                    payload for payload in payloads
+                    if scope.time_start <= build_time_key(payload, "trade_date") <= scope.time_end
+                    and _payload_matches_scope(payload, scope)
+                )
+                self.audit.write(
+                    BLOCK_TRADES_CAPABILITY, "cache_hit", scope.scope_identity, scope.time_start, scope.time_end,
+                    {"row_count": len(items)},
+                )
+                return CacheReadResult(
+                    CACHE_HIT, items, scope.scope_identity, scope.time_start, scope.time_end,
+                    {"block_trade_rowset_sha256": digest, "row_count": len(items)},
+                )
+        self.audit.write(BLOCK_TRADES_CAPABILITY, "cache_miss", scope.scope_identity, scope.time_start, scope.time_end, {})
+        return CacheReadResult(CACHE_MISS, (), scope.scope_identity, scope.time_start, scope.time_end, {})
+
+    def _verified_block_trade_payloads(
+        self, policy: CachePolicy, coverage: CacheCoverage,
+    ) -> tuple[dict[str, object], ...] | None:
+        digest = block_trade_coverage_digest(coverage)
+        if not digest:
+            return None
+        payloads = self.rows.read(
+            BLOCK_TRADES_CAPABILITY, coverage.time_start, coverage.time_end, _policy_ignores_ttl(policy),
+            f"{BLOCK_TRADE_CACHE_SCOPE}|rowset={digest}",
+        )
+        source_code = coverage.scope_identity.partition("|code=")[2]
+        if (
+            len(payloads) != coverage.row_count
+            or not all(block_trade_in_scope(payload, source_code) for payload in payloads)
+            or _block_trade_rowset_digest(payloads) != digest
+        ):
+            return None
+        return payloads
+
+    def block_trade_covered_ranges(self, policy: CachePolicy, scope: CacheScope) -> tuple[tuple[datetime, datetime], ...]:
+        coverages = self.coverage.find_block_trade_overlaps(scope)
+        now = datetime.now()
+        result = []
+        for coverage in coverages:
+            if coverage.scope_identity not in {BLOCK_TRADE_CACHE_SCOPE, scope.scope_identity}:
+                continue
+            start = max(scope.time_start, coverage.time_start)
+            end = min(scope.time_end, coverage.time_end)
+            window = CacheScope(scope.scope_identity, scope.criteria, start, end)
+            if (
+                _latest_block_trade_coverage(window, coverages) == coverage
+                and _coverage_covers(policy, coverage, window, now)
+                and self._verified_block_trade_payloads(policy, coverage) is not None
+            ):
+                result.append((start, end))
+        return tuple(result)
 
     def _read_audited_index_members(self, policy: CachePolicy, request_identity: dict[str, object]) -> CacheReadResult:
         from quotemux.index_member_capture import AUDIT_NAMESPACE, is_audited_policy, snapshot_receipt
@@ -1476,6 +1606,13 @@ class UnifiedPostgresCacheStore:
 
     def write(self, capability_id: str, request_identity: dict[str, object], items: Sequence[object], report: ContractReport) -> CacheWriteResult:
         reject_in_strict_public_read(f"cache_write:{capability_id}")
+        scoped_block_trade = capability_id == BLOCK_TRADES_CAPABILITY
+        if scoped_block_trade:
+            if request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
+                raise ValueError("大宗交易写入仅支持沪深范围")
+            code = str(request_identity.get("code", "")).strip()
+            requested_code = scoped_stock_code(code) if code else ""
+            request_identity = {**request_identity, "code": requested_code}
         policy = self.policies.get(capability_id)
         if policy is None or not policy.write_enabled:
             self.audit.write(capability_id, "cache_skip", "", None, None, {"reason": "policy_disabled"})
@@ -1485,6 +1622,22 @@ class UnifiedPostgresCacheStore:
         source_json = _source_json(report)
         payloads = [_serialize_value(item) for item in items]
         typed_payloads = [payload for payload in payloads if isinstance(payload, dict)]
+        if scoped_block_trade:
+            start, end = _time_range_from_request(request_identity)
+            current_trades = {}
+            for payload in typed_payloads:
+                if not block_trade_in_scope(payload, requested_code):
+                    continue
+                day = build_time_key(payload, "trade_date")
+                if start <= day <= end:
+                    payload = {**payload, "code": scoped_stock_item_code(payload), "trade_date": day.date().isoformat()}
+                    current_trades[_block_trade_row_key(payload)] = payload
+            typed_payloads = list(current_trades.values())
+            if not typed_payloads:
+                return CacheWriteResult(CACHE_SKIP, 0, 0)
+            rowset_digest = _block_trade_rowset_digest(typed_payloads)
+            source_json["block_trade_rowset_sha256"] = rowset_digest
+            source_json["block_trade_stored_at"] = datetime.now(timezone.utc).isoformat()
         member_receipt = None
         if capability_id == "indexes.members":
             from quotemux.index_member_capture import AUDIT_NAMESPACE, is_audited_policy, snapshot_receipt
@@ -1504,11 +1657,16 @@ class UnifiedPostgresCacheStore:
                 raise ValueError("indexes.catalog observation request date must match its payloads")
             source_json["observation"] = receipt
         rows = [
-            (build_time_key(payload, policy.time_field), build_identity_value(payload, policy.key_fields), payload, source_json, fresh_until)
+            (
+                build_time_key(payload, policy.time_field),
+                f"{BLOCK_TRADE_CACHE_SCOPE}|rowset={rowset_digest}|{_block_trade_row_key(payload)}"
+                if scoped_block_trade else build_identity_value(payload, policy.key_fields),
+                payload, source_json, fresh_until,
+            )
             for payload in typed_payloads
         ]
         rows_ok = self.rows.upsert_many(capability_id, rows)
-        if member_receipt is not None and not rows_ok:
+        if (member_receipt is not None or scoped_block_trade) and not rows_ok:
             return CacheWriteResult(CACHE_SKIP, len(rows), 0)
         if _is_index_catalog_observation_policy(policy):
             if not rows_ok:
