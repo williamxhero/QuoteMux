@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 
-_SH = {"SH", "SHSE", "SSE"}
-_SZ = {"SZ", "SZSE"}
+
+_SH = {"SH", "SHSE", "SSE", "XSHG"}
+_SZ = {"SZ", "SZSE", "XSHE"}
+STOCK_FINANCIAL_MARKET_SCOPE = "SHSE,SZSE"
+STOCK_FINANCIAL_SCOPED_COVERAGE = frozenset({
+    "stocks.catalog.archive",
+    "stocks.indicators.ah_comparisons",
+    "stocks.indicators.risk_flags",
+    "stocks.corporate_actions.dividends",
+    "stocks.corporate_actions.rights_issues",
+})
 
 
 def scoped_stock_code(value: object, market: object = "") -> str:
@@ -31,6 +41,30 @@ def stock_in_scope(value: object, market: object = "") -> bool:
     except ValueError:
         return False
     return True
+
+
+
+# Some catalog records use "market" for listing board, while "exchange"
+# carries the venue. Do not mistake a listing board for an exchange tag.
+_LISTING_BOARDS = {"MAIN", "主板", "科创板", "创业板", "中小板", "CDR", "STAR", "CHINEXT", "SME", "B股", "B股板", "A股"}
+
+
+def scoped_stock_item_code(item: object) -> str:
+    """Read a row's original identities before model or provider normalization."""
+    def field(name: str) -> object:
+        return item.get(name, "") if isinstance(item, Mapping) else getattr(item, name, "")
+
+    raw_code = field("code")
+    code = scoped_stock_code(raw_code, field("exchange"))
+    scoped_stock_code(code, field("stock_market"))
+    market = field("market")
+    if str(market).strip().upper() not in _LISTING_BOARDS:
+        scoped_stock_code(code, market)
+    ts_code = field("ts_code")
+    if ts_code is not None and str(ts_code).strip().upper() not in {"", "NAN", "<NA>"}:
+        if scoped_stock_code(ts_code) != code:
+            raise ValueError(f"conflicting stock identities: {raw_code}, {ts_code}")
+    return code
 
 
 def stock_market_condition(alias: str, *, allow_blank_market: bool = False) -> str:

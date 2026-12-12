@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.index_scope import index_item_in_scope, is_bse_market
-from quotemux.stock_scope import scoped_stock_code, stock_in_scope, stock_market_condition
+from quotemux.stock_scope import scoped_stock_code, scoped_stock_item_code, stock_in_scope, stock_market_condition
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, stock_market_name
 from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
@@ -341,7 +341,10 @@ def _upsert_stock_money_flow_snapshot(items: Sequence[object]) -> bool:
     """Fill missing provider-native stock money-flow facts without replacing valid values."""
     params: list[tuple[object, ...]] = []
     for item in items:
-        code = normalize_stock_code(str(getattr(item, "code", ""))).zfill(6)
+        try:
+            code = scoped_stock_item_code(item)
+        except ValueError:
+            continue
         trade_date = format_date_value(str(getattr(item, "trade_date", "")))
         if code == "" or trade_date == "":
             continue
@@ -905,10 +908,13 @@ def _upsert_stock_catalog(items: Sequence[StockBasicInfo]) -> bool:
     has_board_type = "board_type" in existing_columns
     has_authority_lifecycle = {"identity_status", "identity_source"} <= existing_columns
     for item in items:
-        code = normalize_stock_code(item.code).zfill(6)
+        try:
+            code = scoped_stock_item_code(item)
+        except ValueError:
+            continue
         if code == "":
             continue
-        market = _exchange_to_ref(item.exchange or item.market or _stock_market(code))
+        market = _stock_market(code)
         listing_board = item.listing_board or item.market or _stock_catalog_listing_board(code, market)
         params.append((market, code, item.name, item.industry, listing_board, format_date_value(item.list_date), _stock_status_to_delisted_date(item), item.area))
     board_type_repair_params = [
@@ -995,7 +1001,10 @@ def _stock_catalog_listing_board(code: str, market: str) -> str:
 def _upsert_stock_name_history(items: Sequence[NameHistoryItem]) -> bool:
     params: list[tuple[object, ...]] = []
     for item in items:
-        code = normalize_stock_code(item.code).zfill(6)
+        try:
+            code = scoped_stock_item_code(item)
+        except ValueError:
+            continue
         valid_from = format_date_value(item.start_date)
         if code == "" or valid_from == "":
             continue
