@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from platform_models import AuctionItem, BlockTradeItem, ConnectActiveTop10Item, ConnectCapitalFlowItem, ConnectQuotaItem, DragonTigerInstitutionItem, DragonTigerItem, HotMoneyDetailItem, HotMoneyProfileItem, MarketCapitalFlowItem, TradingCalendarItem, TradingSessionItem
@@ -27,6 +28,9 @@ from quotemux.stock_scope import (
 )
 from quotemux.store import load_store_result, store_result
 from quotemux.strict_read import reject_in_strict_public_read
+from quotemux.trading_sessions import (
+    TRADING_SESSIONS_CAPABILITY, TRADING_SESSION_KEYS, trading_session_codes, trading_session_payloads,
+)
 
 
 def _source_package_call(package_id: str, handler_name: str, *args: object) -> object:
@@ -570,16 +574,47 @@ class QuoteMuxMarkets:
         return items, report.with_store_stats(miss=True, write=write.status == "write")
 
     def get_sessions(self, codes: str) -> list[TradingSessionItem]:
-        store_identity = {"codes": codes}
+        items, _ = self.get_sessions_with_report(codes)
+        return items
+
+    def get_sessions_with_report(self, codes: str, *, refresh: bool = False) -> tuple[list[TradingSessionItem], ContractReport]:
+        capability = TRADING_SESSIONS_CAPABILITY
+        requested = trading_session_codes(codes)
+        report = ContractReport.empty(capability)
+        if not requested:
+            reject_in_strict_public_read(f"provider_request:{capability}")
+            return [], report.with_store_stats(miss=True)
+        identity = {"codes": requested, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
+        cached: list[TradingSessionItem] = []
+        if not refresh:
+            cached, read = load_store_result(capability, identity, TradingSessionItem)
+            if read.hit:
+                return cached, report.with_store_stats(hit=True)
+        reject_in_strict_public_read(f"provider_request:{capability}")
+
+        found = {item.code for item in cached}
+        missing = tuple(code for code in requested if code not in found)
+        handler = "get_market_sessions"
+        order = ("tushare",)
+
+        def fetch(package_id: str) -> list[TradingSessionItem]:
+            observations = _source_package_call(package_id, handler, ",".join(missing))
+            payloads = trading_session_payloads(observations, missing)
+            return [] if payloads is None else [TradingSessionItem(**row) for row in payloads]
+
         handlers = {
-            "get_market_sessions": lambda instance: lambda: _source_package_call(instance.package_id, "get_market_sessions", codes),
+            handler: lambda instance: lambda: fetch(instance.package_id),
         }
-        return self._store_list(
-            "markets.trading.sessions",
-            store_identity,
-            TradingSessionItem,
-            ("code", "session_name", "start_time"),
-            ("code", "start_time", "session_name"),
-            lambda: self._source_list("markets.trading.sessions", handlers, ("tushare",), ("code", "session_name", "start_time")),
-            _payloads_with_as_of_date,
+        items, fallback = run_fallback_chain_with_report(
+            capability, [], TRADING_SESSION_KEYS, lambda current: [] if current else [()],
+            SourceInstanceExecutor(self._settings).build_steps(capability, handlers, order),
+            self._settings.get_contract_source_order(capability, order),
+        )
+        report = ContractReport.from_fallback_report(capability, fallback)
+        if not items:
+            return cached, report.with_store_stats(miss=True)
+        written = store_result(capability, {**identity, "codes": missing}, items, report)
+        return (
+            sorted([*cached, *items], key=lambda item: (item.code, item.start_time)),
+            replace(report.with_store_stats(miss=True), store_write_count=written.coverage_count if written.status == "write" else 0),
         )

@@ -22,6 +22,10 @@ from quotemux.stock_scope import (
     hot_money_name_matches, hot_money_sample_name, open_auction_codes, open_auction_row_in_scope,
     open_auction_trade_date, scoped_stock_code, scoped_stock_item_code, stock_event_in_scope,
 )
+from quotemux.trading_sessions import (
+    TRADING_SESSIONS_CAPABILITY, TRADING_SESSIONS_PROOF, TRADING_SESSION_KEYS,
+    trading_session_payloads, trading_session_request_codes,
+)
 from quotemux.store.cache_db import execute_many, execute_sql, query_dataframe
 from quotemux.store.default_update_policy import cache_enabled_from_ttl_days, get_capability_update_policy_default, ttl_seconds_from_days
 from quotemux.store.payload_store import CachePayloadRef, get_payload, put_payload
@@ -220,8 +224,8 @@ def _key_fields_for_capability(capability_id: str) -> tuple[str, ...]:
         return ("exchange", "trade_date")
     if capability_id == "concepts.reference.categories":
         return ("category_code",)
-    if capability_id == "markets.trading.sessions":
-        return ("code",)
+    if capability_id == TRADING_SESSIONS_CAPABILITY:
+        return TRADING_SESSION_KEYS
     if capability_id == "markets.events.news":
         return ("event_id",)
     if capability_id.startswith("stocks.finance.statements"):
@@ -854,6 +858,20 @@ class CacheCoverageRepository:
         )
         return self._from_frame(frame)
 
+    def find_session_scopes(self, scope_identities: tuple[str, ...]) -> tuple[CacheCoverage, ...]:
+        if not scope_identities or not _ensure_schema():
+            return ()
+        frame = query_dataframe(
+            """
+            select scope_identity, time_start, time_end, fresh_until, row_count, source_json
+            from capability_cache_coverage
+            where capability_id = %s and scope_identity = any(%s)
+            order by time_start desc, time_end desc
+            """,
+            (TRADING_SESSIONS_CAPABILITY, list(scope_identities)),
+        )
+        return self._from_frame(frame)
+
     def find_scoped_market_event_overlaps(self, capability_id: str, scope: CacheScope) -> tuple[CacheCoverage, ...]:
         if not _ensure_schema():
             return ()
@@ -1002,6 +1020,8 @@ class CacheRowRepository:
         time_end: datetime,
         never_expires: bool,
         identity_prefix: str = "",
+        *,
+        source_sha256: str = "",
     ) -> tuple[dict[str, object], ...]:
         if not _ensure_schema():
             return ()
@@ -1019,6 +1039,9 @@ class CacheRowRepository:
         elif capability_id in SCOPED_MARKET_EVENT_KEYS:
             clauses.append("identity_value not like %s escape '\\'")
             params.append(_sql_like_descendant_prefix(MARKET_EVENT_CACHE_SCOPE))
+        if source_sha256:
+            clauses.append("source_sha256 = %s")
+            params.append(source_sha256)
         frame = query_dataframe(
             f"""
             select payload_sha256, payload_path, source_sha256, source_path
@@ -1175,6 +1198,11 @@ def _time_range_from_request(request_identity: dict[str, object]) -> tuple[datet
 
 
 def _request_scopes(policy: CachePolicy, request_identity: dict[str, object]) -> tuple[CacheScope, ...]:
+    if policy.capability_id == TRADING_SESSIONS_CAPABILITY:
+        codes = trading_session_request_codes(request_identity)
+        if not codes:
+            return ()
+        request_identity = {**request_identity, "codes": codes, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
     if policy.capability_id == "stocks.reference.bse_code_mappings":
         # These filters apply across historical switch dates.
         time_start, time_end = datetime.min, datetime.max
@@ -1189,7 +1217,7 @@ def _request_scopes(policy: CachePolicy, request_identity: dict[str, object]) ->
         time_start, time_end = _time_range_from_request(request_identity)
     market_scope = (
         f"market_scope={STOCK_FINANCIAL_MARKET_SCOPE}"
-        if policy.capability_id in STOCK_FINANCIAL_SCOPED_COVERAGE
+        if (policy.capability_id in STOCK_FINANCIAL_SCOPED_COVERAGE or policy.capability_id == TRADING_SESSIONS_CAPABILITY)
         and request_identity.get("market_scope") == STOCK_FINANCIAL_MARKET_SCOPE
         else ""
     )
@@ -1448,6 +1476,42 @@ def _source_json(report: ContractReport) -> dict[str, object]:
     }
 
 
+def _has_static_session_source(source_json: dict[str, object]) -> bool:
+    report = source_json.get("report")
+    if not isinstance(report, dict):
+        return False
+    instances = report.get("source_instance_reports")
+    return isinstance(instances, list) and any(
+        isinstance(instance, dict)
+        and instance.get("package_id") == "tushare"
+        and instance.get("handler") == "get_market_sessions"
+        and type(instance.get("success_count")) is int
+        and instance["success_count"] > 0
+        for instance in instances
+    )
+
+
+def _trading_session_receipt(
+    code: str, day: str, payloads: Sequence[dict[str, object]], source: dict[str, object],
+) -> dict[str, str]:
+    keys = {
+        "scope": TRADING_SESSIONS_PROOF,
+        "code": code,
+        "as_of_date": day,
+        "source_report_sha256": _trading_session_digest(source),
+    }
+    return {**keys, "rowset_sha256": _trading_session_digest({**keys, "items": list(payloads)})}
+
+
+def _trading_session_digest(document: dict[str, object]) -> str:
+    canonical = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _trading_session_rowset_prefix(digest: str) -> str:
+    return f"{MARKET_EVENT_CACHE_SCOPE}|session_rowset={digest}"
+
+
 def _is_index_catalog_observation_policy(policy: CachePolicy) -> bool:
     return (
         policy.capability_id == "indexes.catalog"
@@ -1516,6 +1580,8 @@ class UnifiedPostgresCacheStore:
         self.status = CacheStatusRepository()
 
     def read(self, capability_id: str, request_identity: dict[str, object]) -> CacheReadResult:
+        if capability_id == TRADING_SESSIONS_CAPABILITY:
+            trading_session_request_codes(request_identity)
         if capability_id == OPEN_AUCTIONS_CAPABILITY and request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
             return CacheReadResult(CACHE_MISS, (), "", None, None, {"reason": "market_scope_required"})
         policy = self.policies.get(capability_id)
@@ -1528,6 +1594,8 @@ class UnifiedPostgresCacheStore:
             return self._read_audited_index_members(policy, request_identity)
         scopes = _request_scopes(policy, request_identity)
         now = datetime.now()
+        if capability_id == TRADING_SESSIONS_CAPABILITY:
+            return self._read_trading_sessions(policy, scopes, now)
         if capability_id in SCOPED_MARKET_EVENT_KEYS and request_identity.get("market_scope") == STOCK_FINANCIAL_MARKET_SCOPE:
             if capability_id == OPEN_AUCTIONS_CAPABILITY and len(scopes) > 1:
                 reads = tuple(self._read_scoped_market_events(policy, scope, now) for scope in scopes)
@@ -1729,6 +1797,110 @@ class UnifiedPostgresCacheStore:
                 result.append((start, end))
         return tuple(result)
 
+    def _read_trading_sessions(
+        self, policy: CachePolicy, scopes: tuple[CacheScope, ...], now: datetime,
+    ) -> CacheReadResult:
+        if not scopes:
+            return CacheReadResult(CACHE_MISS, (), "", None, None, {})
+        current = tuple(scope.scope_identity for scope in scopes)
+        legacy = tuple(f"codes={scope.criteria['codes']}" for scope in scopes)
+        newest_by_scope = {}
+        for coverage in self.coverage.find_session_scopes(current + legacy):
+            # Static schedules are observed on one local day, never over a range.
+            if (
+                coverage.time_start == coverage.time_end
+                and coverage.time_start.time() == time.min
+                and coverage.time_start <= now
+            ):
+                newest_by_scope.setdefault(coverage.scope_identity, coverage)
+
+        results = []
+        days = []
+        for scope, old_name in zip(scopes, legacy):
+            coverage = newest_by_scope.get(scope.scope_identity) or newest_by_scope.get(old_name)
+            if coverage is None or not _is_fresh(policy, coverage.fresh_until, now):
+                continue
+            payloads = self._verified_trading_sessions(policy, str(scope.criteria["codes"]), coverage)
+            if payloads:
+                results.extend(payloads)
+                days.append(coverage.time_start)
+        status = CACHE_HIT if len(days) == len(scopes) else CACHE_PARTIAL_HIT if days else CACHE_MISS
+        return CacheReadResult(
+            status, tuple(results), "|".join(current), min(days) if days else None, max(days) if days else None,
+            {"row_count": len(results)},
+        )
+
+    def _verified_trading_sessions(
+        self, policy: CachePolicy, code: str, coverage: CacheCoverage,
+    ) -> tuple[dict[str, object], ...]:
+        if coverage.time_start != coverage.time_end or not _has_static_session_source(coverage.source_json):
+            return ()
+        day = coverage.time_start.date().isoformat()
+        legacy = coverage.scope_identity == f"codes={code}"
+        receipt = coverage.source_json.get("trading_sessions_snapshot")
+        if legacy:
+            prefix = f"code={code}"
+        else:
+            digest = receipt.get("rowset_sha256") if isinstance(receipt, dict) else None
+            if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                return ()
+            prefix = _trading_session_rowset_prefix(digest)
+        payloads = self.rows.read(
+            policy.capability_id, coverage.time_start, coverage.time_end, _policy_ignores_ttl(policy), prefix,
+            source_sha256=_trading_session_digest(coverage.source_json),
+        )
+        if len(payloads) != coverage.row_count or any(row.get("code") != code or row.get("as_of_date") != day for row in payloads):
+            return ()
+        positive = trading_session_payloads(payloads, (code,))
+        if not positive:
+            return ()
+        rows = tuple({**row, "as_of_date": day} for row in positive)
+        if not legacy:
+            source = {key: value for key, value in coverage.source_json.items() if key != "trading_sessions_snapshot"}
+            if receipt != _trading_session_receipt(code, day, rows, source):
+                return ()
+        return rows
+
+    def _write_trading_sessions(
+        self, policy: CachePolicy, request_identity: dict[str, object], items: Sequence[object], report: ContractReport,
+    ) -> CacheWriteResult:
+        scopes = _request_scopes(policy, request_identity)
+        codes = tuple(str(scope.criteria["codes"]) for scope in scopes)
+        positive = trading_session_payloads(items, codes)
+        source = _source_json(report)
+        if not positive or not _has_static_session_source(source):
+            return CacheWriteResult(CACHE_SKIP, 0, 0)
+
+        written_at = datetime.now()
+        day = datetime.combine(written_at.date(), time.min)
+        day_text = day.date().isoformat()
+        fresh_until = _fresh_until_from_ttl(written_at, policy.ttl_seconds)
+        by_code: dict[str, list[dict[str, object]]] = {code: [] for code in codes}
+        for payload in positive:
+            by_code[payload["code"]].append({**payload, "as_of_date": day_text})
+        rows = []
+        coverages = []
+        for scope in scopes:
+            code = str(scope.criteria["codes"])
+            payloads = by_code[code]
+            receipt = _trading_session_receipt(code, day_text, payloads, source)
+            source_json = {**source, "trading_sessions_snapshot": receipt}
+            prefix = _trading_session_rowset_prefix(receipt["rowset_sha256"])
+            rows.extend(
+                (day, f"{prefix}|{build_identity_value(payload, TRADING_SESSION_KEYS)}", payload, source_json, fresh_until)
+                for payload in payloads
+            )
+            coverages.append((CacheScope(scope.scope_identity, scope.criteria, day, day), len(payloads), fresh_until, source_json))
+        rows_ok = self.rows.upsert_many(policy.capability_id, rows)
+        coverage_ok = rows_ok and self.coverage.upsert_many(policy.capability_id, coverages)
+        status = "write" if coverage_ok else CACHE_SKIP
+        self.audit.write(
+            policy.capability_id, "cache_write" if coverage_ok else "cache_skip",
+            "|".join(scope.scope_identity for scope in scopes), day, day,
+            {"row_count": len(rows), "coverage_count": len(coverages) if coverage_ok else 0},
+        )
+        return CacheWriteResult(status, len(rows) if rows_ok else 0, len(coverages) if coverage_ok else 0)
+
     def _read_audited_index_members(self, policy: CachePolicy, request_identity: dict[str, object]) -> CacheReadResult:
         from quotemux.index_member_capture import AUDIT_NAMESPACE, is_audited_policy, snapshot_receipt
 
@@ -1818,6 +1990,12 @@ class UnifiedPostgresCacheStore:
 
     def write(self, capability_id: str, request_identity: dict[str, object], items: Sequence[object], report: ContractReport) -> CacheWriteResult:
         reject_in_strict_public_read(f"cache_write:{capability_id}")
+        if capability_id == TRADING_SESSIONS_CAPABILITY:
+            trading_session_request_codes(request_identity)
+            policy = self.policies.get(capability_id)
+            if policy is None or not policy.write_enabled:
+                return CacheWriteResult(CACHE_SKIP, 0, 0)
+            return self._write_trading_sessions(policy, request_identity, items, report)
         scoped_event = capability_id in SCOPED_MARKET_EVENT_KEYS
         sampled = capability_id == HOT_MONEY_DETAILS_CAPABILITY
         open_auction = capability_id == OPEN_AUCTIONS_CAPABILITY
