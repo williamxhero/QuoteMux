@@ -86,3 +86,19 @@ def stock_market_condition(
 def concept_membership_market_condition(alias: str) -> str:
     identity = stock_market_condition(alias, market_column="stock_market", code_column="stock_code")
     return f"({alias}.stock_code ~ '^[0-9]{{6}}$' and {identity})"
+
+
+def dated_concept_stock_condition(alias: str, day: str) -> str:
+    return f"""
+        {alias}.code ~ '^[0-9]{{6}}$'
+        and {stock_market_condition(alias)}
+        and {alias}.identity_status = 'authoritative'
+        and {alias}.listed_date <= {day}
+        and ({alias}.delisted_date is null or {alias}.delisted_date >= {day})
+        and not exists (
+            select 1 from ref.stock competing
+            where competing.code = {alias}.code and competing.market <> {alias}.market
+              and (competing.listed_date is null or competing.listed_date <= {day})
+              and (competing.delisted_date is null or competing.delisted_date >= {day})
+        )
+    """

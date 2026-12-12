@@ -3,7 +3,7 @@
 import pandas as pd
 
 from quotemux.infra.db.client import query_dataframe
-from quotemux.stock_scope import concept_membership_market_condition, scoped_stock_code, stock_market_condition
+from quotemux.stock_scope import concept_membership_market_condition, dated_concept_stock_condition, scoped_stock_code, stock_market_condition
 
 
 def _normalize_exchange(value: str) -> str:
@@ -255,17 +255,7 @@ def load_dated_concept_stock_codes(codes: list[str], trade_date: str) -> set[str
         select stock.code
         from ref.stock stock cross join target
         where stock.code = any(%s)
-          and stock.code ~ '^[0-9]{{6}}$'
-          and {stock_market_condition('stock')}
-          and stock.identity_status = 'authoritative'
-          and stock.listed_date <= target.day
-          and (stock.delisted_date is null or stock.delisted_date >= target.day)
-          and not exists (
-              select 1 from ref.stock competing
-              where competing.code = stock.code and competing.market <> stock.market
-                and (competing.listed_date is null or competing.listed_date <= target.day)
-                and (competing.delisted_date is null or competing.delisted_date >= target.day)
-          )
+          and {dated_concept_stock_condition('stock', 'target.day')}
         """,
         (trade_date, codes),
     )
