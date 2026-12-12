@@ -2975,7 +2975,10 @@ class QuoteMuxCaptureJob:
                             raise CaptureCheckpointError("previous calendar capture has no immutable official request manifest")
                         raise CaptureCheckpointError("partial capture has no immutable request manifest")
                     preserve_checkpoint = False
-                    all_requests = build_capture_requests(policy, _policy_local_now(policy, self._now_provider()))
+                    planning_time = (
+                        actual_planned_time if scheduled_official_calendar else self._now_provider()
+                    )
+                    all_requests = build_capture_requests(policy, _policy_local_now(policy, planning_time))
                     manifest = _request_manifest(policy.capability_id, actual_planned_time, policy.batch_size, all_requests)
                     manifest_sha256 = _request_manifest_sha256(manifest)
                     _requests_from_manifest(policy.capability_id, actual_planned_time, manifest, manifest_sha256)
