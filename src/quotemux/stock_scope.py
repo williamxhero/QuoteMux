@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
+from math import isfinite
 
 
 _SH = {"SH", "SHSE", "SSE", "XSHG"}
@@ -15,11 +16,16 @@ DRAGON_TIGER_INSTITUTIONS_CAPABILITY = "markets.participants.dragon_tiger.instit
 HOT_MONEY_DETAILS_CAPABILITY = "markets.participants.hot_money.details"
 HOT_MONEY_SAMPLE_SCOPE = "requested_provider_sample_v1"
 HOT_MONEY_SAMPLE_PROBE_LIMIT = 10_001
+OPEN_AUCTIONS_CAPABILITY = "markets.trading.open_auctions"
+OPEN_AUCTION_SAMPLE_SCOPE = "dragon_tiger_first200_observed_v1"
+OPEN_AUCTION_SAMPLE_HANDLER = "get_market_open_auction_sample"
+OPEN_AUCTION_SAMPLE_ROSTER_LIMIT = 200
 SCOPED_MARKET_EVENT_KEYS = {
     BLOCK_TRADES_CAPABILITY: ("trade_date", "code", "buyer", "seller", "price", "volume", "amount"),
     DRAGON_TIGER_CAPABILITY: ("trade_date", "code", "reason"),
     DRAGON_TIGER_INSTITUTIONS_CAPABILITY: ("trade_date", "code", "institution_count"),
     HOT_MONEY_DETAILS_CAPABILITY: ("trade_date", "name", "code"),
+    OPEN_AUCTIONS_CAPABILITY: ("code", "trade_date", "auction_time", "session"),
 }
 MARKET_EVENT_CACHE_SCOPE = f"market_scope={STOCK_FINANCIAL_MARKET_SCOPE}"
 CONCEPT_VALUE_MARKET_SCOPE = "SHSE,SZSE/derived_core-daily-v1"
@@ -89,6 +95,54 @@ def stock_event_in_scope(item: object, requested_code: str = "") -> bool:
     except ValueError:
         return False
     return not requested_code or code == requested_code
+
+
+def open_auction_codes(value: object) -> tuple[str, ...]:
+    """Validate an entire explicit request before erasing any exchange suffix."""
+    if isinstance(value, str):
+        members = value.split(",") if value.strip() else ()
+    elif isinstance(value, (list, tuple)):
+        members = value
+    else:
+        raise ValueError("开盘竞价股票代码列表无效")
+    if not all(isinstance(code, str) and code.strip() for code in members):
+        raise ValueError("开盘竞价股票代码列表含空项")
+    return tuple(sorted({scoped_stock_code(code) for code in members}))
+
+
+def open_auction_trade_date(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("开盘竞价需要有效交易日")
+    text = value.strip()
+    day = date.fromisoformat(text).isoformat()
+    if text not in {day, day.replace("-", "")}:
+        raise ValueError("开盘竞价需要有效交易日")
+    return day
+
+
+def open_auction_row_in_scope(payload: dict[str, object], day: str, code: str = "") -> bool:
+    try:
+        return (
+            payload.get("session") == "open"
+            and _open_auction_time_in_scope(payload.get("auction_time"), day)
+            and open_auction_trade_date(payload.get("trade_date")) == day
+            and stock_event_in_scope(payload, code)
+            and all(value is None or (type(value) in {int, float} and isfinite(value))
+                    for value in (payload.get("price"), payload.get("volume"), payload.get("amount")))
+        )
+    except (ValueError, OverflowError):
+        return False
+
+
+def _open_auction_time_in_scope(value: object, day: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    if not value:
+        return True
+    if " " in value or "T" in value:
+        stamp = datetime.fromisoformat(value)
+        return stamp.tzinfo is None and stamp.date().isoformat() == day
+    return time.fromisoformat(value).tzinfo is None
 
 
 def hot_money_sample_dates(trade_date: str, start_date: str, end_date: str) -> tuple[date, date]:
