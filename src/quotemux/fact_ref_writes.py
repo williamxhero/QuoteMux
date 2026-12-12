@@ -1152,6 +1152,11 @@ def write_concept_member_observations(items: Sequence[ConceptMemberItem]) -> lis
     return [item for _, item in accepted] if wrote else []
 
 
+# Bare source codes are resolved before this step. Each observation here is
+# matched against its exact SH/SZ authority and its own daily fact.
+_CONCEPT_MEMBER_REPAIR_STOCK_CONDITION = dated_concept_stock_condition(
+    "stock_ref", "incoming.valid_from", exclude_bse_competitors=True,
+)
 _CONCEPT_MEMBER_REPAIR_ELIGIBLE_SQL = f"""
     with incoming as (
         select %s::text as concept_id, %s::date as valid_from, incoming.*
@@ -1164,7 +1169,7 @@ _CONCEPT_MEMBER_REPAIR_ELIGIBLE_SQL = f"""
             select 1 from ref.stock stock_ref
             where stock_ref.market = incoming.stock_market
               and stock_ref.code = incoming.stock_code
-              and {dated_concept_stock_condition('stock_ref', 'incoming.valid_from')}
+              and {_CONCEPT_MEMBER_REPAIR_STOCK_CONDITION}
         )
           and exists (
               select 1 from fact.stock_daily_1d daily_rows
