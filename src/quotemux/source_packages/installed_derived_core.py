@@ -12,6 +12,7 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from quotemux.source_packages.manifest import SourcePackageManifest
+from quotemux.stock_scope import OPEN_AUCTIONS_CAPABILITY, OPEN_AUCTION_SAMPLE_HANDLER, OPEN_AUCTION_SAMPLE_SCOPE
 
 _STRATEGY_CAPABILITY = "stocks.factors.strategy_window"
 _CONCEPT_MONEY_FLOW_CAPABILITY = "concepts.indicators.money_flow"
@@ -22,6 +23,7 @@ _HOST_MODULES = {
     ("concepts.quotes.daily", "get_shsz_concept_daily_repair_report"): "concept_reports",
     (_CONCEPT_MONEY_FLOW_CAPABILITY, "get_shsz_concept_money_flow_report"): "concept_reports",
     (_STRATEGY_CAPABILITY, "get_strategy_factor_window"): "source",
+    (OPEN_AUCTIONS_CAPABILITY, OPEN_AUCTION_SAMPLE_HANDLER): "open_auction_sample",
 }
 _DERIVED_PACKAGE = "quotemux_packages.derived_core"
 _DERIVED_PATH = "quotemux_packages/derived_core"
@@ -66,7 +68,7 @@ def load_installed_derived_core_handler(
     if (
         manifest.get_handler_target(handler_name) != f"{handler_module}:{handler_name}"
         or (
-            capability == _STRATEGY_CAPABILITY
+            capability in {_STRATEGY_CAPABILITY, OPEN_AUCTIONS_CAPABILITY}
             and manifest.get_handler_name_for_capability(capability) != handler_name
         )
     ):
@@ -84,6 +86,8 @@ def load_installed_derived_core_handler(
         _verify_installed_module(
             package, f"{_DERIVED_PACKAGE}.source", f"{_DERIVED_PATH}/source.py"
         )
+    elif capability == OPEN_AUCTIONS_CAPABILITY:
+        _verify_installed_module(package, "quotemux_packages._stock_rows", "quotemux_packages/_stock_rows.py")
     _verify_installed_module(package, handler_module, f"{_DERIVED_PATH}/{leaf}.py")
     module = import_module(handler_module)
 
@@ -99,6 +103,9 @@ def load_installed_derived_core_handler(
             raise ValueError(
                 "local concept money flow does not implement finance review revision 1"
             )
+    elif capability == OPEN_AUCTIONS_CAPABILITY:
+        if getattr(module, "OPEN_AUCTION_SAMPLE_SCOPE", None) != OPEN_AUCTION_SAMPLE_SCOPE:
+            raise ValueError("local opening auction sample revision does not match")
 
     handler = getattr(module, handler_name)
     if not callable(handler) or getattr(handler, "__module__", None) != handler_module:

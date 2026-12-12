@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 
 from platform_models import AuctionItem, BlockTradeItem, ConnectActiveTop10Item, ConnectCapitalFlowItem, ConnectQuotaItem, DragonTigerInstitutionItem, DragonTigerItem, HotMoneyDetailItem, HotMoneyProfileItem, MarketCapitalFlowItem, TradingCalendarItem, TradingSessionItem
@@ -13,13 +13,16 @@ from quotemux.local_store import get_local_trading_calendar
 from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query
 from quotemux.reports import ContractReport
 from quotemux.requests.markets import NextTradingDaysRequest, PreviousTradingDaysRequest, TradingCalendarRequest, YearlyTradingCalendarRequest
+from quotemux.source_packages.installed_derived_core import load_installed_derived_core_handler
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.settings import QuoteMuxSettings
 from quotemux.stock_scope import (
     BLOCK_TRADES_CAPABILITY, DRAGON_TIGER_CAPABILITY, DRAGON_TIGER_INSTITUTIONS_CAPABILITY,
     HOT_MONEY_DETAILS_CAPABILITY, HOT_MONEY_SAMPLE_PROBE_LIMIT, HOT_MONEY_SAMPLE_SCOPE,
+    OPEN_AUCTIONS_CAPABILITY, OPEN_AUCTION_SAMPLE_HANDLER, OPEN_AUCTION_SAMPLE_SCOPE,
     SCOPED_MARKET_EVENT_KEYS, STOCK_FINANCIAL_MARKET_SCOPE,
-    hot_money_name_matches, hot_money_sample_dates, hot_money_sample_name, scoped_stock_code, scoped_stock_item_code,
+    hot_money_name_matches, hot_money_sample_dates, hot_money_sample_name, open_auction_codes, open_auction_row_in_scope,
+    open_auction_trade_date, scoped_stock_code, scoped_stock_item_code,
     stock_event_in_scope,
 )
 from quotemux.store import load_store_result, store_result
@@ -468,31 +471,103 @@ class QuoteMuxMarkets:
         )
 
     def get_open_auctions(self, codes: str, trade_date: str) -> list[AuctionItem]:
-        store_identity = {"code": codes, "trade_date": trade_date}
-        handlers = {
-            "get_market_open_auctions": lambda instance: lambda: _source_package_call(instance.package_id, "get_market_open_auctions", codes, trade_date),
-        }
-        items = self._store_list(
-            "markets.trading.open_auctions",
-            store_identity,
-            AuctionItem,
-            ("code", "trade_date", "auction_time", "session"),
-            ("trade_date", "code", "auction_time"),
-            lambda: self._source_list("markets.trading.open_auctions", handlers, ("tushare", "akshare"), ("code", "trade_date", "auction_time", "session")),
+        items, _ = self.get_open_auctions_with_report(codes, trade_date, allow_unproved_native=True)
+        return items
+
+    def get_open_auctions_with_report(
+        self, codes: str, trade_date: str, *, refresh: bool = False, allow_unproved_native: bool = False,
+    ) -> tuple[list[AuctionItem], ContractReport]:
+        requested = open_auction_codes(codes)
+        day = open_auction_trade_date(trade_date or _today_text())
+        capability = OPEN_AUCTIONS_CAPABILITY
+        identity = {"trade_date": day, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
+        if requested:
+            scope = {"codes": requested}
+        else:
+            scope = {"sample_scope": OPEN_AUCTION_SAMPLE_SCOPE}
+        cached: list[AuctionItem] = []
+        report = ContractReport.empty(capability)
+        if not refresh:
+            cached, read = load_store_result(capability, {**identity, **scope}, AuctionItem)
+            if read.hit:
+                return cached, report.with_store_stats(hit=True)
+
+        reject_in_strict_public_read(f"provider_request:{capability}")
+        if not requested:
+            if allow_unproved_native:
+                direct, direct_report = self._native_open_auctions((), day)
+                if direct:
+                    return direct, direct_report.with_store_stats(miss=True)
+            return self._derive_open_auction_sample(day, {**identity, **scope})
+
+        already_proved = {item.code for item in cached}
+        missing = tuple(code for code in requested if code not in already_proved)
+        fresh, report = self._native_open_auctions(missing, day)
+        by_code: dict[str, list[AuctionItem]] = {}
+        for item in fresh:
+            by_code.setdefault(item.code, []).append(item)
+        for code, items in by_code.items():
+            written = store_result(capability, {**identity, "code": code}, items, report)
+            if written.status == "write":
+                already_proved.add(code)
+        items = sorted([*cached, *fresh], key=lambda item: (item.code, item.auction_time))
+        return items, report.with_store_stats(miss=True, write=already_proved == set(requested))
+
+    def _native_open_auctions(
+        self, requested: tuple[str, ...], day: str,
+    ) -> tuple[list[AuctionItem], ContractReport]:
+        capability = OPEN_AUCTIONS_CAPABILITY
+        handler = "get_market_open_auctions"
+        order = ("tushare", "akshare")
+
+        def fetch(package_id: str, selection: tuple[str, ...]) -> list[AuctionItem]:
+            result = []
+            for raw in _source_package_call(package_id, handler, ",".join(selection), day):
+                if isinstance(raw, AuctionItem):
+                    payload = vars(raw)
+                elif isinstance(raw, Mapping):
+                    payload = dict(raw)
+                else:
+                    continue
+                if not open_auction_row_in_scope(payload, day):
+                    continue
+                code = scoped_stock_item_code(payload)
+                if not selection or code in selection:
+                    result.append(AuctionItem(**{**payload, "code": code, "trade_date": day}))
+            return result
+
+        def missing(items: list[AuctionItem]) -> list[tuple[tuple[str, ...]]]:
+            if not requested:
+                return [] if items else [((),)]
+            found = {item.code for item in items}
+            remaining = tuple(code for code in requested if code not in found)
+            return [(remaining,)] if remaining else []
+
+        items, fallback = run_fallback_chain_with_report(
+            capability, [], SCOPED_MARKET_EVENT_KEYS[capability], missing,
+            SourceInstanceExecutor(self._settings).build_steps(
+                capability, {handler: lambda instance: lambda selection: fetch(instance.package_id, selection)}, order,
+            ),
+            self._settings.get_contract_source_order(capability, order),
         )
-        if items != [] or codes.strip() != "":
-            return items
-        candidate_codes = list(dict.fromkeys(item.code for item in self.get_dragon_tiger(trade_date, "", "", "", 200) if item.code != ""))
-        fallback_items: list[AuctionItem] = []
-        seen_keys: set[tuple[str, str, str, str]] = set()
-        for candidate_code in candidate_codes:
-            cached_items, _ = load_store_result("markets.trading.open_auctions", {"code": candidate_code, "trade_date": trade_date}, AuctionItem)
-            for item in cached_items:
-                key = (item.code, item.trade_date, item.auction_time, item.session)
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    fallback_items.append(item)
-        return fallback_items
+        return sorted(items, key=lambda item: (item.code, item.auction_time)), ContractReport.from_fallback_report(capability, fallback)
+
+    @staticmethod
+    def _derive_open_auction_sample(day: str, identity: dict[str, object]) -> tuple[list[AuctionItem], ContractReport]:
+        from quotemux.store.runtime import get_postgres_cache_store
+
+        capability = OPEN_AUCTIONS_CAPABILITY
+        inputs = get_postgres_cache_store().open_auction_sample_inputs(day)
+        if inputs is None:
+            return [], ContractReport.empty(capability).with_store_stats(miss=True)
+        roster, observations, provenance = inputs
+        derive = load_installed_derived_core_handler(capability, OPEN_AUCTION_SAMPLE_HANDLER)
+        items = derive(day, roster, observations)
+        report = ContractReport.empty(capability, "derived_core", bool(items))
+        if not items:
+            return [], report.with_store_stats(miss=True)
+        write = store_result(capability, {**identity, "auction_sample_inputs": provenance}, items, report)
+        return items, report.with_store_stats(miss=True, write=write.status == "write")
 
     def get_sessions(self, codes: str) -> list[TradingSessionItem]:
         store_identity = {"codes": codes}

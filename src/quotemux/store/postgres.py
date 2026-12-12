@@ -15,10 +15,12 @@ from pydantic import BaseModel
 from quotemux.capabilities import get_capability_config_root, get_capability_definition, is_independently_configurable_capability_id, list_capability_definitions
 from quotemux.reports import ContractReport
 from quotemux.stock_scope import (
-    BLOCK_TRADES_CAPABILITY, DRAGON_TIGER_INSTITUTIONS_CAPABILITY, HOT_MONEY_DETAILS_CAPABILITY,
-    HOT_MONEY_SAMPLE_PROBE_LIMIT, HOT_MONEY_SAMPLE_SCOPE, MARKET_EVENT_CACHE_SCOPE, SCOPED_MARKET_EVENT_KEYS,
+    BLOCK_TRADES_CAPABILITY, DRAGON_TIGER_CAPABILITY, DRAGON_TIGER_INSTITUTIONS_CAPABILITY, HOT_MONEY_DETAILS_CAPABILITY,
+    HOT_MONEY_SAMPLE_PROBE_LIMIT, HOT_MONEY_SAMPLE_SCOPE, MARKET_EVENT_CACHE_SCOPE, OPEN_AUCTIONS_CAPABILITY,
+    OPEN_AUCTION_SAMPLE_HANDLER, OPEN_AUCTION_SAMPLE_ROSTER_LIMIT, OPEN_AUCTION_SAMPLE_SCOPE, SCOPED_MARKET_EVENT_KEYS,
     STOCK_FINANCIAL_MARKET_SCOPE, STOCK_FINANCIAL_SCOPED_COVERAGE,
-    hot_money_name_matches, hot_money_sample_name, scoped_stock_code, scoped_stock_item_code, stock_event_in_scope,
+    hot_money_name_matches, hot_money_sample_name, open_auction_codes, open_auction_row_in_scope,
+    open_auction_trade_date, scoped_stock_code, scoped_stock_item_code, stock_event_in_scope,
 )
 from quotemux.store.cache_db import execute_many, execute_sql, query_dataframe
 from quotemux.store.default_update_policy import cache_enabled_from_ttl_days, get_capability_update_policy_default, ttl_seconds_from_days
@@ -869,10 +871,24 @@ class CacheCoverageRepository:
             """,
             (
                 capability_id, scope.time_start, scope.time_end,
-                scope.scope_identity, capability_id != HOT_MONEY_DETAILS_CAPABILITY,
+                scope.scope_identity, capability_id not in {HOT_MONEY_DETAILS_CAPABILITY, OPEN_AUCTIONS_CAPABILITY},
                 MARKET_EVENT_CACHE_SCOPE, scope.scope_identity == MARKET_EVENT_CACHE_SCOPE,
                 _sql_like_descendant_prefix(MARKET_EVENT_CACHE_SCOPE),
             ),
+        )
+        return self._from_frame(frame)
+
+    def find_open_auction_day_scopes(self, day: datetime, scopes: tuple[str, ...]) -> tuple[CacheCoverage, ...]:
+        if not scopes or not _ensure_schema():
+            return ()
+        frame = query_dataframe(
+            """
+            select scope_identity, time_start, time_end, fresh_until, row_count, source_json
+            from capability_cache_coverage
+            where capability_id = %s and time_start = %s and time_end = %s
+              and scope_identity = any(%s)
+            """,
+            (OPEN_AUCTIONS_CAPABILITY, day, day, list(scopes)),
         )
         return self._from_frame(frame)
 
@@ -1182,6 +1198,15 @@ def _request_scopes(policy: CachePolicy, request_identity: dict[str, object]) ->
         if request_identity.get("sample_scope") != HOT_MONEY_SAMPLE_SCOPE:
             raise ValueError("游资明细沪深凭据缺少来源采样范围")
         return (CacheScope(_hot_money_scope_identity(name), {"name": name}, time_start, time_end),)
+    if policy.capability_id == OPEN_AUCTIONS_CAPABILITY and market_scope:
+        day = datetime.fromisoformat(open_auction_trade_date(request_identity.get("trade_date")))
+        codes = open_auction_codes(request_identity.get("codes", request_identity.get("code", "")))
+        sample_scope = request_identity.get("sample_scope", OPEN_AUCTION_SAMPLE_SCOPE if not codes else "")
+        if codes and not sample_scope:
+            return tuple(CacheScope(_open_auction_code_scope(code), {"code": code}, day, day) for code in codes)
+        if not codes and sample_scope == OPEN_AUCTION_SAMPLE_SCOPE:
+            return (CacheScope(_open_auction_sample_scope(), {}, day, day),)
+        raise ValueError("开盘竞价的显式代码与样本范围不匹配")
     if policy.request_scope_fields == ():
         return (CacheScope(market_scope, {}, time_start, time_end),)
     scopes: list[CacheScope] = [CacheScope("", {}, time_start, time_end)]
@@ -1266,6 +1291,18 @@ def _hot_money_scope_identity(name: str) -> str:
     return f"{MARKET_EVENT_CACHE_SCOPE}|sample_scope={HOT_MONEY_SAMPLE_SCOPE}|name={quote(name, safe='')}"
 
 
+def _open_auction_code_scope(code: str) -> str:
+    return f"{MARKET_EVENT_CACHE_SCOPE}|code={code}"
+
+
+def _open_auction_sample_scope() -> str:
+    return f"{MARKET_EVENT_CACHE_SCOPE}|sample_scope={OPEN_AUCTION_SAMPLE_SCOPE}"
+
+
+def _open_auction_code_contract(code: str, day: str) -> dict[str, object]:
+    return {"scope": "explicit_code", "code": code, "trade_date": day}
+
+
 def _hot_money_sample_contract(name: str, start: datetime, end: datetime) -> dict[str, object]:
     return {
         "scope": HOT_MONEY_SAMPLE_SCOPE,
@@ -1286,13 +1323,15 @@ def _scoped_event_row_identity(
     capability_id: str, digest: str, payload: dict[str, object], position: int,
 ) -> str:
     prefix = f"{MARKET_EVENT_CACHE_SCOPE}|rowset={digest}|"
-    if capability_id == DRAGON_TIGER_INSTITUTIONS_CAPABILITY:
+    if capability_id in {DRAGON_TIGER_INSTITUTIONS_CAPABILITY, OPEN_AUCTIONS_CAPABILITY}:
         # The published order for equal date/code preserves the source order.
         prefix += f"{position:012d}|"
     return prefix + _market_event_row_key(capability_id, payload)
 
 
 def _ordered_market_event_rows(capability_id: str, payloads: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    if capability_id == OPEN_AUCTIONS_CAPABILITY:
+        return list(payloads)
     if capability_id == DRAGON_TIGER_INSTITUTIONS_CAPABILITY:
         return sorted(payloads, key=lambda item: (item["trade_date"], item["code"]))
     return sorted(payloads, key=lambda item: _market_event_row_key(capability_id, item))
@@ -1477,6 +1516,8 @@ class UnifiedPostgresCacheStore:
         self.status = CacheStatusRepository()
 
     def read(self, capability_id: str, request_identity: dict[str, object]) -> CacheReadResult:
+        if capability_id == OPEN_AUCTIONS_CAPABILITY and request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
+            return CacheReadResult(CACHE_MISS, (), "", None, None, {"reason": "market_scope_required"})
         policy = self.policies.get(capability_id)
         if policy is None or not policy.enabled or not policy.read_enabled:
             self.audit.write(capability_id, "cache_skip", "", None, None, {"reason": "policy_disabled"})
@@ -1488,6 +1529,14 @@ class UnifiedPostgresCacheStore:
         scopes = _request_scopes(policy, request_identity)
         now = datetime.now()
         if capability_id in SCOPED_MARKET_EVENT_KEYS and request_identity.get("market_scope") == STOCK_FINANCIAL_MARKET_SCOPE:
+            if capability_id == OPEN_AUCTIONS_CAPABILITY and len(scopes) > 1:
+                reads = tuple(self._read_scoped_market_events(policy, scope, now) for scope in scopes)
+                hits = tuple(result for result in reads if result.hit)
+                status = CACHE_HIT if len(hits) == len(scopes) else CACHE_PARTIAL_HIT if hits else CACHE_MISS
+                return CacheReadResult(
+                    status, tuple(item for result in hits for item in result.items),
+                    "|".join(scope.scope_identity for scope in scopes), scopes[0].time_start, scopes[0].time_end, {},
+                )
             return self._read_scoped_market_events(policy, scopes[0], now)
         full_coverages: list[tuple[CacheScope, CacheCoverage]] = []
         partial_coverages: list[tuple[CacheScope, CacheCoverage]] = []
@@ -1525,7 +1574,7 @@ class UnifiedPostgresCacheStore:
         capability_id = policy.capability_id
         sampled = capability_id == HOT_MONEY_DETAILS_CAPABILITY
         coverages = self.coverage.find_scoped_market_event_overlaps(capability_id, scope)
-        if sampled:
+        if sampled or capability_id == OPEN_AUCTIONS_CAPABILITY:
             # A wider date window can rank a different roster.
             coverages = tuple(c for c in coverages if (c.time_start, c.time_end) == (scope.time_start, scope.time_end))
         newest = _latest_market_event_coverage(capability_id, scope, coverages)
@@ -1551,6 +1600,7 @@ class UnifiedPostgresCacheStore:
                     {
                         _market_event_receipt_key(capability_id, "rowset_sha256"): digest, "row_count": len(items),
                         **({"hot_money_sample": newest.source_json["hot_money_sample"]} if sampled else {}),
+                        **({"open_auction": newest.source_json["open_auction"]} if capability_id == OPEN_AUCTIONS_CAPABILITY else {}),
                     },
                 )
         self.audit.write(capability_id, "cache_miss", scope.scope_identity, scope.time_start, scope.time_end, {})
@@ -1580,6 +1630,16 @@ class UnifiedPostgresCacheStore:
                 or not all(hot_money_name_matches(payload.get("name"), name) for payload in payloads)
             ):
                 return None
+        if capability_id == OPEN_AUCTIONS_CAPABILITY:
+            sample = coverage.source_json.get("open_auction")
+            day = coverage.time_start.date().isoformat()
+            if coverage.time_start != coverage.time_end or not all(open_auction_row_in_scope(row, day, source_code) for row in payloads):
+                return None
+            if source_code:
+                if sample != _open_auction_code_contract(source_code, day):
+                    return None
+            elif coverage.scope_identity != _open_auction_sample_scope() or not self._verify_open_auction_sample(day, sample, payloads):
+                return None
         if (
             len(payloads) != coverage.row_count
             or not all(stock_event_in_scope(payload, source_code) for payload in payloads)
@@ -1588,10 +1648,70 @@ class UnifiedPostgresCacheStore:
             return None
         return payloads
 
+    def open_auction_sample_inputs(
+        self, day: str,
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]], dict[str, object]] | None:
+        dragon = self.read(DRAGON_TIGER_CAPABILITY, {
+            "trade_date": day, "code": "", "market_scope": STOCK_FINANCIAL_MARKET_SCOPE,
+        })
+        if not dragon.hit:
+            return None
+        roster = sorted(
+            dragon.items, key=lambda row: (row["trade_date"], row["code"], row.get("reason", "")),
+        )[:OPEN_AUCTION_SAMPLE_ROSTER_LIMIT]
+        scopes = tuple(dict.fromkeys(_open_auction_code_scope(str(row["code"])) for row in roster))
+        policy = self.policies.get(OPEN_AUCTIONS_CAPABILITY)
+        if policy is None:
+            return None
+        coverage_rows = self.coverage.find_open_auction_day_scopes(datetime.fromisoformat(day), scopes)
+        now = datetime.now()
+        exact = {coverage.scope_identity: coverage for coverage in coverage_rows if _is_fresh(policy, coverage.fresh_until, now)}
+        observations = []
+        sources = {}
+        for scope in scopes:
+            coverage = exact.get(scope)
+            if coverage is None:
+                continue
+            payloads = self._verified_market_event_payloads(policy, coverage)
+            if payloads:
+                code = scope.partition("|code=")[2]
+                observations.extend(payloads)
+                sources[code] = _market_event_coverage_digest(OPEN_AUCTIONS_CAPABILITY, coverage)
+        if not observations:
+            return None
+        return roster, observations, {
+            "scope": OPEN_AUCTION_SAMPLE_SCOPE,
+            "source": "derived_core",
+            "trade_date": day,
+            "dragon_tiger_rowset_sha256": dragon.detail[_market_event_receipt_key(DRAGON_TIGER_CAPABILITY, "rowset_sha256")],
+            "auction_rowsets": sources,
+        }
+
+    def _verify_open_auction_sample(
+        self, day: str, sample: object, payloads: Sequence[dict[str, object]], *, verify_projection: bool = False,
+    ) -> bool:
+        if not isinstance(sample, dict):
+            return False
+        current = self.open_auction_sample_inputs(day)
+        if current is None or sample != current[2]:
+            return False
+        if verify_projection:
+            from quotemux.source_packages.installed_derived_core import load_installed_derived_core_handler
+
+            derive = load_installed_derived_core_handler(OPEN_AUCTIONS_CAPABILITY, OPEN_AUCTION_SAMPLE_HANDLER)
+            expected = derive(day, current[0], current[1])
+            return list(payloads) == [_serialize_value(item) for item in expected]
+        # The manifest binds the derived result to independently verified native rows.
+        code_fields = SCOPED_MARKET_EVENT_KEYS[OPEN_AUCTIONS_CAPABILITY] + ("price", "volume", "amount")
+        def observed_key(row: dict[str, object]) -> tuple[object, ...]:
+            return tuple(row.get(field) for field in code_fields)
+        observed = {observed_key(row) for row in current[1]}
+        return all(observed_key(row) in observed for row in payloads)
+
     def scoped_market_event_covered_ranges(self, policy: CachePolicy, scope: CacheScope) -> tuple[tuple[datetime, datetime], ...]:
         capability_id = policy.capability_id
         coverages = self.coverage.find_scoped_market_event_overlaps(capability_id, scope)
-        if capability_id == HOT_MONEY_DETAILS_CAPABILITY:
+        if capability_id in {HOT_MONEY_DETAILS_CAPABILITY, OPEN_AUCTIONS_CAPABILITY}:
             coverages = tuple(c for c in coverages if (c.time_start, c.time_end) == (scope.time_start, scope.time_end))
         now = datetime.now()
         result = []
@@ -1700,6 +1820,7 @@ class UnifiedPostgresCacheStore:
         reject_in_strict_public_read(f"cache_write:{capability_id}")
         scoped_event = capability_id in SCOPED_MARKET_EVENT_KEYS
         sampled = capability_id == HOT_MONEY_DETAILS_CAPABILITY
+        open_auction = capability_id == OPEN_AUCTIONS_CAPABILITY
         sample = None
         if scoped_event:
             if request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
@@ -1711,6 +1832,11 @@ class UnifiedPostgresCacheStore:
                 if len(items) >= HOT_MONEY_SAMPLE_PROBE_LIMIT:
                     return CacheWriteResult(CACHE_SKIP, 0, 0)
                 requested_code = ""
+            elif open_auction:
+                codes = open_auction_codes(request_identity.get("codes", request_identity.get("code", "")))
+                if len(codes) > 1:
+                    raise ValueError("开盘竞价只能按单只股票写入显式凭据")
+                requested_code = codes[0] if codes else ""
             else:
                 code = str(request_identity.get("code", "")).strip()
                 requested_code = scoped_stock_code(code) if code else ""
@@ -1719,6 +1845,9 @@ class UnifiedPostgresCacheStore:
         if policy is None or not policy.write_enabled:
             self.audit.write(capability_id, "cache_skip", "", None, None, {"reason": "policy_disabled"})
             return CacheWriteResult(CACHE_SKIP, 0, 0)
+        if open_auction:
+            # Validate the exact scope before writing either rows or a receipt.
+            auction_scopes = _request_scopes(policy, request_identity)
         written_at = datetime.now()
         fresh_until = _fresh_until_from_ttl(written_at, policy.ttl_seconds)
         source_json = _source_json(report)
@@ -1729,18 +1858,32 @@ class UnifiedPostgresCacheStore:
             if sampled:
                 sample = _hot_money_sample_contract(name, start, end)
                 source_json["hot_money_sample"] = sample
+            elif open_auction:
+                auction_day = start.date().isoformat()
+                sample = (
+                    _open_auction_code_contract(requested_code, auction_day)
+                    if requested_code else request_identity.get("auction_sample_inputs")
+                )
+                source_json["open_auction"] = sample
             current_trades = {}
             for payload in typed_payloads:
                 if not stock_event_in_scope(payload, requested_code):
                     continue
                 if sampled and not hot_money_name_matches(payload.get("name"), name):
                     continue
-                day = build_time_key(payload, "trade_date")
-                if start <= day <= end:
-                    payload = {**payload, "code": scoped_stock_item_code(payload), "trade_date": day.date().isoformat()}
+                if open_auction and not open_auction_row_in_scope(payload, auction_day, requested_code):
+                    continue
+                row_time = build_time_key(payload, "trade_date")
+                if start <= row_time <= end:
+                    payload = {**payload, "code": scoped_stock_item_code(payload), "trade_date": row_time.date().isoformat()}
                     current_trades[_market_event_row_key(capability_id, payload)] = payload
             typed_payloads = list(current_trades.values())
             if not typed_payloads:
+                return CacheWriteResult(CACHE_SKIP, 0, 0)
+            if open_auction and not requested_code and (
+                report.source_hit_counts.get("derived_core") != 1
+                or not self._verify_open_auction_sample(auction_day, sample, typed_payloads, verify_projection=True)
+            ):
                 return CacheWriteResult(CACHE_SKIP, 0, 0)
             if capability_id == DRAGON_TIGER_INSTITUTIONS_CAPABILITY:
                 typed_payloads = _ordered_market_event_rows(capability_id, typed_payloads)
@@ -1789,6 +1932,8 @@ class UnifiedPostgresCacheStore:
                 observed_day,
                 observed_day,
             ),)
+        elif open_auction:
+            scopes = auction_scopes
         else:
             scopes = _request_scopes(policy, request_identity)
         if sampled:

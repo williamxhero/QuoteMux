@@ -91,12 +91,16 @@ from quotemux.stock_scope import (
     DRAGON_TIGER_INSTITUTIONS_CAPABILITY,
     HOT_MONEY_DETAILS_CAPABILITY,
     HOT_MONEY_SAMPLE_SCOPE,
+    OPEN_AUCTIONS_CAPABILITY,
+    OPEN_AUCTION_SAMPLE_SCOPE,
     SCOPED_MARKET_EVENT_KEYS,
     STOCK_FINANCIAL_MARKET_SCOPE,
     STOCK_FINANCIAL_SCOPED_COVERAGE,
     scoped_stock_code,
     hot_money_sample_dates,
     hot_money_sample_name,
+    open_auction_codes,
+    open_auction_trade_date,
     stock_in_scope,
     stock_market_condition,
 )
@@ -680,6 +684,11 @@ def _validate_capture_scope(capability_id: str, identity: dict[str, object]) -> 
         hot_money_sample_name(identity.get("name", ""))
         if identity.get("sample_scope", HOT_MONEY_SAMPLE_SCOPE) != HOT_MONEY_SAMPLE_SCOPE:
             raise CaptureCheckpointError("游资明细请求包含不支持的来源采样范围")
+    if capability_id == OPEN_AUCTIONS_CAPABILITY:
+        codes = _auction_capture_codes(identity)
+        expected = "" if codes else OPEN_AUCTION_SAMPLE_SCOPE
+        if identity.get("sample_scope", expected) != expected:
+            raise CaptureCheckpointError("开盘竞价请求包含不匹配的样本范围")
     if capability_id in SCOPED_MARKET_EVENT_KEYS:
         if identity.get("market_scope", STOCK_FINANCIAL_MARKET_SCOPE) != STOCK_FINANCIAL_MARKET_SCOPE:
             raise CaptureCheckpointError(f"{capability_id} 采集仅支持沪深范围")
@@ -709,6 +718,23 @@ def _require_market_event_scope(capability_id: str, identity: dict[str, object])
         raise CaptureCheckpointError(f"{capability_id} 请求清单缺少沪深范围")
     if capability_id == HOT_MONEY_DETAILS_CAPABILITY and identity.get("sample_scope") != HOT_MONEY_SAMPLE_SCOPE:
         raise CaptureCheckpointError("游资明细请求清单缺少来源采样范围")
+    if capability_id == OPEN_AUCTIONS_CAPABILITY:
+        if not _auction_capture_codes(identity) and identity.get("sample_scope") != OPEN_AUCTION_SAMPLE_SCOPE:
+            raise CaptureCheckpointError("开盘竞价请求清单缺少来源采样范围")
+        try:
+            open_auction_trade_date(identity.get("trade_date"))
+        except ValueError as exc:
+            raise CaptureCheckpointError("开盘竞价请求清单需要有效交易日") from exc
+
+
+def _auction_capture_codes(identity: dict[str, object]) -> tuple[str, ...]:
+    try:
+        codes = open_auction_codes(identity.get("codes", identity.get("code", "")))
+        if "codes" in identity and "code" in identity and codes != open_auction_codes(identity["code"]):
+            raise ValueError("开盘竞价股票代码参数冲突")
+    except ValueError as exc:
+        raise CaptureCheckpointError(str(exc)) from exc
+    return codes
 
 
 def _validate_capture_requests(requests: Sequence[CaptureRequest]) -> None:
@@ -2300,11 +2326,15 @@ def _market_recent_trading_day_requests(policy: CapturePolicy, capability_id: st
         "markets.connect.quotas": {"trade_date": "", "start_date": start_date, "end_date": end_date, "market_type": ""},
         "markets.connect.active_top10": {"trade_date": "", "start_date": start_date, "end_date": end_date, "market_type": "", "limit": 10000},
     }
-    if capability_id == "markets.trading.open_auctions":
+    if capability_id == OPEN_AUCTIONS_CAPABILITY:
+        samples = (
+            {"codes": "", "trade_date": trade_date, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE,
+             "sample_scope": OPEN_AUCTION_SAMPLE_SCOPE}
+            for trade_date in dict.fromkeys(recent_days)
+        )
         return tuple(
-            CaptureRequest(capability_id, {"codes": "", "trade_date": trade_date})
-            for trade_date in recent_days
-            if _single_date_missing(capability_id, {"codes": "", "trade_date": trade_date})
+            CaptureRequest(capability_id, identity)
+            for identity in samples if _single_date_missing(capability_id, identity)
         )
     if capability_id in SCOPED_MARKET_EVENT_KEYS:
         identity = {
@@ -2706,6 +2736,8 @@ def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datet
             return True
         if policy.capability_id == HOT_MONEY_DETAILS_CAPABILITY and previous.detail_json.get("sample_scope") != HOT_MONEY_SAMPLE_SCOPE:
             return True
+        if policy.capability_id == OPEN_AUCTIONS_CAPABILITY and previous.detail_json.get("sample_scope") != OPEN_AUCTION_SAMPLE_SCOPE:
+            return True
     if previous is not None and policy.capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES:
         _require_concept_membership_run_scope(previous)
     if previous is not None and policy.capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES:
@@ -2766,7 +2798,6 @@ RUNTIME_METHODS: dict[str, tuple[str, str]] = {
     "markets.connect.quotas": ("markets", "get_connect_quotas"),
     "markets.indicators.main_capital_flow": ("markets", "get_main_capital_flow"),
     "markets.participants.hot_money": ("markets", "get_hot_money"),
-    "markets.trading.open_auctions": ("markets", "get_open_auctions"),
     "markets.trading.sessions": ("markets", "get_sessions"),
     "rankings.research.broker_monthly_picks": ("rankings", "get_broker_monthly_picks"),
     "rankings.research.reports": ("rankings", "get_research_reports"),
@@ -3229,7 +3260,7 @@ class QuoteMuxCaptureJob:
             existing = self._runs.latest_success_for_repair_fingerprint(root_capability_id, fingerprint)
             if (
                 existing is not None
-                and root_capability_id == HOT_MONEY_DETAILS_CAPABILITY
+                and root_capability_id in {HOT_MONEY_DETAILS_CAPABILITY, OPEN_AUCTIONS_CAPABILITY}
                 and not self._cache_store.read(root_capability_id, canonical_scope).hit
             ):
                 existing = None
@@ -3390,6 +3421,8 @@ class QuoteMuxCaptureJob:
             run_detail = {**run_detail, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
         if policy.capability_id == HOT_MONEY_DETAILS_CAPABILITY:
             run_detail = {**run_detail, "sample_scope": HOT_MONEY_SAMPLE_SCOPE}
+        if policy.capability_id == OPEN_AUCTIONS_CAPABILITY and run_detail.get("mode") == "scheduled":
+            run_detail = {**run_detail, "sample_scope": OPEN_AUCTION_SAMPLE_SCOPE}
         if policy.capability_id in CONCEPT_MONEY_FLOW_CAPTURE_CAPABILITIES:
             run_detail = {
                 **run_detail,
@@ -3816,6 +3849,15 @@ class QuoteMuxCaptureJob:
 
     def _run_capture_batch(self, request: CaptureRequest) -> _CaptureBatchResult:
         _validate_capture_requests((request,))
+        if request.capability_id == OPEN_AUCTIONS_CAPABILITY:
+            identity = request.request_identity
+            items, report = self._runtime.markets.get_open_auctions_with_report(
+                ",".join(_auction_capture_codes(identity)), str(identity["trade_date"]),
+                refresh=request.refresh_market_event,
+            )
+            if not (report.store_hit or report.store_write_count):
+                return _CaptureBatchResult(tuple(items), 0, ("开盘竞价缺少可核验的沪深覆盖",))
+            return _CaptureBatchResult(tuple(items), report.store_write_count)
         scoped_event_method = _SCOPED_MARKET_EVENT_CAPTURE_METHODS.get(request.capability_id)
         if scoped_event_method is not None:
             selection = {"name": "", "offset": 0} if request.capability_id == HOT_MONEY_DETAILS_CAPABILITY else {"code": ""}
@@ -4463,6 +4505,18 @@ def _concept_quote_repair_scope(scope: dict[str, object]) -> dict[str, object]:
 def _normalize_repair_scope_for_capability(capability_id: str, scope: dict[str, object]) -> dict[str, object]:
     """Keep explicit repairs aligned with the fact table they are meant to write."""
     _validate_capture_scope(capability_id, scope)
+    if capability_id == OPEN_AUCTIONS_CAPABILITY:
+        if scope.keys() - {"code", "codes", "trade_date", "start_date", "end_date", "market_scope", "sample_scope"}:
+            raise CaptureCheckpointError("开盘竞价补数范围包含不支持的字段")
+        try:
+            days = {open_auction_trade_date(scope[field]) for field in ("trade_date", "start_date", "end_date") if scope.get(field)}
+        except ValueError as exc:
+            raise CaptureCheckpointError("开盘竞价补数需要有效交易日") from exc
+        if len(days) != 1:
+            raise CaptureCheckpointError("开盘竞价补数只支持单个交易日")
+        codes = _auction_capture_codes(scope)
+        identity = {"codes": ",".join(codes), "trade_date": days.pop(), "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
+        return identity if codes else {**identity, "sample_scope": OPEN_AUCTION_SAMPLE_SCOPE}
     if capability_id == HOT_MONEY_DETAILS_CAPABILITY:
         if scope.keys() - {"name", "trade_date", "start_date", "end_date", "limit", "offset", "market_scope", "sample_scope"}:
             raise CaptureCheckpointError("游资明细补数范围包含不支持的字段")
