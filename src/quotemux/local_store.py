@@ -311,7 +311,7 @@ def get_local_concept_profile(concept_id: str) -> list[ConceptCatalogItem]:
 
 
 def get_local_concept_members(concept_id: str, trade_date: str) -> list[ConceptMemberItem]:
-    actual_trade_date = format_date_value(trade_date) or date.today().strftime("%Y-%m-%d")
+    actual_trade_date = format_date_value(trade_date)
     frame = load_concept_members_frame(concept_id, actual_trade_date)
     if frame.empty:
         return []

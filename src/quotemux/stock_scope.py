@@ -67,13 +67,22 @@ def scoped_stock_item_code(item: object) -> str:
     return code
 
 
-def stock_market_condition(alias: str, *, allow_blank_market: bool = False) -> str:
+def stock_market_condition(
+    alias: str, *, allow_blank_market: bool = False, market_column: str = "market", code_column: str = "code"
+) -> str:
     """Canonical daily and minute identities. Alias is a fixed SQL identifier."""
     sh = "in ('SHSE', '')" if allow_blank_market else "= 'SHSE'"
     sz = "in ('SZSE', '')" if allow_blank_market else "= 'SZSE'"
+    market = f"{alias}.{market_column}"
+    code = f"{alias}.{code_column}"
     return f"""
         (
-            ({alias}.market {sh} and (left({alias}.code, 1) in ('5', '6') or left({alias}.code, 3) = '900'))
-            or ({alias}.market {sz} and left({alias}.code, 1) not in ('4', '5', '6', '8', '9'))
+            ({market} {sh} and (left({code}, 1) in ('5', '6') or left({code}, 3) = '900'))
+            or ({market} {sz} and left({code}, 1) not in ('4', '5', '6', '8', '9'))
         )
     """
+
+
+def concept_membership_market_condition(alias: str) -> str:
+    identity = stock_market_condition(alias, market_column="stock_market", code_column="stock_code")
+    return f"({alias}.stock_code ~ '^[0-9]{{6}}$' and {identity})"
