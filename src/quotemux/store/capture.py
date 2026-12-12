@@ -52,7 +52,6 @@ from quotemux.infra.db.config import (
     DB_USER,
 )
 from quotemux.infra.db.reference_reads import (
-    load_derivable_concept_ids_frame,
     load_index_catalog_frame,
     load_scoped_concept_alias_catalog_frame,
     load_stock_active_codes_frame,
@@ -65,6 +64,7 @@ from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesReque
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.index_scope import index_in_scope, index_item_in_scope, is_bse_market
 from quotemux.stock_scope import (
+    CONCEPT_VALUE_MARKET_SCOPE,
     STOCK_FINANCIAL_MARKET_SCOPE,
     STOCK_FINANCIAL_SCOPED_COVERAGE,
     scoped_stock_code,
@@ -125,6 +125,9 @@ PROFILE_TRADING_CALENDAR_YEAR_WINDOW = "trading_calendar_year_window"
 PROFILE_CONCEPTS_RECENT_TRADING_DAYS = "concepts_recent_trading_days"
 CONCEPT_MEMBERSHIP_CAPTURE_SCOPE = "shsz-v1"
 CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES = frozenset({"concepts.members", "concepts.members.history"})
+CONCEPT_VALUE_CAPTURE_CAPABILITIES = frozenset({
+    "concepts.quotes.daily", "concepts.indicators.money_flow", "concepts.indicators.money_flow.snapshot",
+})
 PROFILE_BOARDS_RECENT_TRADING_DAYS = "boards_recent_trading_days"
 PROFILE_CATALOG_SNAPSHOT = "catalog_snapshot"
 PROFILE_SINGLE_ENTITY_SNAPSHOT = "single_entity_snapshot"
@@ -705,6 +708,11 @@ def _has_terminal_checkpoint_result(run: CaptureRun) -> bool:
 def _require_concept_membership_run_scope(run: CaptureRun) -> None:
     if run.detail_json.get("market_scope") != CONCEPT_MEMBERSHIP_CAPTURE_SCOPE:
         raise CaptureCheckpointError("概念成分历史任务的范围与当前沪深请求不匹配")
+
+
+def _require_concept_value_run_scope(run: CaptureRun) -> None:
+    if run.detail_json.get("market_scope") != CONCEPT_VALUE_MARKET_SCOPE:
+        raise CaptureCheckpointError("概念指标历史任务的范围与当前沪深请求不匹配")
 
 
 def _checkpoint_needs_retry(
@@ -1623,25 +1631,6 @@ def _daily_count_complete(actual_count: int, expected_count: int) -> bool:
     return actual_count >= int(expected_count * 0.9)
 
 
-def _concept_daily_fact_missing(trade_date: str) -> bool:
-    expected_ids = _derivable_concept_ids(trade_date)
-    if expected_ids == ():
-        return False
-    frame = query_dataframe(
-        """
-        select concept_id
-        from fact.concept_daily_1d
-        where trade_date = %s::date
-          and concept_id = any(%s)
-          and amount is not null
-          and pct_chg is not null
-        """,
-        (trade_date, list(expected_ids)),
-    )
-    actual_ids = set() if _is_empty_dataframe(frame) else {str(row["concept_id"]) for row in frame.to_dict("records")}
-    return actual_ids != set(expected_ids)
-
-
 def _complete_stock_daily_count(trade_date: str) -> int:
     actual_trade_date = format_date_value(trade_date)
     if actual_trade_date == "":
@@ -1767,23 +1756,6 @@ def _append_missing_range_requests(
 
 def _concept_ids() -> tuple[str, ...]:
     return tuple(group.concept_id for group in QuoteMuxConcepts().list_alias_groups("") if group.concept_id != "")
-
-
-def _derivable_concept_ids(trade_date: str, concept_ids: Sequence[str] | None = None) -> tuple[str, ...]:
-    requested_ids = list(dict.fromkeys(concept_ids or _concept_ids()))
-    frame = load_derivable_concept_ids_frame(requested_ids, trade_date)
-    if _is_empty_dataframe(frame):
-        return ()
-    return tuple(str(row["concept_id"]) for row in frame.to_dict("records") if str(row["concept_id"]) != "")
-
-
-def _missing_derivable_concept_ids(items: Sequence[object], expected_ids: Sequence[str]) -> tuple[str, ...]:
-    complete_ids = {
-        str(getattr(item, "concept_id", ""))
-        for item in items
-        if getattr(item, "amount", None) is not None and getattr(item, "pct_chg", None) is not None
-    }
-    return tuple(sorted(set(expected_ids) - complete_ids))
 
 
 def _industry_count() -> int:
@@ -1929,23 +1901,25 @@ def _trading_calendar_requests(policy: CapturePolicy, capability_id: str, now: d
     )
 
 
+def _recent_concept_trading_days(window_count: int, now: datetime) -> tuple[str, ...]:
+    end = now.date() if now.time() >= CAPTURE_MARKET_DATA_READY_TIME else now.date() - timedelta(days=1)
+    frame = query_dataframe(
+        """
+        select distinct trade_date::text as trade_date
+        from ref.trade_calendar
+        where exchange in ('SHSE', 'SZSE') and is_open and trade_date <= %s::date
+        order by trade_date desc limit %s
+        """,
+        (end, window_count),
+    )
+    return tuple(sorted(str(day) for day in frame.get("trade_date", ())))
+
+
 def _concept_quote_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
-    trading_days = _recent_trading_days(policy.window_count, now)
-    requests: list[CaptureRequest] = []
-    for trade_date in trading_days:
-        if not _concept_daily_fact_missing(trade_date):
-            continue
-        requests.append(
-            CaptureRequest(
-                capability_id,
-                {
-                    "trade_date": trade_date,
-                    "limit": 5000,
-                    "offset": 0,
-                },
-            )
-        )
-    return tuple(requests)
+    return tuple(
+        CaptureRequest(capability_id, {"trade_date": day, "market_scope": CONCEPT_VALUE_MARKET_SCOPE})
+        for day in _recent_concept_trading_days(policy.window_count, now)
+    )
 
 
 def _board_quote_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
@@ -2077,15 +2051,10 @@ def _single_entity_snapshot_requests(policy: CapturePolicy, capability_id: str, 
 
 
 def _market_recent_trading_day_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
+    if capability_id == "concepts.indicators.money_flow.snapshot":
+        return _concept_money_flow_requests(policy, capability_id, now)
     start_date, end_date = _date_window(policy, now)
     recent_days = _recent_trading_days(policy.window_count, now)
-    if capability_id == "concepts.indicators.money_flow.snapshot":
-        request_scope = {"scope": "concept", "limit": 10000, "offset": 0}
-        return tuple(
-            CaptureRequest(capability_id, {"trade_date": trade_date, **request_scope})
-            for trade_date in recent_days
-            if _single_date_missing(capability_id, {"trade_date": trade_date, **request_scope})
-        )
     identities = {
         "markets.indicators.main_capital_flow": {"trade_date": "", "start_date": start_date, "end_date": end_date},
         "markets.connect.capital_flow": {"trade_date": "", "start_date": start_date, "end_date": end_date},
@@ -2196,14 +2165,10 @@ def _concept_member_history_requests(policy: CapturePolicy, capability_id: str, 
 
 
 def _concept_money_flow_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
-    trading_days = _recent_trading_days(policy.window_count, now)
-    if trading_days == ():
-        return ()
-    requests: list[CaptureRequest] = []
-    for concept_id in _concept_ids():
-        request_identity = {"concept_id": concept_id, "trade_date": "", "start_date": trading_days[0], "end_date": trading_days[-1], "scope": "concept"}
-        _append_missing_range_requests(requests, capability_id, request_identity, trading_days)
-    return tuple(requests)
+    return tuple(
+        CaptureRequest(capability_id, {"trade_date": day, "scope": "concept", "market_scope": CONCEPT_VALUE_MARKET_SCOPE})
+        for day in _recent_concept_trading_days(policy.window_count, now)
+    )
 
 
 def _report_period_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
@@ -2497,6 +2462,8 @@ def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datet
     previous = runs.latest_for_planned_time(policy.capability_id, planned_time)
     if previous is not None and policy.capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES:
         _require_concept_membership_run_scope(previous)
+    if previous is not None and policy.capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES:
+        _require_concept_value_run_scope(previous)
     return previous is None or previous.status in {CAPTURE_PARTIAL, CAPTURE_FAILED, CAPTURE_SKIPPED}
 
 
@@ -2534,8 +2501,6 @@ RUNTIME_METHODS: dict[str, tuple[str, str]] = {
     "futures.contracts.catalog": ("futures", "capture_contract_catalog"),
     "futures.contracts.main_mapping": ("futures", "get_main_contract_mappings"),
     "concepts.catalog": ("concepts", "get_catalog"),
-    "concepts.indicators.money_flow": ("concepts", "get_money_flow"),
-    "concepts.indicators.money_flow.snapshot": ("concepts", "get_market_money_flow"),
     "concepts.profile": ("concepts", "get_profile"),
     "concepts.reference.categories": ("concepts", "get_categories"),
     "indexes.catalog": ("indexes", "get_catalog"),
@@ -2959,6 +2924,10 @@ class QuoteMuxCaptureJob:
                     _require_concept_membership_run_scope(existing)
                     if existing.detail_json.get("repair_scope") != canonical_scope:
                         raise CaptureCheckpointError("概念成分历史补数范围与当前沪深请求不匹配")
+                if root_capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES:
+                    _require_concept_value_run_scope(existing)
+                    if existing.detail_json.get("repair_scope") != canonical_scope:
+                        raise CaptureCheckpointError("概念指标历史补数范围与当前沪深请求不匹配")
                 lock.release()
                 return {**self._run_to_dict(existing), "repair_reused": True}
             skipped = self._precheck_repair_skip(policy, planned_time)
@@ -3010,9 +2979,12 @@ class QuoteMuxCaptureJob:
             return self._run_to_dict(run)
         checkpoint_capture = policy.capability_id == "concepts.members" and run_detail.get("mode") == "scheduled"
         scoped_membership_capture = policy.capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES
+        scoped_value_capture = policy.capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES
         scheduled_membership_history = scoped_membership_capture and not checkpoint_capture and run_detail.get("mode") == "scheduled"
         if scoped_membership_capture:
             run_detail = {**run_detail, "market_scope": CONCEPT_MEMBERSHIP_CAPTURE_SCOPE}
+        if scoped_value_capture:
+            run_detail = {**run_detail, "market_scope": CONCEPT_VALUE_MARKET_SCOPE}
         scheduled_official_calendar = (
             policy.capability_id == "markets.calendar.trading" and run_detail.get("mode") == "scheduled" and requests is None
         )
@@ -3057,6 +3029,14 @@ class QuoteMuxCaptureJob:
                     calendar_year_requests(tuple(request.request_identity for request in all_requests))
                 run_detail = {**run_detail, "request_manifest_sha256": plan.manifest_sha256}
             else:
+                if scoped_value_capture and run_detail.get("mode") == "scheduled":
+                    previous_value = self._runs.latest_for_planned_time(policy.capability_id, actual_planned_time)
+                    if previous_value is not None:
+                        _require_concept_value_run_scope(previous_value)
+                        if previous_value.status == CAPTURE_SUCCESS:
+                            if previous_value.detail_json.get("mode") != "scheduled" or not _has_terminal_checkpoint_result(previous_value):
+                                raise CaptureCheckpointError("已完成概念指标任务缺少当前沪深范围的确认结果")
+                            return self._run_to_dict(previous_value)
                 if scheduled_membership_history:
                     previous_history = self._runs.latest_for_planned_time(policy.capability_id, actual_planned_time)
                     if previous_history is not None:
@@ -3316,7 +3296,7 @@ class QuoteMuxCaptureJob:
             failed_batches.append({"request_identity": {}, "error": "股票 1m 分钟线本轮未写入 fact.stock_bar_1m"})
         if policy.capability_id == "stocks.catalog" and requests != () and row_count == 0:
             failed_batches.append({"request_identity": {}, "error": "股票目录权威刷新未返回任何数据"})
-        if policy.capability_id in {"concepts.quotes.daily", "boards.quotes.daily"} and requests != () and row_count == 0:
+        if policy.capability_id == "boards.quotes.daily" and requests != () and row_count == 0:
             failed_batches.append({"request_identity": {}, "error": f"{policy.capability_id} 本轮未获取到任何数据"})
         if policy.capability_id in {"concepts.quotes.daily", "boards.quotes.daily"} and row_count > 0 and coverage_count == 0:
             failed_batches.append({"request_identity": {}, "error": f"{policy.capability_id} 本轮未写入事实表"})
@@ -3576,26 +3556,42 @@ class QuoteMuxCaptureJob:
             return self._runtime.markets.get_trading_calendar_with_report(TradingCalendarRequest(**request.request_identity))
         if request.capability_id == "indexes.members":
             return self._runtime.indexes.get_members_with_report(IndexMembersRequest(**request.request_identity))
-        if request.capability_id == "concepts.quotes.daily":
-            if "concept_ids" in request.request_identity:
-                items = self._normalize_runtime_items(self._runtime.concepts.get_quotes(**request.request_identity))
+        if request.capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES:
+            from quotemux.concept_runtime import (
+                require_complete_concept_report,
+                store_scoped_concept_money_flow,
+                store_scoped_concept_quotes,
+            )
+
+            identity = request.request_identity
+            if identity.get("market_scope") != CONCEPT_VALUE_MARKET_SCOPE:
+                raise CaptureCheckpointError("概念指标请求缺少沪深范围凭据")
+            day = format_date_value(identity.get("trade_date"))
+            start = day or format_date_value(identity.get("start_date"))
+            end = day or format_date_value(identity.get("end_date"))
+            if not start or not end or start > end:
+                raise ValueError("沪深概念指标需要有效日期")
+            ids = identity.get("concept_ids")
+            if "concept_ids" in identity and (
+                not isinstance(ids, list) or any(not isinstance(item, str) for item in ids)
+            ):
+                raise ValueError("沪深概念指标需要标准概念 ID 列表")
+            if not isinstance(ids, list):
+                concept_id = str(identity.get("concept_id") or "")
+                ids = [concept_id] if concept_id else []
+            if request.capability_id == "concepts.quotes.daily":
+                report, items = self._runtime.concepts.scoped_daily_quote_report(ids, start, end)
+                require_complete_concept_report(report)
+                written = store_scoped_concept_quotes(items)
             else:
-                items = self._normalize_runtime_items(self._runtime.concepts.get_market_daily_snapshot(**request.request_identity))
-            trade_date = format_date_value(request.request_identity.get("trade_date", ""))
-            requested_ids = request.request_identity.get("concept_ids")
-            candidate_ids = tuple(str(item) for item in requested_ids) if isinstance(requested_ids, list) else _concept_ids()
-            expected_ids = _derivable_concept_ids(trade_date, candidate_ids)
-            missing_ids = _missing_derivable_concept_ids(items, expected_ids)
-            if missing_ids != ():
-                sample = ",".join(missing_ids[:10])
-                raise RuntimeError(
-                    f"概念日线快照覆盖不完整: expected={len(expected_ids)} "
-                    f"actual={len(expected_ids) - len(missing_ids)} missing={len(missing_ids)} sample={sample}"
+                if identity.get("scope", "concept") != "concept":
+                    raise ValueError("沪深概念资金流只支持 concept")
+                report, items = self._runtime.concepts.scoped_money_flow_report(
+                    ids, start, end, capability=request.capability_id
                 )
-            normalized_items = _normalized_capture_items(request.capability_id, request.request_identity, items)
-            store_result(request.capability_id, request.request_identity, normalized_items, ContractReport(contract_name=request.capability_id))
-            fact_write_count = self._write_fact_ref_items(request.capability_id, normalized_items)
-            return normalized_items, _CaptureRuntimeReport("concepts.quotes.daily", fact_write_count)
+                require_complete_concept_report(report)
+                written = store_scoped_concept_money_flow(items)
+            return items, _CaptureRuntimeReport(request.capability_id, written)
         if request.capability_id == "boards.quotes.daily":
             handler = get_default_source_package_registry().get_handler("derived_core", "get_industry_board_quotes")
             items = self._normalize_runtime_items(handler(**request.request_identity))
@@ -3789,7 +3785,11 @@ class QuoteMuxCaptureJob:
             "boards.quotes.daily",
             "concepts.members",
             "markets.events.news",
-        } or capability_id in RUNTIME_METHODS
+        } or (
+            capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES
+            or capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES
+            or capability_id in RUNTIME_METHODS
+        )
 
     @staticmethod
     def _validate_back_adjusted_repair_scope(scope: dict[str, object]) -> dict[str, object]:
@@ -3903,6 +3903,10 @@ def _repair_scope_and_version(scope: dict[str, object], dataset_version: str) ->
 def _normalize_repair_scope_for_capability(capability_id: str, scope: dict[str, object]) -> dict[str, object]:
     """Keep explicit repairs aligned with the fact table they are meant to write."""
     _validate_capture_scope(capability_id, scope)
+    if capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES:
+        if scope.get("market_scope", CONCEPT_VALUE_MARKET_SCOPE) != CONCEPT_VALUE_MARKET_SCOPE:
+            raise CaptureCheckpointError("概念指标补数仅支持沪深派生范围")
+        return {**scope, "market_scope": CONCEPT_VALUE_MARKET_SCOPE}
     if capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES:
         if scope.get("market_scope", CONCEPT_MEMBERSHIP_CAPTURE_SCOPE) != CONCEPT_MEMBERSHIP_CAPTURE_SCOPE:
             raise CaptureCheckpointError("概念成分补数仅支持沪深范围")
