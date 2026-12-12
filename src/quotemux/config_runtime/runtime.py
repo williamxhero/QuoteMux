@@ -5,6 +5,7 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
+from quotemux.capabilities import get_capability_config_root
 from quotemux.config_runtime.models import ContractPolicyOverride, RuntimeProfile, RuntimeSnapshot, SourceInstanceConfig, build_runtime_snapshot, require_source_enabled
 from quotemux.package_install import PackageInstallResult, install_all_packages
 from quotemux.config_runtime.store import RuntimeConfigStore, RuntimeState, _runtime_root
@@ -265,6 +266,21 @@ class QuoteMuxConfigRuntime:
 
     def get_active_snapshot(self) -> RuntimeSnapshot:
         return build_runtime_snapshot(self.get_active_profile())
+
+    def read_published_contract_snapshot(self, contract_name: str) -> RuntimeSnapshot | None:
+        """Read only the published policy for this contract, without reconciling drafts."""
+        profile = self._store.read_active_published_profile()
+        if profile is None:
+            return None
+        root = get_capability_config_root(contract_name)
+        policies = tuple(
+            policy for policy in profile.contract_policy_overrides
+            if get_capability_config_root(policy.contract_name) == root
+        )
+        if len(policies) > 1:
+            raise ValueError("published contract policy is ambiguous")
+        policies = self._store._resolve_policy_source_orders(profile.source_instances, policies)
+        return build_runtime_snapshot(replace(profile, contract_policy_overrides=policies))
 
     def list_profile_transitions(self) -> tuple[dict[str, str], ...]:
         self.ensure_initialized()

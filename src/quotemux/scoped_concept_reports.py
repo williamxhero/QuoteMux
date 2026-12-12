@@ -2,23 +2,16 @@
 
 from __future__ import annotations
 
-import base64
-import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
-from hashlib import sha256
-from importlib import import_module
-from importlib.metadata import Distribution, distribution
-from importlib.util import find_spec
 from math import isfinite
-from pathlib import Path
 from typing import Literal
 
 from platform_models import BoardMoneyFlowItem, BoardQuoteItem
 
-from quotemux.source_packages.manifest import SourcePackageManifest
+from quotemux.source_packages.installed_derived_core import load_installed_derived_core_handler
 from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE
 
 ConceptReportKind = Literal["quotes", "money_flow"]
@@ -37,12 +30,6 @@ _HANDLERS = {
 _QUOTE_FIELDS = ("amount", "pct_chg", "volume")
 _FLOW_FIELDS = ("inflow", "outflow", "net_inflow")
 _CONCEPT_ID = re.compile(r"C[0-9]+")
-_REPORT_MODULE = "quotemux_packages.derived_core.concept_reports"
-_MODULE_FILES = (
-    ("quotemux_packages", "quotemux_packages/__init__.py"),
-    ("quotemux_packages.derived_core", "quotemux_packages/derived_core/__init__.py"),
-    (_REPORT_MODULE, "quotemux_packages/derived_core/concept_reports.py"),
-)
 
 
 class ScopedConceptReportUnavailable(RuntimeError):
@@ -206,46 +193,6 @@ def _validated_report(
     return ScopedConceptReport(ordered_items, expected, missing)
 
 
-def _installed_wheel_file(package: Distribution, relative_path: str) -> tuple[Path, bytes]:
-    files = package.files or ()
-    record = next((entry for entry in files if entry.as_posix() == relative_path), None)
-    if record is None or record.hash is None or record.hash.mode != "sha256":
-        raise ValueError("local concept report file has no installed wheel digest")
-    path = Path(package.locate_file(record)).resolve(strict=True)
-    content = path.read_bytes()
-    digest = base64.urlsafe_b64encode(sha256(content).digest()).rstrip(b"=").decode("ascii")
-    if digest != record.hash.value:
-        raise ValueError("local concept report file differs from the installed wheel record")
-    return path, content
-
-
-def _installed_report_handler(capability: str, handler_name: str) -> Callable[..., object]:
-    # The two local reports run inside the caller's strict read boundary. No generic package
-    # handler resolution or worker provisioning is permitted in this path.
-    package = distribution("quotemux-packages")
-    manifest_file = "quotemux_packages/derived_core/quotemux_package.json"
-    _, manifest_bytes = _installed_wheel_file(package, manifest_file)
-    manifest = SourcePackageManifest.from_dict(json.loads(manifest_bytes))
-    if manifest.package_id != "derived_core" or manifest.origin != "builtin":
-        raise ValueError("required built-in concept report package is missing")
-    if manifest.capability_support_level(capability) != "derived":
-        raise ValueError("required local derived capability is missing")
-    if manifest.get_handler_target(handler_name) != f"{_REPORT_MODULE}:{handler_name}":
-        raise ValueError("unexpected target for the scoped concept report")
-
-    for module_name, relative_path in _MODULE_FILES:
-        path, _ = _installed_wheel_file(package, relative_path)
-        spec = find_spec(module_name)
-        if spec is None or spec.origin is None or Path(spec.origin).resolve() != path:
-            raise ValueError("local concept report module is shadowed or missing")
-        module = import_module(module_name)
-
-    handler = getattr(module, handler_name)
-    if not callable(handler) or getattr(handler, "__module__", None) != _REPORT_MODULE:
-        raise ValueError("required local concept report handler is missing")
-    return handler
-
-
 def load_scoped_concept_report(
     kind: ConceptReportKind, concept_ids: Sequence[str], start_date: str, end_date: str
 ) -> ScopedConceptReport:
@@ -253,7 +200,7 @@ def load_scoped_concept_report(
     try:
         capability, handler_name = _HANDLERS[kind]
         request = _request(concept_ids, start_date, end_date)
-        handler = _installed_report_handler(capability, handler_name)
+        handler = load_installed_derived_core_handler(capability, handler_name)
         raw = handler(sorted(request.ids), request.start_date, request.end_date)
         return _validated_report(raw, request, money_flow=kind == "money_flow")
     except Exception as exc:

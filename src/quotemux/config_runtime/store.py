@@ -14,6 +14,7 @@ from quotemux.source_packages.manifest import SourcePackageManifest
 
 
 LEGACY_PACKAGE_ALIASES: dict[str, str] = {}
+_MISSING_PUBLISHED_FILE = object()
 LEGACY_CONTRACT_ALIASES = {
     "updater.stock_bar_1m": "stocks.quotes.intraday",
     "updater.index_bar_1d": "indexes.quotes.daily",
@@ -141,6 +142,72 @@ class RuntimeConfigStore:
 
     def read_profiles(self) -> tuple[RuntimeProfile, ...]:
         return tuple(RuntimeProfile.from_dict(item) for item in self._read_source_records(self._profiles_path))
+
+    @staticmethod
+    def _read_published_file(path: Path) -> object:
+        def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate published configuration key")
+                result[key] = value
+            return result
+
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if path.is_symlink():
+                raise
+            return _MISSING_PUBLISHED_FILE
+        return json.loads(text, object_pairs_hook=unique_object)
+
+    def read_active_published_profile(self) -> RuntimeProfile | None:
+        """Read a published profile as-is. Absence of both files is a cold runtime."""
+        state = self._read_published_file(self._state_path)
+        profiles = self._read_published_file(self._profiles_path)
+        if state is _MISSING_PUBLISHED_FILE and profiles is _MISSING_PUBLISHED_FILE:
+            return None
+        if not isinstance(state, dict) or not isinstance(profiles, list):
+            raise ValueError("published runtime state or profiles are invalid")
+        active_id = state.get("active_profile_id")
+        if not isinstance(active_id, str) or not active_id.strip():
+            raise ValueError("published runtime state has no active profile")
+
+        by_id = {}
+        for profile in profiles:
+            profile_id = profile.get("profile_id") if isinstance(profile, dict) else None
+            if not isinstance(profile_id, str) or not profile_id.strip() or profile_id in by_id:
+                raise ValueError("published profile IDs must be nonempty and unique")
+            by_id[profile_id] = profile
+        if active_id not in by_id:
+            raise ValueError("published active profile does not exist")
+
+        active = by_id[active_id]
+        instances = active.get("source_instances")
+        if not isinstance(instances, list) or any(
+            not isinstance(instance, dict)
+            or any(
+                not isinstance(instance.get(field), str) or not instance[field].strip()
+                for field in ("instance_id", "package_id")
+            )
+            for instance in instances
+        ):
+            raise ValueError("published source instances are invalid")
+        overrides = active.get("contract_policy_overrides", [])
+        if not isinstance(overrides, list) or any(
+            not isinstance(policy, dict)
+            or not isinstance(policy.get("contract_name"), str)
+            or not policy["contract_name"].strip()
+            or not isinstance(policy.get("source_order"), list)
+            or any(not isinstance(item, str) or not item.strip() for item in policy["source_order"])
+            for policy in overrides
+        ):
+            raise ValueError("published contract policies are invalid")
+        profile = RuntimeProfile.from_dict(active)
+        ids = {item.instance_id for item in profile.source_instances}
+        if len(ids) != len(profile.source_instances):
+            raise ValueError("published source instance IDs must be unique")
+        return profile
 
     def write_profiles(self, profiles: tuple[RuntimeProfile, ...]) -> None:
         self._write_json(self._profiles_path, [item.to_dict() for item in profiles])
