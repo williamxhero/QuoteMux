@@ -84,6 +84,10 @@ from quotemux.source_packages.installed_derived_core import (
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.index_scope import index_in_scope, index_item_in_scope, is_bse_market
 from quotemux.market_capital_flow import MARKET_CAPITAL_FLOW_CAPABILITY, MARKET_CAPITAL_FLOW_SCOPE, market_capital_flow_window
+from quotemux.research_rankings import (
+    BROKER_PICKS_CAPABILITY, RANKING_CAPTURE_LIMIT, RANKING_HANDLERS, RANKING_SAMPLE_SCOPE, RESEARCH_REPORTS_CAPABILITY,
+    ranking_request_identity,
+)
 from quotemux.stock_reference_authority import LEGACY_CATALOG_REFRESH_PAUSED
 from quotemux.stock_scope import (
     BLOCK_TRADES_CAPABILITY,
@@ -701,6 +705,13 @@ def _validate_capture_scope(capability_id: str, identity: dict[str, object]) -> 
         if identity.get("market_scope", STOCK_FINANCIAL_MARKET_SCOPE) != STOCK_FINANCIAL_MARKET_SCOPE:
             raise CaptureCheckpointError("市场主力资金流采集仅支持沪深范围")
         _market_capital_flow_capture_window(identity)
+    if capability_id in RANKING_HANDLERS:
+        selection = {"trade_month"} if capability_id == BROKER_PICKS_CAPABILITY else {"trade_date", "start_date", "end_date"}
+        if identity.keys() - (selection | {"limit", "market_scope"}):
+            raise CaptureCheckpointError(f"{capability_id} 请求包含不支持的范围字段")
+        if identity.get("market_scope", STOCK_FINANCIAL_MARKET_SCOPE) != STOCK_FINANCIAL_MARKET_SCOPE:
+            raise CaptureCheckpointError(f"{capability_id} 采集仅支持沪深范围")
+        ranking_request_identity(capability_id, identity)
     if capability_id in SCOPED_MARKET_EVENT_KEYS:
         if identity.get("market_scope", STOCK_FINANCIAL_MARKET_SCOPE) != STOCK_FINANCIAL_MARKET_SCOPE:
             raise CaptureCheckpointError(f"{capability_id} 采集仅支持沪深范围")
@@ -732,6 +743,8 @@ def _require_market_event_scope(capability_id: str, identity: dict[str, object])
         raise CaptureCheckpointError("交易时段请求清单缺少沪深范围")
     if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY and identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
         raise CaptureCheckpointError("市场主力资金流请求清单缺少沪深范围")
+    if capability_id in RANKING_HANDLERS and identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
+        raise CaptureCheckpointError(f"{capability_id} 请求清单缺少沪深范围")
     if capability_id == HOT_MONEY_DETAILS_CAPABILITY and identity.get("sample_scope") != HOT_MONEY_SAMPLE_SCOPE:
         raise CaptureCheckpointError("游资明细请求清单缺少来源采样范围")
     if capability_id == OPEN_AUCTIONS_CAPABILITY:
@@ -1238,7 +1251,8 @@ class CaptureRunRepository:
             ) as latest on true
             """,
             (root_capability_id, planned_time,
-             root_capability_id in SCOPED_MARKET_EVENT_KEYS or root_capability_id == MARKET_CAPITAL_FLOW_CAPABILITY,
+             root_capability_id in SCOPED_MARKET_EVENT_KEYS or root_capability_id in RANKING_HANDLERS
+             or root_capability_id == MARKET_CAPITAL_FLOW_CAPABILITY,
              checkpointed),
         )
         if _is_empty_dataframe(frame):
@@ -2009,29 +2023,6 @@ def _report_period_missing_periods(capability_id: str, request_identity: dict[st
     return tuple(dict.fromkeys(missing_periods))
 
 
-def _month_first_days(months: Sequence[str]) -> tuple[str, ...]:
-    values: list[str] = []
-    for month_text in months:
-        if len(month_text) != 6 or not month_text.isdigit():
-            continue
-        values.append(f"{month_text[:4]}-{month_text[4:6]}-01")
-    return tuple(values)
-
-
-def _missing_months(capability_id: str, months: Sequence[str]) -> tuple[str, ...]:
-    expected_days = _month_first_days(months)
-    if expected_days == ():
-        return ()
-    missing_ranges = _date_missing_ranges(capability_id, {"start_date": expected_days[0], "end_date": expected_days[-1]}, expected_days)
-    missing_days: list[str] = []
-    for range_start, range_end in missing_ranges:
-        for expected_day in expected_days:
-            if range_start <= expected_day <= range_end:
-                missing_days.append(expected_day)
-    missing_months = [item[:4] + item[5:7] for item in missing_days]
-    return tuple(dict.fromkeys(missing_months))
-
-
 def _append_missing_range_requests(
     requests: list[CaptureRequest],
     capability_id: str,
@@ -2595,11 +2586,9 @@ def _research_date_requests(policy: CapturePolicy, capability_id: str, now: date
     if recent_days == ():
         return ()
     start_date, end_date = recent_days[0], recent_days[-1]
-    if capability_id == "rankings.research.reports":
-        requests: list[CaptureRequest] = []
-        request_identity = {"trade_date": "", "start_date": start_date, "end_date": end_date, "limit": 10000}
-        _append_missing_range_requests(requests, capability_id, request_identity, recent_days)
-        return tuple(requests)
+    if capability_id == RESEARCH_REPORTS_CAPABILITY:
+        ranges = ((end_date, end_date),) if start_date == end_date else ((end_date, end_date), (start_date, end_date))
+        return _missing_ranking_samples(capability_id, tuple({"start_date": first, "end_date": last} for first, last in ranges))
     trading_days = _recent_trading_days(1, now)
     codes = _active_stock_codes(trading_days[-1]) if trading_days != () else ()
     builders = {
@@ -2617,10 +2606,15 @@ def _research_date_requests(policy: CapturePolicy, capability_id: str, now: date
 
 
 def _research_month_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
-    if capability_id != "rankings.research.broker_monthly_picks":
+    if capability_id != BROKER_PICKS_CAPABILITY:
         return ()
-    recent_months = _recent_months(policy.window_count, now)
-    return tuple(CaptureRequest(capability_id, {"trade_month": month_text, "limit": 10000}) for month_text in _missing_months(capability_id, recent_months))
+    return _missing_ranking_samples(capability_id, tuple({"trade_month": month} for month in _recent_months(policy.window_count, now)))
+
+
+def _missing_ranking_samples(capability_id: str, selections: tuple[dict[str, object], ...]) -> tuple[CaptureRequest, ...]:
+    store = get_postgres_cache_store()
+    identities = (ranking_request_identity(capability_id, {**selection, "limit": RANKING_CAPTURE_LIMIT}) for selection in selections)
+    return tuple(CaptureRequest(capability_id, identity) for identity in identities if not store.read(capability_id, identity).hit)
 
 
 def _stock_reference_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
@@ -2781,6 +2775,9 @@ def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datet
     if policy.capability_id == MARKET_CAPITAL_FLOW_CAPABILITY and previous is not None:
         if previous.detail_json.get("market_capital_flow_scope") != MARKET_CAPITAL_FLOW_SCOPE:
             return True
+    if policy.capability_id in RANKING_HANDLERS and previous is not None:
+        if previous.detail_json.get("research_ranking_scope") != RANKING_SAMPLE_SCOPE:
+            return True
     if previous is not None and policy.capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES:
         _require_concept_membership_run_scope(previous)
     if previous is not None and policy.capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES:
@@ -2840,8 +2837,6 @@ RUNTIME_METHODS: dict[str, tuple[str, str]] = {
     "markets.connect.capital_flow": ("markets", "get_connect_capital_flow"),
     "markets.connect.quotas": ("markets", "get_connect_quotas"),
     "markets.participants.hot_money": ("markets", "get_hot_money"),
-    "rankings.research.broker_monthly_picks": ("rankings", "get_broker_monthly_picks"),
-    "rankings.research.reports": ("rankings", "get_research_reports"),
     "stocks.catalog": ("stocks", "get_catalog"),
     "stocks.catalog.archive": ("stocks", "get_archive"),
     "stocks.corporate_actions.dividends": ("stocks", "get_dividends"),
@@ -3303,7 +3298,7 @@ class QuoteMuxCaptureJob:
                 existing is not None
                 and root_capability_id in {
                     HOT_MONEY_DETAILS_CAPABILITY, OPEN_AUCTIONS_CAPABILITY, TRADING_SESSIONS_CAPABILITY,
-                    MARKET_CAPITAL_FLOW_CAPABILITY,
+                    MARKET_CAPITAL_FLOW_CAPABILITY, *RANKING_HANDLERS,
                 }
                 and not self._cache_store.read(root_capability_id, canonical_scope).hit
             ):
@@ -3348,7 +3343,7 @@ class QuoteMuxCaptureJob:
                 member_source=member_source,
                 refresh_market_event=(
                     root_capability_id in SCOPED_MARKET_EVENT_KEYS
-                    or root_capability_id in {TRADING_SESSIONS_CAPABILITY, MARKET_CAPITAL_FLOW_CAPABILITY}
+                    or root_capability_id in {TRADING_SESSIONS_CAPABILITY, MARKET_CAPITAL_FLOW_CAPABILITY, *RANKING_HANDLERS}
                 ),
             )
             return self._run_capture_requests(
@@ -3474,6 +3469,8 @@ class QuoteMuxCaptureJob:
             run_detail = {**run_detail, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE, "session_scope": TRADING_SESSIONS_PROOF}
         if policy.capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
             run_detail = {**run_detail, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE, "market_capital_flow_scope": MARKET_CAPITAL_FLOW_SCOPE}
+        if policy.capability_id in RANKING_HANDLERS:
+            run_detail = {**run_detail, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE, "research_ranking_scope": RANKING_SAMPLE_SCOPE}
         if policy.capability_id in CONCEPT_MONEY_FLOW_CAPTURE_CAPABILITIES:
             run_detail = {
                 **run_detail,
@@ -3900,6 +3897,20 @@ class QuoteMuxCaptureJob:
 
     def _run_capture_batch(self, request: CaptureRequest) -> _CaptureBatchResult:
         _validate_capture_requests((request,))
+        if request.capability_id in RANKING_HANDLERS:
+            identity = ranking_request_identity(request.capability_id, request.request_identity)
+            limit = int(identity["limit"])
+            if request.capability_id == BROKER_PICKS_CAPABILITY:
+                items, report = self._runtime.rankings.get_broker_monthly_picks_with_report(
+                    str(identity["trade_month"]), limit, refresh=request.refresh_market_event,
+                )
+            else:
+                items, report = self._runtime.rankings.get_research_reports_with_report(
+                    "", str(identity["start_date"]), str(identity["end_date"]), limit, refresh=request.refresh_market_event,
+                )
+            if not (report.store_hit or report.store_write_count):
+                return _CaptureBatchResult(tuple(items), 0, ("研究排行缺少有效的沪深样本凭据",))
+            return _CaptureBatchResult(tuple(items), report.store_write_count)
         if request.capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
             start, end = _market_capital_flow_capture_window(request.request_identity)
             items, report = self._runtime.markets.get_main_capital_flow_with_report(
@@ -4394,6 +4405,7 @@ class QuoteMuxCaptureJob:
             "concepts.members",
             "markets.events.news",
             *SCOPED_MARKET_EVENT_KEYS,
+            *RANKING_HANDLERS,
         } or (
             capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES
             or capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES
@@ -4573,6 +4585,8 @@ def _concept_quote_repair_scope(scope: dict[str, object]) -> dict[str, object]:
 def _normalize_repair_scope_for_capability(capability_id: str, scope: dict[str, object]) -> dict[str, object]:
     """Keep explicit repairs aligned with the fact table they are meant to write."""
     _validate_capture_scope(capability_id, scope)
+    if capability_id in RANKING_HANDLERS:
+        return ranking_request_identity(capability_id, scope)
     if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
         start, end = _market_capital_flow_capture_window(scope)
         today = datetime.now().date().isoformat()
