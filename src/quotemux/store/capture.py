@@ -9,13 +9,15 @@ from calendar import monthrange
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from itertools import groupby
+from operator import itemgetter
 from threading import Lock
-from typing import Callable, Iterator, Protocol, Sequence
+from typing import Callable, Iterator, Protocol, Sequence, cast
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import psycopg
-from platform_models import ConceptMoneyFlowItem, IndexCatalogItem
+from platform_models import ConceptMoneyFlowItem, ConceptQuoteItem, IndexCatalogItem
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -28,12 +30,15 @@ from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.concepts import QuoteMuxConcepts, is_concept_id
 from quotemux.fact_ref_writes import (
     CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION,
+    CONCEPT_QUOTE_REPAIR_RECEIPT_VERSION,
     StockIntradayCommitUnknown,
     get_fact_ref_writer,
     verify_concept_member_repair_receipt,
+    verify_concept_quote_repair_receipt,
     write_concept_member_observations,
     write_stock_intraday,
     write_verified_concept_member_observations,
+    write_verified_concept_quote_repair,
 )
 from quotemux.infra.common import (
     format_date_value,
@@ -235,6 +240,7 @@ class CaptureRequest:
     capability_id: str
     request_identity: dict[str, object]
     verify_member_observations: bool = False
+    verify_concept_quotes: bool = False
 
 
 @dataclass(frozen=True)
@@ -726,24 +732,27 @@ def _require_concept_membership_run_scope(run: CaptureRun) -> None:
         raise CaptureCheckpointError("概念成分历史任务的范围与当前沪深请求不匹配")
 
 
-def _member_repair_receipt(
+def _fact_repair_receipt(
     receipts: object,
     scope: dict[str, object],
     row_count: int,
     coverage_count: int,
+    *,
+    receipt_key: str,
+    receipt_version: str,
 ) -> dict[str, object]:
     if isinstance(receipts, (list, tuple)) and len(receipts) == 1:
         snapshot = receipts[0]
         if isinstance(snapshot, dict) and snapshot.get("request_identity") == scope:
-            receipt = snapshot.get("member_observations")
+            receipt = snapshot.get(receipt_key)
             if (
                 isinstance(receipt, dict)
-                and receipt.get("version") == CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION
+                and receipt.get("version") == receipt_version
                 and type(receipt.get("row_count")) is int
                 and receipt["row_count"] == row_count == coverage_count > 0
             ):
                 return receipt
-    raise CaptureCheckpointError("概念成分补数缺少匹配请求与行数的事实回执")
+    raise CaptureCheckpointError("补数缺少匹配请求与行数的事实回执")
 
 
 def _require_concept_value_run_scope(run: CaptureRun) -> None:
@@ -795,6 +804,22 @@ def _concept_value_capture_request(identity: dict[str, object]) -> tuple[list[st
         concept_id = str(identity.get("concept_id") or "")
         ids = [concept_id] if concept_id else []
     return ids, start, end
+
+
+def _require_concept_quote_repair_keys(
+    keys: Sequence[tuple[str, str]],
+    scope: dict[str, object],
+) -> None:
+    if not keys:
+        raise CaptureCheckpointError("概念日线补数没有可核验的沪深行情")
+    if "expected_keys" in scope:
+        if [list(key) for key in keys] != scope["expected_keys"]:
+            raise CaptureCheckpointError("概念日线报告未覆盖批准的完整概念日期清单")
+        return
+    ids, start, end = _concept_value_capture_request(scope)
+    observed = {concept_id for _, concept_id in keys}
+    if any(not start <= day <= end for day, _ in keys) or (ids and observed != set(ids)):
+        raise CaptureCheckpointError("概念日线报告未覆盖请求中的沪深概念或日期")
 
 
 def _checkpoint_needs_retry(
@@ -3046,6 +3071,8 @@ class QuoteMuxCaptureJob:
             payload_data["write_receipt"] = "index_1d_code_day_v1"
         if root_capability_id == "concepts.members":
             payload_data["write_receipt"] = CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION
+        if root_capability_id == "concepts.quotes.daily":
+            payload_data["write_receipt"] = CONCEPT_QUOTE_REPAIR_RECEIPT_VERSION
         if _requires_concept_money_review(root_capability_id, canonical_scope):
             payload_data["finance_review_revision"] = CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION
         payload = json.dumps(
@@ -3073,6 +3100,7 @@ class QuoteMuxCaptureJob:
             canonical_scope = self._validate_back_adjusted_repair_scope(canonical_scope)
         requires_finance_review = _requires_concept_money_review(root_capability_id, canonical_scope)
         verify_member_observations = root_capability_id == "concepts.members"
+        verify_concept_quotes = root_capability_id == "concepts.quotes.daily"
         fingerprint = self.repair_fingerprint(root_capability_id, canonical_scope, actual_dataset_version)
         planned_time = self._now_provider().replace(tzinfo=None)
         detail = {
@@ -3114,6 +3142,8 @@ class QuoteMuxCaptureJob:
                     _require_concept_value_run_scope(existing)
                     if existing.detail_json.get("repair_scope") != canonical_scope:
                         raise CaptureCheckpointError("概念指标历史补数范围与当前沪深请求不匹配")
+                    if verify_concept_quotes:
+                        self._verify_concept_quote_repair(existing, canonical_scope)
                 if requires_finance_review:
                     self._read_complete_scoped_concept_money_flow(root_capability_id, canonical_scope)
                 lock.release()
@@ -3132,7 +3162,10 @@ class QuoteMuxCaptureJob:
             if root_capability_id == "indexes.quotes.daily":
                 request_scope = {**canonical_scope, "index_codes": supplied_scope["index_codes"], "freq": "1d"}
             request = CaptureRequest(
-                root_capability_id, request_scope, verify_member_observations=verify_member_observations,
+                root_capability_id,
+                request_scope,
+                verify_member_observations=verify_member_observations,
+                verify_concept_quotes=verify_concept_quotes,
             )
             return self._run_capture_requests(
                 policy,
@@ -3155,13 +3188,31 @@ class QuoteMuxCaptureJob:
     def _verify_member_repair(run: CaptureRun, scope: dict[str, object]) -> None:
         if run.status != CAPTURE_SUCCESS or not _has_terminal_checkpoint_result(run):
             raise CaptureCheckpointError("概念成分补数缺少已完成的持久终态")
-        receipt = _member_repair_receipt(
+        receipt = _fact_repair_receipt(
             run.detail_json.get("snapshot_receipts"), scope, run.row_count, run.coverage_count,
+            receipt_key="member_observations", receipt_version=CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION,
         )
         try:
             verify_concept_member_repair_receipt(receipt, str(scope["concept_id"]), str(scope["trade_date"]))
         except (RuntimeError, ValueError, psycopg.Error) as exc:
             raise CaptureCheckpointError("概念成分补数回执无法复核已保存的事实") from exc
+
+    @staticmethod
+    def _verify_concept_quote_repair(run: CaptureRun, scope: dict[str, object]) -> None:
+        if run.status != CAPTURE_SUCCESS or not _has_terminal_checkpoint_result(run):
+            raise CaptureCheckpointError("概念日线补数缺少已完成的持久终态")
+        receipt = _fact_repair_receipt(
+            run.detail_json.get("snapshot_receipts"), scope, run.row_count, run.coverage_count,
+            receipt_key="quote_facts", receipt_version=CONCEPT_QUOTE_REPAIR_RECEIPT_VERSION,
+        )
+        approved_digest = scope.get("expected_values_sha256")
+        if approved_digest and receipt.get("values_sha256") != approved_digest:
+            raise CaptureCheckpointError("概念日线补数回执与批准数值摘要不匹配")
+        try:
+            keys = verify_concept_quote_repair_receipt(receipt)
+        except (RuntimeError, ValueError, psycopg.Error) as exc:
+            raise CaptureCheckpointError("概念日线补数回执无法复核已保存的事实") from exc
+        _require_concept_quote_repair_keys(keys, scope)
 
     def finalize_catalog_repair_publication(self, run_id: int, publication: dict[str, object]) -> dict[str, object]:
         run = self._runs.finalize_catalog_repair_publication(run_id, publication)
@@ -3586,10 +3637,8 @@ class QuoteMuxCaptureJob:
             failures.append({"request_identity": request_identity, "error": "repair returned zero rows"})
         if result.coverage_count <= 0:
             failures.append({"request_identity": request_identity, "error": "repair wrote zero rows"})
-        if requests and requests[0].verify_member_observations and not failures and not partial_batches:
-            _member_repair_receipt(
-                result.snapshot_receipts, request_identity, result.row_count, result.coverage_count,
-            )
+        if requests and not failures and not partial_batches:
+            QuoteMuxCaptureJob._require_verified_repair_result(requests[0], result)
         return CaptureExecutionResult(
             result.row_count,
             result.coverage_count,
@@ -3597,6 +3646,19 @@ class QuoteMuxCaptureJob:
             tuple(failures),
             result.publication,
             result.snapshot_receipts,
+        )
+
+    @staticmethod
+    def _require_verified_repair_result(request: CaptureRequest, result: CaptureExecutionResult) -> None:
+        if request.verify_member_observations:
+            receipt_key, version = "member_observations", CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION
+        elif request.verify_concept_quotes:
+            receipt_key, version = "quote_facts", CONCEPT_QUOTE_REPAIR_RECEIPT_VERSION
+        else:
+            return
+        _fact_repair_receipt(
+            result.snapshot_receipts, request.request_identity, result.row_count, result.coverage_count,
+            receipt_key=receipt_key, receipt_version=version,
         )
 
     def _run_capture_batch(self, request: CaptureRequest) -> _CaptureBatchResult:
@@ -3783,6 +3845,8 @@ class QuoteMuxCaptureJob:
 
             identity = request.request_identity
             if request.capability_id == "concepts.quotes.daily":
+                if request.verify_concept_quotes:
+                    return self._write_verified_concept_quote_repair(request)
                 ids, start, end = _concept_value_capture_request(identity)
                 report, items = self._runtime.concepts.scoped_daily_quote_report(ids, start, end)
                 require_complete_concept_report(report)
@@ -3852,6 +3916,40 @@ class QuoteMuxCaptureJob:
             write_result = store_result(request.capability_id, request.request_identity, normalized_items, ContractReport(contract_name=request.capability_id))
             return normalized_items, _CaptureRuntimeReport(request.capability_id, write_result.coverage_count)
         raise ValueError(f"未支持 capture capability: {request.capability_id}")
+
+    def _write_verified_concept_quote_repair(
+        self,
+        request: CaptureRequest,
+    ) -> tuple[list[ConceptQuoteItem], _CaptureRuntimeReport]:
+        from quotemux.concept_runtime import require_complete_concept_report
+
+        identity = request.request_identity
+        expected: Sequence[tuple[str, str]]
+        items: list[ConceptQuoteItem]
+        if "expected_keys" in identity:
+            expected = [
+                (day, concept_id) for day, concept_id in cast(list[list[str]], identity["expected_keys"])
+            ]
+            items = []
+            for day, group in groupby(expected, key=itemgetter(0)):
+                day_keys = tuple(group)
+                report, quotes = self._runtime.concepts.scoped_daily_quote_report(
+                    [concept_id for _, concept_id in day_keys], day, day,
+                )
+                require_complete_concept_report(report)
+                if report.expected_keys != day_keys:
+                    raise CaptureCheckpointError("概念日线报告未覆盖批准的完整概念日期清单")
+                items.extend(quotes)
+        else:
+            ids, start, end = _concept_value_capture_request(identity)
+            report, items = self._runtime.concepts.scoped_daily_quote_report(ids, start, end)
+            require_complete_concept_report(report)
+            expected = report.expected_keys
+        _require_concept_quote_repair_keys(expected, identity)
+        receipt = write_verified_concept_quote_repair(
+            items, expected, str(identity.get("expected_values_sha256", "")),
+        )
+        return items, _CaptureRuntimeReport(request.capability_id, len(expected), {"quote_facts": receipt})
 
     def _run_index_catalog_observation(self, request: CaptureRequest):
         _validate_capture_scope(request.capability_id, request.request_identity)
@@ -4127,13 +4225,69 @@ def _repair_scope_and_version(scope: dict[str, object], dataset_version: str) ->
     return _canonical_repair_scope(raw_scope), explicit_version or scope_version
 
 
+def _concept_quote_repair_scope(scope: dict[str, object]) -> dict[str, object]:
+    market_scope = CONCEPT_VALUE_MARKET_SCOPE
+    approval_fields = {"expected_keys", "expected_values_sha256"}
+    if scope.keys() & approval_fields:
+        if scope.keys() != approval_fields | {"market_scope"}:
+            raise CaptureCheckpointError("概念日线批准补数必须提供完整日期清单及数值摘要")
+        keys = scope["expected_keys"]
+        digest = scope["expected_values_sha256"]
+        if not isinstance(keys, list) or not keys:
+            raise CaptureCheckpointError("概念日线批准补数必须提供非空日期清单")
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise CaptureCheckpointError("概念日线批准数值摘要必须是 SHA-256")
+        normalized_keys: set[tuple[str, str]] = set()
+        for key in keys:
+            if (
+                not isinstance(key, list)
+                or len(key) != 2
+                or any(not isinstance(value, str) for value in key)
+            ):
+                raise CaptureCheckpointError("概念日线批准清单必须包含交易日与概念 ID")
+            trade_date, concept_id = key
+            day = parse_date_text(trade_date)
+            if day is None or day.isoformat() != trade_date or not is_concept_id(concept_id):
+                raise CaptureCheckpointError("概念日线批准清单须使用 ISO 交易日与标准概念 ID")
+            canonical = (trade_date, concept_id.strip())
+            if canonical in normalized_keys:
+                raise CaptureCheckpointError("概念日线批准清单存在重复概念日期")
+            normalized_keys.add(canonical)
+        return {
+            "expected_keys": [list(key) for key in sorted(normalized_keys)],
+            "expected_values_sha256": digest,
+            "market_scope": market_scope,
+        }
+
+    allowed = {"market_scope", "concept_id", "concept_ids", "trade_date", "start_date", "end_date"}
+    if scope.keys() - allowed or {"concept_id", "concept_ids"} <= scope.keys():
+        raise CaptureCheckpointError("概念日线补数范围含未识别或歧义字段")
+    if scope.get("trade_date") and (scope.get("start_date") or scope.get("end_date")):
+        raise CaptureCheckpointError("概念日线补数不能同时指定单日和日期区间")
+    ids, start, end = _concept_value_capture_request(scope)
+    first_day = parse_date_text(start)
+    last_day = parse_date_text(end)
+    if first_day is None or last_day is None or first_day > last_day:
+        raise CaptureCheckpointError("概念日线补数须指定有效交易日或日期区间")
+    concept_ids = sorted({concept_id.strip().upper() for concept_id in ids})
+    if any(not is_concept_id(concept_id) for concept_id in concept_ids):
+        raise CaptureCheckpointError("概念日线补数范围应使用标准概念 ID")
+    return {
+        "concept_ids": concept_ids,
+        "start_date": first_day.isoformat(),
+        "end_date": last_day.isoformat(),
+        "market_scope": market_scope,
+    }
+
+
 def _normalize_repair_scope_for_capability(capability_id: str, scope: dict[str, object]) -> dict[str, object]:
     """Keep explicit repairs aligned with the fact table they are meant to write."""
     _validate_capture_scope(capability_id, scope)
     if capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES:
         if scope.get("market_scope", CONCEPT_VALUE_MARKET_SCOPE) != CONCEPT_VALUE_MARKET_SCOPE:
             raise CaptureCheckpointError("概念指标补数仅支持沪深派生范围")
-        return {**scope, "market_scope": CONCEPT_VALUE_MARKET_SCOPE}
+        scoped = {**scope, "market_scope": CONCEPT_VALUE_MARKET_SCOPE}
+        return _concept_quote_repair_scope(scoped) if capability_id == "concepts.quotes.daily" else scoped
     if capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES:
         if scope.get("market_scope", CONCEPT_MEMBERSHIP_CAPTURE_SCOPE) != CONCEPT_MEMBERSHIP_CAPTURE_SCOPE:
             raise CaptureCheckpointError("概念成分补数仅支持沪深范围")

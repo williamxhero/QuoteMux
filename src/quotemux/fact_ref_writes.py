@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from collections.abc import Callable, Iterable, Sequence
 from datetime import date
 from itertools import chain
@@ -22,6 +25,7 @@ from quotemux.strict_read import reject_in_strict_public_read
 
 
 CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION = "concept_member_observation_v1"
+CONCEPT_QUOTE_REPAIR_RECEIPT_VERSION = "concept_quote_facts_v1"
 
 
 KNOWN_INDEX_CATALOG: dict[str, IndexCatalogItem] = {
@@ -1048,14 +1052,7 @@ def _upsert_concept_catalog(items: Sequence[ConceptCatalogItem]) -> bool:
     )
 
 
-def write_scoped_concept_quotes(items: Sequence[ConceptQuoteItem]) -> bool:
-    """Materialize the derived daily lane without modifying provider concept facts."""
-    if not items:
-        return True
-    if not execute_sql("create schema if not exists derived"):
-        return False
-    if not execute_sql(
-        """
+_CONCEPT_DAILY_SHSZ_TABLE_SQL = """
         create table if not exists derived.concept_daily_shsz_1d (
             concept_id text not null,
             trade_date date not null,
@@ -1065,8 +1062,16 @@ def write_scoped_concept_quotes(items: Sequence[ConceptQuoteItem]) -> bool:
             observed_at timestamptz not null default clock_timestamp(),
             primary key (concept_id, trade_date)
         )
-        """
-    ):
+"""
+
+
+def write_scoped_concept_quotes(items: Sequence[ConceptQuoteItem]) -> bool:
+    """Materialize the derived daily lane without modifying provider concept facts."""
+    if not items:
+        return True
+    if not execute_sql("create schema if not exists derived"):
+        return False
+    if not execute_sql(_CONCEPT_DAILY_SHSZ_TABLE_SQL):
         return False
     return execute_many(
         """
@@ -1080,6 +1085,162 @@ def write_scoped_concept_quotes(items: Sequence[ConceptQuoteItem]) -> bool:
         """,
         [(item.concept_id, item.trade_time, item.volume, item.amount, item.pct_chg) for item in items],
     )
+
+
+_ConceptQuoteFactKey = tuple[str, str]
+_ConceptQuoteFactRow = tuple[str, str, float, float, float]
+
+
+def _concept_quote_fact_key(value: object) -> _ConceptQuoteFactKey:
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        raise ValueError("expected a concept quote fact key with trade date and concept ID")
+    day, concept_id = value
+    if not isinstance(day, str) or len(day) != 10 or date.fromisoformat(day).isoformat() != day:
+        raise ValueError("concept quote fact requires a canonical ISO trade date")
+    if not isinstance(concept_id, str) or concept_id != concept_id.strip() or not is_concept_id(concept_id):
+        raise ValueError("concept quote fact requires a canonical concept ID")
+    return day, concept_id
+
+
+def _concept_quote_fact_row(
+    key: _ConceptQuoteFactKey, volume: object, amount: object, pct_chg: object,
+) -> _ConceptQuoteFactRow:
+    values = (volume, amount, pct_chg)
+    if any(type(value) not in (int, float) or not isfinite(value) for value in values):
+        raise ValueError("concept quote fact requires finite volume, amount and pct_chg")
+    volume, amount, pct_chg = (float(value) for value in values)
+    if volume < 0 or amount <= 0:
+        raise ValueError("concept quote fact has invalid volume or amount")
+    return (*key, volume, amount, pct_chg)
+
+
+def scoped_concept_quote_values_sha256(rows: Sequence[_ConceptQuoteFactRow]) -> str:
+    """Hash the canonical date, concept and float8 values of scoped daily facts."""
+    payload = [
+        [day, concept_id, *((0.0 if value == 0 else value).hex() for value in values)]
+        for day, concept_id, *values in sorted(rows)
+    ]
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _read_scoped_concept_quote_facts(
+    cursor: Cursor, keys: tuple[_ConceptQuoteFactKey, ...], *, lock_rows: bool = False,
+) -> list[_ConceptQuoteFactRow]:
+    lock_clause = "for share of fact" if lock_rows else ""
+    cursor.execute(
+        f"""
+        select fact.trade_date, fact.concept_id, fact.volume, fact.amount, fact.pct_chg
+        from unnest(%s::date[], %s::text[]) as expected(trade_date, concept_id)
+        join derived.concept_daily_shsz_1d fact using (trade_date, concept_id)
+        order by fact.trade_date, fact.concept_id
+        {lock_clause}
+        """,
+        tuple(list(column) for column in zip(*keys, strict=True)),
+    )
+    return sorted(
+        _concept_quote_fact_row(
+            (row["trade_date"].isoformat(), row["concept_id"]), row["volume"], row["amount"], row["pct_chg"],
+        )
+        for row in cursor.fetchall()
+    )
+
+
+def write_verified_concept_quote_repair(
+    items: Sequence[ConceptQuoteItem],
+    expected_keys: Sequence[_ConceptQuoteFactKey],
+    expected_values_sha256: str = "",
+) -> dict[str, object]:
+    """Commit only a complete batch whose SQL readback matches the repair scope."""
+    reject_in_strict_public_read("sql_write:verified_concept_quote_repair")
+    keys = tuple(sorted(_concept_quote_fact_key(key) for key in expected_keys))
+    if not keys or len(keys) != len(set(keys)):
+        raise ValueError("concept quote repair requires nonempty, unique fact keys")
+    rows = sorted(
+        _concept_quote_fact_row(
+            _concept_quote_fact_key((item.trade_time, item.concept_id)), item.volume, item.amount, item.pct_chg,
+        )
+        for item in items
+    )
+    if any(item.freq != "1d" for item in items) or tuple(row[:2] for row in rows) != keys:
+        raise ValueError("concept quote repair results do not cover the exact requested daily fact keys")
+    values_sha256 = scoped_concept_quote_values_sha256(rows)
+    if expected_values_sha256 and values_sha256 != expected_values_sha256:
+        raise ValueError("concept quote repair results do not match the expected values SHA-256")
+
+    connection = _acquire_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("create schema if not exists derived")
+            cursor.execute(_CONCEPT_DAILY_SHSZ_TABLE_SQL)
+            cursor.execute(
+                """
+                insert into derived.concept_daily_shsz_1d as fact (trade_date, concept_id, volume, amount, pct_chg)
+                select * from unnest(%s::date[], %s::text[], %s::float8[], %s::float8[], %s::float8[])
+                as incoming(trade_date, concept_id, volume, amount, pct_chg)
+                order by trade_date, concept_id
+                on conflict (concept_id, trade_date) do update set
+                    volume = excluded.volume,
+                    amount = excluded.amount,
+                    pct_chg = excluded.pct_chg,
+                    observed_at = clock_timestamp()
+                where (fact.volume, fact.amount, fact.pct_chg)
+                    is distinct from (excluded.volume, excluded.amount, excluded.pct_chg)
+                returning trade_date, concept_id
+                """,
+                tuple(list(column) for column in zip(*rows, strict=True)),
+            )
+            written = {(row["trade_date"].isoformat(), row["concept_id"]) for row in cursor.fetchall()}
+            if written - set(keys):
+                raise RuntimeError("concept quote repair attempted to write an unexpected fact key")
+            if _read_scoped_concept_quote_facts(cursor, keys, lock_rows=True) != rows:
+                raise RuntimeError("persisted concept quote repair facts do not match the expected batch")
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        _release_connection(connection)
+    return {
+        "version": CONCEPT_QUOTE_REPAIR_RECEIPT_VERSION,
+        "row_count": len(keys),
+        "keys": [list(key) for key in keys],
+        "values_sha256": values_sha256,
+    }
+
+
+def verify_concept_quote_repair_receipt(receipt: object) -> tuple[_ConceptQuoteFactKey, ...]:
+    """Validate an earlier repair's exact set of facts in a read-only transaction."""
+    if (
+        not isinstance(receipt, dict)
+        or set(receipt) != {"version", "row_count", "keys", "values_sha256"}
+        or receipt["version"] != CONCEPT_QUOTE_REPAIR_RECEIPT_VERSION
+    ):
+        raise ValueError("invalid concept quote repair receipt version or fields")
+    raw_keys = receipt["keys"]
+    row_count = receipt["row_count"]
+    values_sha256 = receipt["values_sha256"]
+    if (
+        not isinstance(raw_keys, list) or type(row_count) is not int or not 0 < row_count == len(raw_keys)
+        or not isinstance(values_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", values_sha256) is None
+    ):
+        raise ValueError("invalid concept quote repair receipt counts or SHA-256")
+    keys = tuple(_concept_quote_fact_key(key) for key in raw_keys)
+    if keys != tuple(sorted(set(keys))):
+        raise ValueError("concept quote repair receipt keys must be ordered and unique")
+
+    connection = _acquire_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("set transaction read only")
+            rows = _read_scoped_concept_quote_facts(cursor, keys)
+            if tuple(row[:2] for row in rows) != keys or scoped_concept_quote_values_sha256(rows) != values_sha256:
+                raise RuntimeError("persisted concept quote facts no longer match the prior repair receipt")
+    finally:
+        try:
+            connection.rollback()
+        finally:
+            _release_connection(connection)
+    return keys
 
 
 def write_scoped_concept_money_flow(items: Sequence[ConceptMoneyFlowItem]) -> bool:
