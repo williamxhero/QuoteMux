@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import date, timedelta
 
 
 _SH = {"SH", "SHSE", "SSE", "XSHG"}
@@ -11,10 +12,14 @@ STOCK_FINANCIAL_MARKET_SCOPE = "SHSE,SZSE"
 BLOCK_TRADES_CAPABILITY = "markets.events.block_trades"
 DRAGON_TIGER_CAPABILITY = "markets.participants.dragon_tiger"
 DRAGON_TIGER_INSTITUTIONS_CAPABILITY = "markets.participants.dragon_tiger.institutions"
+HOT_MONEY_DETAILS_CAPABILITY = "markets.participants.hot_money.details"
+HOT_MONEY_SAMPLE_SCOPE = "requested_provider_sample_v1"
+HOT_MONEY_SAMPLE_PROBE_LIMIT = 10_001
 SCOPED_MARKET_EVENT_KEYS = {
     BLOCK_TRADES_CAPABILITY: ("trade_date", "code", "buyer", "seller", "price", "volume", "amount"),
     DRAGON_TIGER_CAPABILITY: ("trade_date", "code", "reason"),
     DRAGON_TIGER_INSTITUTIONS_CAPABILITY: ("trade_date", "code", "institution_count"),
+    HOT_MONEY_DETAILS_CAPABILITY: ("trade_date", "name", "code"),
 }
 MARKET_EVENT_CACHE_SCOPE = f"market_scope={STOCK_FINANCIAL_MARKET_SCOPE}"
 CONCEPT_VALUE_MARKET_SCOPE = "SHSE,SZSE/derived_core-daily-v1"
@@ -84,6 +89,25 @@ def stock_event_in_scope(item: object, requested_code: str = "") -> bool:
     except ValueError:
         return False
     return not requested_code or code == requested_code
+
+
+def hot_money_sample_dates(trade_date: str, start_date: str, end_date: str) -> tuple[date, date]:
+    end = date.fromisoformat(trade_date or end_date or start_date or date.today().isoformat())
+    first_day = trade_date or start_date or end_date
+    start = date.fromisoformat(first_day) if first_day else end - timedelta(days=30)
+    if start > end:
+        raise ValueError("游资明细查询需要有效日期区间")
+    return start, end
+
+
+def hot_money_sample_name(value: object) -> str:
+    if not isinstance(value, str) or "\x00" in value:
+        raise ValueError("游资明细名称必须是有效文本")
+    return value
+
+
+def hot_money_name_matches(candidate: object, requested_name: str) -> bool:
+    return isinstance(candidate, str) and requested_name in candidate
 
 
 def stock_market_condition(
