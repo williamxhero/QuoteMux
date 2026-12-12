@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
+from math import isfinite
 import os
 
 from platform_models import AdjFactorItem, AuditItem, AuctionItem, BSECodeMappingItem, CcassHoldingDetailItem, CcassHoldingItem, ChipDistributionItem, ChipPerformanceItem, CorporateActionCoverage, DisclosureDateItem, DividendItem, DividendPage, ExpressItem, ForecastItem, HKConnectHoldingItem, HKConnectTargetItem, HLSignalItem, LimitOrderAmountItem, MainBusinessItem, ManagementRewardItem, NameHistoryItem, NineTurnItem, PledgeDetailItem, PledgeStatItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, RightsIssuePage, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockAHComparisonItem, StockArchiveItem, StockBasicInfo, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinanceIndicatorItem, StockFinancialPitRawItem, StockFinancialStatementItem, StockManagerItem, StockMarginItem, StockMoneyFlowItem, StockPremarketItem, StockProfileItem, StockQuoteCodeSummary, StockQuoteItem, StockQuotesMeta, StockQuotesQueryResult, StockRiskFlagItem, StockStrategyFactorItem, SurveyItem, TechnicalFactorItem, UnlockScheduleItem
@@ -22,6 +23,7 @@ from quotemux.infra.tushare.helpers import normalize_date_range
 from quotemux.common import MARKET_DAILY_SNAPSHOT_LIMIT, build_missing_expected_date_ranges, ensure_limit, expected_intraday_trade_times, has_enough_stock_quote_rows, missing_expected_keys, sort_items, trim_items_per_key
 from quotemux.fact_ref_writes import get_fact_ref_writer
 from quotemux.local_daily import get_local_stock_adj_factors, get_stock_codes_missing_adj_factors, get_stock_daily_local_window as get_local_stock_daily_local_window, get_stock_daily_snapshot_full as get_local_stock_daily_snapshot_full, get_stock_quotes as get_local_stock_quotes
+from quotemux.local_stock_finance import FORMAL_FINANCE_DAY, read_stock_finance
 from quotemux.local_store import get_local_stock_catalog, get_local_stock_hl_signal, get_local_stock_intraday_quotes, get_local_stock_name_history, get_local_trading_calendar
 from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query, filter_provider_steps
 from quotemux.reports import ContractReport
@@ -39,9 +41,10 @@ from quotemux.stock_reference_authority import (
     record_rejected_stock_authority_input,
 )
 from quotemux.store import load_store_result, store_result
-from quotemux.store.postgres import get_postgres_cache_store
+from quotemux.store.cache_db import query_dataframe as query_cache_dataframe
+from quotemux.store.postgres import CACHE_SKIP, get_postgres_cache_store
 from quotemux.settings import QuoteMuxSettings
-from quotemux.strict_read import StrictReadViolation, is_strict_public_read
+from quotemux.strict_read import StrictReadViolation, is_strict_public_read, strict_public_read_boundary
 
 
 MAX_DAILY_INDICATOR_CODES = 200
@@ -56,6 +59,29 @@ STRATEGY_WINDOW_CAPABILITY = "stocks.factors.strategy_window"
 BSE_CODE_MAPPING_CACHE_REVISION = 1
 DAILY_QUOTE_SOURCE_ORDER = ("tushare", "efinance", "mootdx", "akshare", "opentdx")
 INTRADAY_QUOTE_SOURCE_ORDER = ("opentdx", "mootdx", "efinance", "akshare", "tushare")
+_FINANCE_HISTORY_CACHE_READABLE = """
+    with required(table_name, columns) as (values
+        ('capability_cache_policy', array['capability_id', 'enabled', 'read_enabled',
+            'write_enabled', 'ttl_seconds', 'time_field', 'key_fields', 'request_scope_fields', 'coverage_mode']),
+        ('capability_cache_coverage', array['capability_id', 'scope_identity', 'time_start',
+            'time_end', 'fresh_until', 'row_count', 'source_json']),
+        ('capability_cache_rows', array['capability_id', 'time_key', 'identity_value',
+            'payload_sha256', 'payload_path', 'source_sha256', 'source_path', 'fresh_until'])
+    )
+    select count(*) = 3 and coalesce(bool_and(
+        pg_catalog.has_table_privilege(relation.oid, 'SELECT')
+        and not exists (
+            select from unnest(required.columns) column_name
+            where not exists (
+                select from pg_catalog.pg_attribute attribute
+                where attribute.attrelid = relation.oid and attribute.attname = column_name
+                  and attribute.attnum > 0 and not attribute.attisdropped
+            )
+        )), false) as readable
+    from required join pg_catalog.pg_class relation on relation.relname = required.table_name
+    where relation.relkind in ('r', 'p') and pg_catalog.pg_table_is_visible(relation.oid)
+      and pg_catalog.has_schema_privilege(relation.relnamespace, 'USAGE')
+"""
 
 
 def _catalog_item_in_scope(item: StockBasicInfo) -> bool:
@@ -1107,6 +1133,112 @@ def _single_day_indicator_request(trade_date: str, start_date: str, end_date: st
     return ""
 
 
+def _stock_finance_window(trade_date: str, start_date: str = "", end_date: str = "") -> tuple[date, date]:
+    first, last = normalize_date_range(trade_date, start_date, end_date)
+    start, end = date.fromisoformat(first), date.fromisoformat(last)
+    if start > end:
+        raise ValueError("start_date 不能晚于 end_date")
+    return start, end
+
+
+def _use_local_stock_finance(window: tuple[date, date]) -> bool:
+    return is_strict_public_read() or window[0] <= FORMAL_FINANCE_DAY <= window[1]
+
+
+def _stock_finance_history_windows(start: date, end: date) -> list[tuple[date, date]]:
+    if not start <= FORMAL_FINANCE_DAY <= end:
+        return [(start, end)]
+    windows = []
+    if start < FORMAL_FINANCE_DAY:
+        windows.append((start, FORMAL_FINANCE_DAY - timedelta(days=1)))
+    if end > FORMAL_FINANCE_DAY:
+        windows.append((FORMAL_FINANCE_DAY + timedelta(days=1), end))
+    return windows
+
+
+def _stock_finance_history_matches(
+    item: object, window: tuple[date, date], codes: frozenset[str], view: str
+) -> bool:
+    try:
+        code = scoped_stock_item_code(item)
+        raw_day = item.get("trade_date") if isinstance(item, Mapping) else item.trade_date
+        day = date.fromisoformat(format_date_value(raw_day))
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return (
+        (not codes or code in codes)
+        and window[0] <= day <= window[1]
+        and day != FORMAL_FINANCE_DAY
+        and (not view or (item.get("view") if isinstance(item, Mapping) else item.view) == view)
+    )
+
+
+def _load_stock_finance_history(
+    capability_id: str, model_type: type[object], codes: list[str],
+    window: tuple[date, date], view: str,
+) -> list:
+    first, last = (day.isoformat() for day in window)
+    requested_codes = frozenset(codes)
+
+    def matches(payload: object) -> bool:
+        return _stock_finance_history_matches(payload, window, requested_codes, view)
+
+    def load(selected: list[str]):
+        identity = {
+            "code": selected, "trade_date": first if first == last else "",
+            "start_date": first, "end_date": last,
+        }
+        if view:
+            identity["view"] = view
+        try:
+            items, receipt = load_store_result(capability_id, identity, model_type, payload_filter=matches)
+        except (TypeError, ValueError):
+            return [], None
+        return [item for item in items if matches(item)], receipt
+
+    items, receipt = load(codes)
+    # The shared cache can miss the group while one code has a complete historical receipt.
+    if len(codes) > 1 and (receipt is None or not receipt.hit and receipt.status != CACHE_SKIP):
+        present = {scoped_stock_item_code(item) for item in items}
+        for code in codes:
+            if code not in present:
+                covered, _ = load([code])
+                items.extend(covered)
+    return items
+
+
+def _read_stock_finance_with_history(
+    capability_id: str,
+    model_type: type[object],
+    codes: list[str],
+    window: tuple[date, date],
+    *,
+    view: str = "",
+) -> list:
+    kind = "money_flow" if model_type is StockMoneyFlowItem else capability_id.rsplit(".", 1)[1]
+    if kind == "money_flow":
+        view = view or "main"
+    start, end = window
+    history_windows = _stock_finance_history_windows(start, end)
+    # SDK calls crossing the protected day use the same read-only boundary as the HTTP routes.
+    with strict_public_read_boundary():
+        facts = read_stock_finance(kind, codes, start.isoformat(), end.isoformat(), view=view or "main")
+        cache_ready = query_cache_dataframe(_FINANCE_HISTORY_CACHE_READABLE) if history_windows else None
+        if cache_ready is None or cache_ready.empty or not bool(cache_ready.iloc[0]["readable"]):
+            return facts
+        result = {(item.code, item.trade_date): item for item in facts}
+        for history_window in history_windows:
+            for item in _load_stock_finance_history(capability_id, model_type, codes, history_window, view):
+                code, day = scoped_stock_item_code(item), format_date_value(item.trade_date)
+                local = result.get((code, day))
+                updates = {"code": code, "trade_date": day}
+                for field, value in item.model_dump(exclude={"code", "trade_date", "view"}).items():
+                    if value is None or not isfinite(value):
+                        updates[field] = getattr(local, field, None)
+                result[(code, day)] = item.model_copy(update=updates)
+        return [result[key] for key in sorted(result)]
+
+
 class QuoteMuxStocks:
     def __init__(self, settings: QuoteMuxSettings) -> None:
         self._settings = settings
@@ -1385,6 +1517,11 @@ class QuoteMuxStocks:
 
     def get_money_flow(self, code: str, trade_date: str, start_date: str, end_date: str, view: str) -> list[StockMoneyFlowItem]:
         code = scoped_stock_code(code) if code else ""
+        window = _stock_finance_window(trade_date, start_date, end_date)
+        if _use_local_stock_finance(window):
+            return _read_stock_finance_with_history(
+                "stocks.indicators.money_flow", StockMoneyFlowItem, [code] if code else [], window, view=view,
+            )
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date, "view": view}
         handlers = {
             "get_stock_money_flow": lambda instance: lambda missing_start, missing_end: _source_package_call(instance.package_id, "get_stock_money_flow", code, trade_date, missing_start, missing_end, view),
@@ -1410,6 +1547,14 @@ class QuoteMuxStocks:
             return []
         requested_codes = set(normalized_codes)
         actual_trade_date = format_date_value(trade_date)
+        if actual_trade_date:
+            window = _stock_finance_window(actual_trade_date)
+            if _use_local_stock_finance(window):
+                return _read_stock_finance_with_history(
+                    "stocks.indicators.money_flow.batch", StockMoneyFlowItem, normalized_codes, window, view=view,
+                )
+        elif is_strict_public_read():
+            raise ValueError("trade_date 不能为空")
 
         def build_missing_batch_requests(current_items: list[StockMoneyFlowItem]) -> list[tuple[object, ...]]:
             existing_codes = {
@@ -1442,6 +1587,11 @@ class QuoteMuxStocks:
         actual_trade_date = format_date_value(trade_date)
         if actual_trade_date == "":
             raise ValueError("trade_date 不能为空")
+        window = _stock_finance_window(actual_trade_date)
+        if _use_local_stock_finance(window):
+            return _read_stock_finance_with_history(
+                "stocks.indicators.money_flow.snapshot", StockMoneyFlowItem, [], window, view=view,
+            )
         handlers = {
             "get_stock_money_flow_snapshot": lambda instance: lambda: _source_package_call(
                 instance.package_id,
@@ -1966,6 +2116,9 @@ class QuoteMuxStocks:
 
     def _get_daily_indicator(self, capability_id: str, model_type: type[object], source_method_name: str, code: str, codes: str, trade_date: str, start_date: str, end_date: str) -> list[object]:
         actual_codes, actual_trade_date, actual_start, actual_end = self._resolve_indicator_request(code, codes, trade_date, start_date, end_date)
+        window = _stock_finance_window(actual_trade_date, actual_start, actual_end)
+        if _use_local_stock_finance(window):
+            return _read_stock_finance_with_history(capability_id, model_type, actual_codes, window)
         store_identity = {"code": ",".join(actual_codes), "trade_date": actual_trade_date, "start_date": actual_start, "end_date": actual_end}
         handlers = {
             source_method_name: lambda instance: lambda: _source_package_call(
@@ -2016,6 +2169,11 @@ class QuoteMuxStocks:
 
     def get_premarket(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[StockPremarketItem]:
         code = scoped_stock_code(code) if code else ""
+        window = _stock_finance_window(trade_date, start_date, end_date)
+        if _use_local_stock_finance(window):
+            return _read_stock_finance_with_history(
+                "stocks.indicators.premarket", StockPremarketItem, [code] if code else [], window,
+            )
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_premarket": lambda instance: lambda: _source_package_call(instance.package_id, "get_premarket", code, trade_date, start_date, end_date),
