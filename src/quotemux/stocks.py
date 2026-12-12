@@ -26,6 +26,7 @@ from quotemux.local_store import get_local_stock_catalog, get_local_stock_hl_sig
 from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query, filter_provider_steps
 from quotemux.reports import ContractReport
 from quotemux.requests.stocks import StockDailyLocalWindowRequest, StockDailySnapshotRequest, StockQuotesRequest
+from quotemux.source_packages.installed_derived_core import load_installed_derived_core_handler
 from quotemux.provider_timeout.runtime import run_provider_request
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.stock_reference_authority import (
@@ -40,6 +41,7 @@ from quotemux.stock_reference_authority import (
 from quotemux.store import load_store_result, store_result
 from quotemux.store.postgres import get_postgres_cache_store
 from quotemux.settings import QuoteMuxSettings
+from quotemux.strict_read import StrictReadViolation, is_strict_public_read
 
 
 MAX_DAILY_INDICATOR_CODES = 200
@@ -50,6 +52,7 @@ FINANCIAL_SOURCE_PAGE_SIZE = 500
 HL_SIGNAL_RECENT_WINDOW_DAYS = 20
 LIMIT_PRICE_TOLERANCE = 0.001
 LIMIT_ORDER_AMOUNT_CAPABILITY = "stocks.signals.limit_order_amount"
+STRATEGY_WINDOW_CAPABILITY = "stocks.factors.strategy_window"
 BSE_CODE_MAPPING_CACHE_REVISION = 1
 DAILY_QUOTE_SOURCE_ORDER = ("tushare", "efinance", "mootdx", "akshare", "opentdx")
 INTRADAY_QUOTE_SOURCE_ORDER = ("opentdx", "mootdx", "efinance", "akshare", "tushare")
@@ -1826,7 +1829,10 @@ class QuoteMuxStocks:
         )
 
     def get_strategy_factor_window(self, start_date: str, end_date: str, codes: str = "") -> list[StockStrategyFactorItem]:
-        codes = ",".join(_financial_codes(codes))
+        requested_codes = _financial_codes(codes)
+        codes = ",".join(requested_codes)
+        if is_strict_public_read():
+            return self._read_strict_strategy_factor_window(start_date, end_date, codes, requested_codes)
         handlers = {
             "get_strategy_factor_window": lambda instance: lambda: _source_package_call(
                 instance.package_id,
@@ -1837,23 +1843,59 @@ class QuoteMuxStocks:
             ),
         }
         items, report = run_fallback_chain_with_report(
-            "stocks.factors.strategy_window",
+            STRATEGY_WINDOW_CAPABILITY,
             [],
             ("code", "trade_date"),
             lambda current_items: [()] if current_items == [] else [],
             filter_provider_steps(
                 SourceInstanceExecutor(self._settings).build_steps(
-                    "stocks.factors.strategy_window", handlers, ("derived_core",)
+                    STRATEGY_WINDOW_CAPABILITY, handlers, ("derived_core",)
                 ),
-                lambda items: _scoped_financial_items(items, frozenset(_financial_codes(codes))),
+                lambda items: _scoped_financial_items(items, frozenset(requested_codes)),
             ),
             self._settings.get_contract_source_order(
-                "stocks.factors.strategy_window", ("derived_core",)
+                STRATEGY_WINDOW_CAPABILITY, ("derived_core",)
             ),
         )
         if report.total_error_count() > 0:
             raise RuntimeError("MarketHub strategy factor provider 执行失败")
         return items
+
+    def _read_strict_strategy_factor_window(
+        self, start_date: str, end_date: str, codes: str, requested_codes: list[str]
+    ) -> list[StockStrategyFactorItem]:
+        invalid_span = "start_date 和 end_date 必须是有效日期，且 start_date 不得晚于 end_date"
+        try:
+            start, end = parse_date_text(start_date), parse_date_text(end_date)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(invalid_span) from exc
+        if start is None or end is None or start > end:
+            raise ValueError(invalid_span)
+
+        try:
+            enabled = self._settings.is_published_source_enabled(
+                STRATEGY_WINDOW_CAPABILITY, "derived_core"
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            raise StrictReadViolation(
+                f"{STRATEGY_WINDOW_CAPABILITY}:published_profile_unavailable"
+            ) from exc
+        if not enabled:
+            raise StrictReadViolation(f"{STRATEGY_WINDOW_CAPABILITY}:derived_core_disabled")
+        try:
+            handler = load_installed_derived_core_handler(
+                STRATEGY_WINDOW_CAPABILITY, "get_strategy_factor_window"
+            )
+        except Exception as exc:
+            raise StrictReadViolation(
+                f"{STRATEGY_WINDOW_CAPABILITY}:derived_core_unavailable"
+            ) from exc
+        items = handler(start.isoformat(), end.isoformat(), codes)
+        if not isinstance(items, list) or any(
+            not isinstance(item, StockStrategyFactorItem) for item in items
+        ):
+            raise StrictReadViolation(f"{STRATEGY_WINDOW_CAPABILITY}:invalid_derived_core_items")
+        return _scoped_financial_items(items, frozenset(requested_codes))
 
     def get_financial_pit_period(self, report_period: str) -> list[StockFinancialPitRawItem]:
         handlers = {
