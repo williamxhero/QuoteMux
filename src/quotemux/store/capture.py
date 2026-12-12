@@ -3204,8 +3204,7 @@ class QuoteMuxCaptureJob:
         except (RuntimeError, ValueError, psycopg.Error) as exc:
             raise CaptureCheckpointError("概念成分补数回执无法复核已保存的事实") from exc
 
-    @staticmethod
-    def _verify_concept_quote_repair(run: CaptureRun, scope: dict[str, object]) -> None:
+    def _verify_concept_quote_repair(self, run: CaptureRun, scope: dict[str, object]) -> None:
         if run.status != CAPTURE_SUCCESS or not _has_terminal_checkpoint_result(run):
             raise CaptureCheckpointError("概念日线补数缺少已完成的持久终态")
         snapshot = _fact_repair_snapshot(
@@ -3228,6 +3227,21 @@ class QuoteMuxCaptureJob:
         except (RuntimeError, ValueError, psycopg.Error) as exc:
             raise CaptureCheckpointError("概念日线补数回执无法复核已保存的事实") from exc
         _require_concept_quote_repair_keys(keys, scope, tuple(raw_excluded))
+        if raw_excluded:
+            self._recheck_concept_quote_repair_exclusions(raw_excluded, scope)
+
+    def _recheck_concept_quote_repair_exclusions(
+        self, excluded: list[str], scope: dict[str, object],
+    ) -> None:
+        _, start, end = _concept_value_capture_request(scope)
+        try:
+            report, _ = self._runtime.concepts.scoped_daily_quote_report(
+                excluded, start, end, for_repair=True,
+            )
+        except (RuntimeError, ValueError, psycopg.Error) as exc:
+            raise CaptureCheckpointError("概念日线补数回执无法复核范围排除项") from exc
+        if report.excluded_concept_ids != tuple(excluded):
+            raise CaptureCheckpointError("概念日线补数回执的范围排除项已变化")
 
     def finalize_catalog_repair_publication(self, run_id: int, publication: dict[str, object]) -> dict[str, object]:
         run = self._runs.finalize_catalog_repair_publication(run_id, publication)
