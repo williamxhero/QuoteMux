@@ -9,6 +9,10 @@ from quotemux.index_scope import is_bse_market
 from quotemux.infra.common import format_date_value, parse_date_text
 from quotemux.runtime_core.executor import ProviderStep, SourceInstanceExecutor, run_fallback_chain_with_report
 from quotemux.common import ensure_limit
+from quotemux.connect_scope import (
+    CONNECT_HANDLERS, CONNECT_TOP10, CONNECT_TOP10_LOOKBACK_DAYS,
+    connect_request_identity, connect_source_handler, connect_top10_payloads,
+)
 from quotemux.fact_ref_writes import get_fact_ref_writer
 from quotemux.local_store import get_local_trading_calendar
 from quotemux.market_capital_flow import (
@@ -121,10 +125,6 @@ def _sum_optional_values(first: float | None, second: float | None) -> float | N
 def _dedupe_connect_flow_items(items: list[ConnectCapitalFlowItem]) -> list[ConnectCapitalFlowItem]:
     keyed_items = {(format_date_value(item.trade_date), item.market): item.model_copy(update={"trade_date": format_date_value(item.trade_date)}) for item in items}
     return [keyed_items[key] for key in sorted(keyed_items)]
-
-
-def _connect_active_top10_needs_refresh(items: list[ConnectActiveTop10Item]) -> bool:
-    return any(item.market.startswith("northbound") and item.net_amount is None for item in items)
 
 
 def _connect_flow_source_order(settings: QuoteMuxSettings) -> tuple[str, ...]:
@@ -364,25 +364,45 @@ class QuoteMuxMarkets:
         )
 
     def get_connect_active_top10(self, trade_date: str, start_date: str, end_date: str, market_type: str, limit: int) -> list[ConnectActiveTop10Item]:
-        store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date, "market_type": market_type, "limit": limit}
-        handlers = {
-            "get_connect_active_top10": lambda instance: lambda: _source_package_call(instance.package_id, "get_connect_active_top10", trade_date, start_date, end_date, market_type, ensure_limit(limit)),
-        }
-        items = self._store_list(
-            "markets.connect.active_top10",
-            store_identity,
-            ConnectActiveTop10Item,
-            ("market", "trade_date", "code", "rank"),
-            ("trade_date", "market", "rank", "code"),
-            lambda: self._source_list("markets.connect.active_top10", handlers, ("tushare",), ("market", "trade_date", "code", "rank")),
+        items, _ = self.get_connect_active_top10_with_report(trade_date, start_date, end_date, market_type, limit)
+        return items
+
+    def get_connect_active_top10_with_report(
+        self, trade_date: str, start_date: str, end_date: str, market_type: str, limit: int, *, refresh: bool = False,
+    ) -> tuple[list[ConnectActiveTop10Item], ContractReport]:
+        request = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date, "market_type": market_type, "limit": limit}
+        identity = connect_request_identity(CONNECT_TOP10, request)
+        if not refresh:
+            items, read = load_store_result(CONNECT_TOP10, identity, ConnectActiveTop10Item)
+            if read.hit:
+                return items, ContractReport.empty(CONNECT_TOP10).with_store_stats(hit=True)
+        reject_in_strict_public_read(f"connect_sample_missing:{CONNECT_TOP10}")
+        if not any((trade_date, start_date, end_date)):
+            last = datetime.fromisoformat(str(identity["end_date"]))
+            identity = {**identity, "start_date": (last.date() - timedelta(days=CONNECT_TOP10_LOOKBACK_DAYS)).isoformat()}
+            if not refresh:
+                items, read = load_store_result(CONNECT_TOP10, identity, ConnectActiveTop10Item)
+                if read.hit:
+                    return items, ContractReport.empty(CONNECT_TOP10).with_store_stats(hit=True)
+
+        def observe(package: str) -> list[ConnectActiveTop10Item]:
+            handler = connect_source_handler(get_default_source_package_registry(), package, CONNECT_TOP10)
+            if handler is None:
+                return []
+            raw = handler("", identity["start_date"], identity["end_date"], identity["market_type"], identity["limit"])
+            if not isinstance(raw, (list, tuple)):
+                return []
+            return [ConnectActiveTop10Item(**item) for item in connect_top10_payloads(identity, raw)]
+
+        handlers = {CONNECT_HANDLERS[CONNECT_TOP10]: lambda instance: lambda: observe(instance.package_id)}
+        items, fallback = run_fallback_chain_with_report(
+            CONNECT_TOP10, [], ("trade_date", "market", "code"), lambda current: [()] if not current else [],
+            SourceInstanceExecutor(self._settings).build_steps(CONNECT_TOP10, handlers, ("tushare",)),
+            self._settings.get_contract_source_order(CONNECT_TOP10, ("tushare",)),
         )
-        if _connect_active_top10_needs_refresh(items) and self._settings.is_source_enabled("tushare"):
-            raw_items = _source_package_call("tushare", "get_connect_active_top10", trade_date, start_date, end_date, market_type, ensure_limit(limit))
-            if isinstance(raw_items, list):
-                refreshed_items = [item for item in raw_items if isinstance(item, ConnectActiveTop10Item)]
-                if refreshed_items != []:
-                    items = refreshed_items
-        return items[: ensure_limit(limit)]
+        report = ContractReport.from_fallback_report(CONNECT_TOP10, fallback, degraded=not items)
+        stored = store_result(CONNECT_TOP10, identity, items, report) if items else None
+        return items, report.with_store_stats(miss=True, write=stored is not None and stored.status == "write")
 
     def get_block_trades(self, trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[BlockTradeItem]:
         items, _ = self.get_block_trades_with_report(trade_date, start_date, end_date, code, limit)

@@ -21,6 +21,10 @@ from quotemux.infra.db.market_reads import load_stock_suspension_history_frame
 from quotemux.runtime_core.executor import ProviderStep, SourceInstanceExecutor, run_fallback_chain_with_report
 from quotemux.infra.tushare.helpers import normalize_date_range
 from quotemux.common import MARKET_DAILY_SNAPSHOT_LIMIT, build_missing_expected_date_ranges, ensure_limit, expected_intraday_trade_times, has_enough_stock_quote_rows, missing_expected_keys, sort_items, trim_items_per_key
+from quotemux.connect_scope import (
+    CONNECT_HANDLERS, CONNECT_TARGETS, connect_request_identity, connect_source_handler,
+    connect_target_payloads, observed_target_identity,
+)
 from quotemux.fact_ref_writes import get_fact_ref_writer
 from quotemux.local_daily import get_local_stock_adj_factors, get_stock_codes_missing_adj_factors, get_stock_daily_local_window as get_local_stock_daily_local_window, get_stock_daily_snapshot_full as get_local_stock_daily_snapshot_full, get_stock_quotes as get_local_stock_quotes
 from quotemux.local_stock_finance import FORMAL_FINANCE_DAY, read_stock_finance
@@ -45,7 +49,7 @@ from quotemux.store import load_store_result, store_result
 from quotemux.store.cache_db import query_dataframe as query_cache_dataframe
 from quotemux.store.postgres import CACHE_SKIP, get_postgres_cache_store
 from quotemux.settings import QuoteMuxSettings
-from quotemux.strict_read import StrictReadViolation, is_strict_public_read, strict_public_read_boundary
+from quotemux.strict_read import StrictReadViolation, is_strict_public_read, reject_in_strict_public_read, strict_public_read_boundary
 
 
 MAX_DAILY_INDICATOR_CODES = 200
@@ -2686,18 +2690,41 @@ class QuoteMuxStocks:
         return sorted(items, key=lambda item: (item.effective_date, item.old_code, item.new_code)) if read.hit else []
 
     def get_hk_connect_targets(self, direction: str, status: str, effective_date: str) -> list[HKConnectTargetItem]:
-        store_identity = {"direction": direction, "status": status, "effective_date": effective_date}
-        handlers = {
-            "get_hk_connect_targets": lambda instance: lambda: _source_package_call(instance.package_id, "get_hk_connect_targets", direction, status, effective_date),
-        }
-        return self._store_list(
-            "stocks.reference.hk_connect_targets",
-            store_identity,
-            HKConnectTargetItem,
-            ("code", "direction", "effective_date"),
-            ("effective_date", "direction", "code"),
-            lambda: self._source_list("stocks.reference.hk_connect_targets", handlers, ("tushare",), ("code", "direction", "effective_date")),
+        items, _ = self.get_hk_connect_targets_with_report(direction, status, effective_date)
+        return items
+
+    def get_hk_connect_targets_with_report(
+        self, direction: str, status: str, effective_date: str, *, refresh: bool = False,
+    ) -> tuple[list[HKConnectTargetItem], ContractReport]:
+        identity = connect_request_identity(CONNECT_TARGETS, {"direction": direction, "status": status, "effective_date": effective_date})
+        if not refresh:
+            cached, read = load_store_result(CONNECT_TARGETS, identity, HKConnectTargetItem)
+            if read.hit:
+                return cached, ContractReport.empty(CONNECT_TARGETS).with_store_stats(hit=True)
+        reject_in_strict_public_read(f"connect_sample_missing:{CONNECT_TARGETS}")
+        if identity["status"] != "active":
+            return [], ContractReport.empty(CONNECT_TARGETS)
+
+        def observe(package: str) -> list[HKConnectTargetItem]:
+            handler = connect_source_handler(get_default_source_package_registry(), package, CONNECT_TARGETS)
+            if handler is None:
+                return []
+            raw = handler(identity["direction"], identity["status"], identity["effective_date"] if effective_date else "")
+            if not isinstance(raw, (list, tuple)):
+                return []
+            observed = observed_target_identity(identity, raw, recent=not effective_date)
+            return [HKConnectTargetItem(**item) for item in connect_target_payloads(observed, raw)] if observed is not None else []
+
+        handlers = {CONNECT_HANDLERS[CONNECT_TARGETS]: lambda instance: lambda: observe(instance.package_id)}
+        items, fallback = run_fallback_chain_with_report(
+            CONNECT_TARGETS, [], ("effective_date", "direction", "code"), lambda current: [()] if not current else [],
+            SourceInstanceExecutor(self._settings).build_steps(CONNECT_TARGETS, handlers, ("tushare",)),
+            self._settings.get_contract_source_order(CONNECT_TARGETS, ("tushare",)),
         )
+        report = ContractReport.from_fallback_report(CONNECT_TARGETS, fallback, degraded=not items)
+        observed = observed_target_identity(identity, items, recent=not effective_date)
+        stored = store_result(CONNECT_TARGETS, observed, items, report) if observed is not None else None
+        return items, report.with_store_stats(miss=True, write=stored is not None and stored.status == "write")
 
     def get_auctions(self, code: str, session: str, trade_date: str, start_date: str, end_date: str) -> list[AuctionItem]:
         code = scoped_stock_code(code) if code else ""
