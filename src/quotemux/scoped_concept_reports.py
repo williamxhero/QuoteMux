@@ -11,7 +11,10 @@ from typing import Literal
 
 from platform_models import BoardMoneyFlowItem, BoardQuoteItem
 
-from quotemux.source_packages.installed_derived_core import load_installed_derived_core_handler
+from quotemux.source_packages.installed_derived_core import (
+    CONCEPT_MONEY_FLOW_FINANCE_REVIEW_DAY,
+    load_installed_derived_core_handler,
+)
 from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE
 
 ConceptReportKind = Literal["quotes", "money_flow"]
@@ -200,7 +203,13 @@ def load_scoped_concept_report(
     try:
         capability, handler_name = _HANDLERS[kind]
         request = _request(concept_ids, start_date, end_date)
-        handler = load_installed_derived_core_handler(capability, handler_name)
+        require_finance_review = (
+            kind == "money_flow"
+            and request.start_date <= CONCEPT_MONEY_FLOW_FINANCE_REVIEW_DAY <= request.end_date
+        )
+        handler = load_installed_derived_core_handler(
+            capability, handler_name, require_money_flow_finance_review=require_finance_review
+        )
         raw = handler(sorted(request.ids), request.start_date, request.end_date)
         return _validated_report(raw, request, money_flow=kind == "money_flow")
     except Exception as exc:

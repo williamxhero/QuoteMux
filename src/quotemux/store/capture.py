@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import psycopg
-from platform_models import IndexCatalogItem
+from platform_models import ConceptMoneyFlowItem, IndexCatalogItem
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -61,6 +61,10 @@ from quotemux.reports import ContractReport
 from quotemux.requests.indexes import IndexMembersRequest, IndexQuotesRequest
 from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
+from quotemux.source_packages.installed_derived_core import (
+    CONCEPT_MONEY_FLOW_FINANCE_REVIEW_DAY,
+    CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION,
+)
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.index_scope import index_in_scope, index_item_in_scope, is_bse_market
 from quotemux.stock_scope import (
@@ -125,9 +129,10 @@ PROFILE_TRADING_CALENDAR_YEAR_WINDOW = "trading_calendar_year_window"
 PROFILE_CONCEPTS_RECENT_TRADING_DAYS = "concepts_recent_trading_days"
 CONCEPT_MEMBERSHIP_CAPTURE_SCOPE = "shsz-v1"
 CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES = frozenset({"concepts.members", "concepts.members.history"})
-CONCEPT_VALUE_CAPTURE_CAPABILITIES = frozenset({
-    "concepts.quotes.daily", "concepts.indicators.money_flow", "concepts.indicators.money_flow.snapshot",
+CONCEPT_MONEY_FLOW_CAPTURE_CAPABILITIES = frozenset({
+    "concepts.indicators.money_flow", "concepts.indicators.money_flow.snapshot",
 })
+CONCEPT_VALUE_CAPTURE_CAPABILITIES = CONCEPT_MONEY_FLOW_CAPTURE_CAPABILITIES | {"concepts.quotes.daily"}
 PROFILE_BOARDS_RECENT_TRADING_DAYS = "boards_recent_trading_days"
 PROFILE_CATALOG_SNAPSHOT = "catalog_snapshot"
 PROFILE_SINGLE_ENTITY_SNAPSHOT = "single_entity_snapshot"
@@ -713,6 +718,52 @@ def _require_concept_membership_run_scope(run: CaptureRun) -> None:
 def _require_concept_value_run_scope(run: CaptureRun) -> None:
     if run.detail_json.get("market_scope") != CONCEPT_VALUE_MARKET_SCOPE:
         raise CaptureCheckpointError("概念指标历史任务的范围与当前沪深请求不匹配")
+
+
+def _has_concept_money_review_revision(run: CaptureRun) -> bool:
+    revision = run.detail_json.get("finance_review_revision")
+    return type(revision) is int and revision == CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION
+
+
+def _needs_concept_money_capture_revalidation(run: CaptureRun) -> bool:
+    return (
+        run.capability_id in CONCEPT_MONEY_FLOW_CAPTURE_CAPABILITIES
+        and run.status == CAPTURE_SUCCESS
+        and (
+            run.detail_json.get("mode") != "scheduled" or not _has_concept_money_review_revision(run)
+        )
+    )
+
+
+def _concept_value_capture_dates(identity: dict[str, object]) -> tuple[str, str]:
+    day = format_date_value(identity.get("trade_date"))
+    return (
+        day or format_date_value(identity.get("start_date")),
+        day or format_date_value(identity.get("end_date")),
+    )
+
+
+def _requires_concept_money_review(capability_id: str, identity: dict[str, object]) -> bool:
+    if capability_id not in CONCEPT_MONEY_FLOW_CAPTURE_CAPABILITIES:
+        return False
+    start, end = _concept_value_capture_dates(identity)
+    return bool(start and start <= CONCEPT_MONEY_FLOW_FINANCE_REVIEW_DAY <= end)
+
+
+def _concept_value_capture_request(identity: dict[str, object]) -> tuple[list[str], str, str]:
+    if identity.get("market_scope") != CONCEPT_VALUE_MARKET_SCOPE:
+        raise CaptureCheckpointError("概念指标请求缺少沪深范围凭据")
+    start, end = _concept_value_capture_dates(identity)
+    if not start or not end or start > end:
+        raise ValueError("沪深概念指标需要有效日期")
+    if "concept_ids" in identity:
+        ids = identity["concept_ids"]
+        if not isinstance(ids, list) or any(not isinstance(item, str) for item in ids):
+            raise ValueError("沪深概念指标需要标准概念 ID 列表")
+    else:
+        concept_id = str(identity.get("concept_id") or "")
+        ids = [concept_id] if concept_id else []
+    return ids, start, end
 
 
 def _checkpoint_needs_retry(
@@ -2463,6 +2514,8 @@ def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datet
     if previous is not None and policy.capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES:
         _require_concept_membership_run_scope(previous)
     if previous is not None and policy.capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES:
+        if _needs_concept_money_capture_revalidation(previous):
+            return True
         _require_concept_value_run_scope(previous)
     return previous is None or previous.status in {CAPTURE_PARTIAL, CAPTURE_FAILED, CAPTURE_SKIPPED}
 
@@ -2868,6 +2921,8 @@ class QuoteMuxCaptureJob:
         if root_capability_id == "indexes.quotes.daily":
             # The former receipt did not verify every requested code and session.
             payload_data["write_receipt"] = "index_1d_code_day_v1"
+        if _requires_concept_money_review(root_capability_id, canonical_scope):
+            payload_data["finance_review_revision"] = CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION
         payload = json.dumps(
             payload_data,
             ensure_ascii=False,
@@ -2891,6 +2946,7 @@ class QuoteMuxCaptureJob:
         canonical_scope = _normalize_repair_scope_for_capability(root_capability_id, supplied_scope)
         if root_capability_id == "futures.quotes.back_adjusted_continuous.1m":
             canonical_scope = self._validate_back_adjusted_repair_scope(canonical_scope)
+        requires_finance_review = _requires_concept_money_review(root_capability_id, canonical_scope)
         fingerprint = self.repair_fingerprint(root_capability_id, canonical_scope, actual_dataset_version)
         planned_time = self._now_provider().replace(tzinfo=None)
         detail = {
@@ -2919,7 +2975,9 @@ class QuoteMuxCaptureJob:
             if locked_precondition is not None:
                 locked_precondition()
             existing = self._runs.latest_success_for_repair_fingerprint(root_capability_id, fingerprint)
-            if existing is not None:
+            if existing is not None and (
+                not requires_finance_review or _has_concept_money_review_revision(existing)
+            ):
                 if root_capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES:
                     _require_concept_membership_run_scope(existing)
                     if existing.detail_json.get("repair_scope") != canonical_scope:
@@ -2928,6 +2986,8 @@ class QuoteMuxCaptureJob:
                     _require_concept_value_run_scope(existing)
                     if existing.detail_json.get("repair_scope") != canonical_scope:
                         raise CaptureCheckpointError("概念指标历史补数范围与当前沪深请求不匹配")
+                if requires_finance_review:
+                    self._read_complete_scoped_concept_money_flow(root_capability_id, canonical_scope)
                 lock.release()
                 return {**self._run_to_dict(existing), "repair_reused": True}
             skipped = self._precheck_repair_skip(policy, planned_time)
@@ -2985,6 +3045,11 @@ class QuoteMuxCaptureJob:
             run_detail = {**run_detail, "market_scope": CONCEPT_MEMBERSHIP_CAPTURE_SCOPE}
         if scoped_value_capture:
             run_detail = {**run_detail, "market_scope": CONCEPT_VALUE_MARKET_SCOPE}
+        if policy.capability_id in CONCEPT_MONEY_FLOW_CAPTURE_CAPABILITIES:
+            run_detail = {
+                **run_detail,
+                "finance_review_revision": CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION,
+            }
         scheduled_official_calendar = (
             policy.capability_id == "markets.calendar.trading" and run_detail.get("mode") == "scheduled" and requests is None
         )
@@ -3031,7 +3096,9 @@ class QuoteMuxCaptureJob:
             else:
                 if scoped_value_capture and run_detail.get("mode") == "scheduled":
                     previous_value = self._runs.latest_for_planned_time(policy.capability_id, actual_planned_time)
-                    if previous_value is not None:
+                    if previous_value is not None and not _needs_concept_money_capture_revalidation(
+                        previous_value
+                    ):
                         _require_concept_value_run_scope(previous_value)
                         if previous_value.status == CAPTURE_SUCCESS:
                             if previous_value.detail_json.get("mode") != "scheduled" or not _has_terminal_checkpoint_result(previous_value):
@@ -3564,32 +3631,13 @@ class QuoteMuxCaptureJob:
             )
 
             identity = request.request_identity
-            if identity.get("market_scope") != CONCEPT_VALUE_MARKET_SCOPE:
-                raise CaptureCheckpointError("概念指标请求缺少沪深范围凭据")
-            day = format_date_value(identity.get("trade_date"))
-            start = day or format_date_value(identity.get("start_date"))
-            end = day or format_date_value(identity.get("end_date"))
-            if not start or not end or start > end:
-                raise ValueError("沪深概念指标需要有效日期")
-            ids = identity.get("concept_ids")
-            if "concept_ids" in identity and (
-                not isinstance(ids, list) or any(not isinstance(item, str) for item in ids)
-            ):
-                raise ValueError("沪深概念指标需要标准概念 ID 列表")
-            if not isinstance(ids, list):
-                concept_id = str(identity.get("concept_id") or "")
-                ids = [concept_id] if concept_id else []
             if request.capability_id == "concepts.quotes.daily":
+                ids, start, end = _concept_value_capture_request(identity)
                 report, items = self._runtime.concepts.scoped_daily_quote_report(ids, start, end)
                 require_complete_concept_report(report)
                 written = store_scoped_concept_quotes(items)
             else:
-                if identity.get("scope", "concept") != "concept":
-                    raise ValueError("沪深概念资金流只支持 concept")
-                report, items = self._runtime.concepts.scoped_money_flow_report(
-                    ids, start, end, capability=request.capability_id
-                )
-                require_complete_concept_report(report)
+                items = self._read_complete_scoped_concept_money_flow(request.capability_id, identity)
                 written = store_scoped_concept_money_flow(items)
             return items, _CaptureRuntimeReport(request.capability_id, written)
         if request.capability_id == "boards.quotes.daily":
@@ -3772,6 +3820,20 @@ class QuoteMuxCaptureJob:
             return self._create_finished_run(policy, planned_time, CAPTURE_SKIPPED, 0, 0, "", {"reason": "empty_batch_size"})
         return None
 
+    def _read_complete_scoped_concept_money_flow(
+        self, capability_id: str, identity: dict[str, object]
+    ) -> list[ConceptMoneyFlowItem]:
+        from quotemux.concept_runtime import require_complete_concept_report
+
+        ids, start, end = _concept_value_capture_request(identity)
+        if identity.get("scope", "concept") != "concept":
+            raise ValueError("沪深概念资金流只支持 concept")
+        report, items = self._runtime.concepts.scoped_money_flow_report(
+            ids, start, end, capability=capability_id
+        )
+        require_complete_concept_report(report)
+        return items
+
     def _has_executable_repair_path(self, capability_id: str) -> bool:
         if capability_id == "futures.quotes.back_adjusted_continuous.1m":
             return self._back_adjusted_repair_evidence is not None and self._dataset_version_guard is not None
@@ -3810,6 +3872,12 @@ class QuoteMuxCaptureJob:
         error_message: str,
         detail_json: dict[str, object],
     ) -> CaptureRun:
+        if policy.capability_id in CONCEPT_MONEY_FLOW_CAPTURE_CAPABILITIES:
+            detail_json = {
+                **detail_json,
+                "market_scope": CONCEPT_VALUE_MARKET_SCOPE,
+                "finance_review_revision": CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION,
+            }
         run = self._runs.create(policy.capability_id, status, planned_time, detail_json)
         self._runs.finish(run.id, status, row_count, coverage_count, error_message, detail_json)
         return self._merge_finished_run(run, status, row_count, coverage_count, error_message, detail_json)

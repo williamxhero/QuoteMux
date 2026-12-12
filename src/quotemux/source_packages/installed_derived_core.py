@@ -14,9 +14,12 @@ from pathlib import Path
 from quotemux.source_packages.manifest import SourcePackageManifest
 
 _STRATEGY_CAPABILITY = "stocks.factors.strategy_window"
+_CONCEPT_MONEY_FLOW_CAPABILITY = "concepts.indicators.money_flow"
+CONCEPT_MONEY_FLOW_FINANCE_REVIEW_DAY = "2026-11-19"
+CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION = 1
 _HOST_MODULES = {
     ("concepts.quotes.daily", "get_shsz_concept_daily_report"): "concept_reports",
-    ("concepts.indicators.money_flow", "get_shsz_concept_money_flow_report"): "concept_reports",
+    (_CONCEPT_MONEY_FLOW_CAPABILITY, "get_shsz_concept_money_flow_report"): "concept_reports",
     (_STRATEGY_CAPABILITY, "get_strategy_factor_window"): "source",
 }
 _DERIVED_PACKAGE = "quotemux_packages.derived_core"
@@ -36,8 +39,17 @@ def _installed_wheel_file(package: Distribution, relative_path: str) -> tuple[Pa
     return path, content
 
 
+def _verify_installed_module(
+    package: Distribution, module_name: str, relative_path: str
+) -> None:
+    path, _ = _installed_wheel_file(package, relative_path)
+    spec = find_spec(module_name)
+    if spec is None or spec.origin is None or Path(spec.origin).resolve() != path:
+        raise ValueError("local derived handler module is shadowed or missing")
+
+
 def load_installed_derived_core_handler(
-    capability: str, handler_name: str
+    capability: str, handler_name: str, *, require_money_flow_finance_review: bool = False
 ) -> Callable[..., object]:
     # Only these local handlers run in the caller's strict context. Do not go
     # through the package registry, worker provisioning or provider fallback.
@@ -62,18 +74,30 @@ def load_installed_derived_core_handler(
     for module_name, relative_path in (
         ("quotemux_packages", "quotemux_packages/__init__.py"),
         (_DERIVED_PACKAGE, f"{_DERIVED_PATH}/__init__.py"),
-        (handler_module, f"{_DERIVED_PATH}/{leaf}.py"),
     ):
-        path, _ = _installed_wheel_file(package, relative_path)
-        spec = find_spec(module_name)
-        if spec is None or spec.origin is None or Path(spec.origin).resolve() != path:
-            raise ValueError("local derived handler module is shadowed or missing")
-        module = import_module(module_name)
+        _verify_installed_module(package, module_name, relative_path)
+        import_module(module_name)
+
+    if capability == _CONCEPT_MONEY_FLOW_CAPABILITY:
+        # Authenticate the proof helper before the report module can import it.
+        _verify_installed_module(
+            package, f"{_DERIVED_PACKAGE}.source", f"{_DERIVED_PATH}/source.py"
+        )
+    _verify_installed_module(package, handler_module, f"{_DERIVED_PATH}/{leaf}.py")
+    module = import_module(handler_module)
 
     if capability == _STRATEGY_CAPABILITY:
         revision = getattr(module, "STRATEGY_WINDOW_FINANCE_REVIEW_REVISION", None)
         if type(revision) is not int or revision != 1:
             raise ValueError("local strategy handler does not implement finance review revision 1")
+    elif capability == _CONCEPT_MONEY_FLOW_CAPABILITY:
+        revision = getattr(module, "CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION", None)
+        if require_money_flow_finance_review and (
+            type(revision) is not int or revision != CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION
+        ):
+            raise ValueError(
+                "local concept money flow does not implement finance review revision 1"
+            )
 
     handler = getattr(module, handler_name)
     if not callable(handler) or getattr(handler, "__module__", None) != handler_module:
