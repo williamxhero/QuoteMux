@@ -5,8 +5,8 @@ from __future__ import annotations
 import re
 
 
-_BSE_MARKETS = {"BJ", "BSE", "BJSE", "XBEI", "BEIJING", "北交所", "北京证券交易所"}
-_BSE_SYMBOL = re.compile(r"(?:BJSE|BSE|BJ|XBEI)[.:_-]?[0-9]{6}|[0-9]{6}[.:_-]?(?:BJSE|BSE|BJ|XBEI)")
+_BSE_MARKETS = {"BJ", "BSE", "BJSE", "XBEI", "XBSE", "BEIJING", "北交所", "北京证券交易所"}
+_BSE_SYMBOL = re.compile(r"(?:BJSE|BSE|BJ|XBEI|XBSE)[.:_-]?[0-9]{6}|[0-9]{6}[.:_-]?(?:BJSE|BSE|BJ|XBEI|XBSE)")
 _BSE_INDEX = re.compile(r"(?<![0-9])899[0-9]{3}(?![0-9])")
 
 

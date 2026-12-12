@@ -265,6 +265,18 @@ def concept_capture_market_allowed(
     ).empty
 
 
+def concept_member_source_scope_allowed(concept_id: str) -> bool:
+    """A dated approved source can provide the first observation for an existing alias group."""
+    frame = query_dataframe(
+        f"""
+        select 1 from derived.concept_alias_groups g
+        where g.concept_id = %s and {_concept_catalog_market_condition('g.concept_id')}
+        """,
+        (concept_id,),
+    )
+    return not frame.empty
+
+
 def load_dated_concept_stock_codes(codes: list[str], trade_date: str) -> set[str]:
     """Bind bare codes from an exact-date source to a single authoritative venue."""
     if not codes:
