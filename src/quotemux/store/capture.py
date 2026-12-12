@@ -83,6 +83,7 @@ from quotemux.source_packages.installed_derived_core import (
 )
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.index_scope import index_in_scope, index_item_in_scope, is_bse_market
+from quotemux.stock_reference_authority import LEGACY_CATALOG_REFRESH_PAUSED
 from quotemux.stock_scope import (
     CONCEPT_VALUE_MARKET_SCOPE,
     STOCK_FINANCIAL_MARKET_SCOPE,
@@ -466,6 +467,10 @@ _CAPTURE_SCHEMA_READY = False
 _CAPTURE_SCHEMA_LOCK = Lock()
 
 _ARCHIVED_MAPPING = "stocks.reference.bse_code_mappings"
+_PAUSED_CAPTURE_REASONS = {
+    _ARCHIVED_MAPPING: "北交所代码映射仅供历史查阅",
+    "stocks.catalog": LEGACY_CATALOG_REFRESH_PAUSED,
+}
 
 _LEGACY_CAPTURE_ENABLED_OVERRIDES = {
     # This was enabled before the batch endpoint became the scheduled default.
@@ -613,7 +618,7 @@ def _time_from_value(value: object) -> time:
 def _policy_from_row(row: dict[str, object]) -> CapturePolicy:
     return CapturePolicy(
         capability_id=str(row["capability_id"]),
-        enabled=bool(row["enabled"]) and row["capability_id"] != _ARCHIVED_MAPPING,
+        enabled=bool(row["enabled"]) and str(row["capability_id"]) not in _PAUSED_CAPTURE_REASONS,
         cadence=str(row["cadence"]),
         run_time=_time_from_value(row["run_time"]),
         timezone=str(row["timezone"]),
@@ -658,8 +663,9 @@ def _serialize_value(value: object) -> object:
 
 def _validate_capture_scope(capability_id: str, identity: dict[str, object]) -> None:
     """Check the original identity before normalization or a successful repair lookup."""
-    if capability_id == _ARCHIVED_MAPPING:
-        raise CaptureCheckpointError("北交所代码映射仅供历史查阅")
+    paused_reason = _PAUSED_CAPTURE_REASONS.get(capability_id)
+    if paused_reason is not None:
+        raise CaptureCheckpointError(paused_reason)
     if not capability_id.startswith(("stocks.", "indexes.", "markets.calendar.")) and capability_id not in {
         "markets.events.news", "markets.trading.open_auctions", "markets.events.block_trades",
         "markets.participants.dragon_tiger", "markets.participants.dragon_tiger.institutions",
@@ -942,6 +948,8 @@ def _requests_from_manifest(
 def _validate_capture_policy(policy: CapturePolicy) -> None:
     if policy.enabled and policy.capability_id == _ARCHIVED_MAPPING:
         raise ValueError("北交所代码映射已暂停采集")
+    if policy.enabled and policy.capability_id == "stocks.catalog":
+        raise ValueError(LEGACY_CATALOG_REFRESH_PAUSED)
     if policy.cadence not in VALID_CADENCES:
         raise ValueError(f"未知 capture 周期: {policy.cadence}")
     if policy.timezone == "":
@@ -2542,7 +2550,7 @@ def _news_event_requests(policy: CapturePolicy, capability_id: str, now: datetim
 
 
 def build_capture_requests(policy: CapturePolicy, now: datetime) -> tuple[CaptureRequest, ...]:
-    if policy.capability_id == _ARCHIVED_MAPPING:
+    if policy.capability_id in _PAUSED_CAPTURE_REASONS:
         return ()
     if policy.capability_id == "futures.quotes.main_continuous.1m":
         return (CaptureRequest(policy.capability_id, {"overlap_days": max(1, policy.window_count)}),)
@@ -2638,7 +2646,7 @@ def _scheduled_time(policy: CapturePolicy, now: datetime) -> datetime | None:
 
 
 def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datetime) -> bool:
-    if not policy.enabled or policy.capability_id == _ARCHIVED_MAPPING:
+    if not policy.enabled or policy.capability_id in _PAUSED_CAPTURE_REASONS:
         return False
     planned_time = _scheduled_time(policy, now)
     if planned_time is None:
@@ -2882,7 +2890,7 @@ class QuoteMuxCaptureJob:
         runs: list[dict[str, object]] = []
         due_policies: list[tuple[CapturePolicy, datetime]] = []
         for policy in self._policies.list():
-            if policy.capability_id == _ARCHIVED_MAPPING:
+            if policy.capability_id in _PAUSED_CAPTURE_REASONS:
                 continue
             planned_time = _scheduled_time(policy, now)
             try:
@@ -4250,7 +4258,7 @@ class QuoteMuxCaptureJob:
     def _policy_to_dict(self, policy: CapturePolicy) -> dict[str, object]:
         return {
             "capability_id": policy.capability_id,
-            "enabled": policy.enabled and policy.capability_id != _ARCHIVED_MAPPING,
+            "enabled": policy.enabled and policy.capability_id not in _PAUSED_CAPTURE_REASONS,
             "cadence": policy.cadence,
             "run_time": policy.run_time.strftime("%H:%M:%S"),
             "timezone": policy.timezone,
