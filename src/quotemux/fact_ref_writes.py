@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+from datetime import date
 from itertools import chain
 from math import isfinite
 
@@ -9,7 +10,8 @@ from pydantic import BaseModel
 
 from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptMoneyFlowItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
-from quotemux.index_scope import index_item_in_scope, is_bse_market
+from quotemux.concepts import is_concept_id
+from quotemux.index_scope import index_item_in_scope, is_bse_market, member_in_scope
 from quotemux.stock_scope import dated_concept_stock_condition, scoped_stock_code, scoped_stock_item_code, stock_in_scope, stock_market_condition
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, stock_market_name
 from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
@@ -17,6 +19,9 @@ from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 from quotemux.infra.provider_runtime.core import call_provider_api_once
 from quotemux.stock_reference_authority import ensure_stock_reference_authority_schema
 from quotemux.strict_read import reject_in_strict_public_read
+
+
+CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION = "concept_member_observation_v1"
 
 
 KNOWN_INDEX_CATALOG: dict[str, IndexCatalogItem] = {
@@ -1145,6 +1150,188 @@ def write_concept_member_observations(items: Sequence[ConceptMemberItem]) -> lis
         valid_params,
     )
     return [item for _, item in accepted] if wrote else []
+
+
+_CONCEPT_MEMBER_REPAIR_ELIGIBLE_SQL = f"""
+    with incoming as (
+        select %s::text as concept_id, %s::date as valid_from, incoming.*
+        from unnest(%s::text[], %s::text[], %s::double precision[])
+          as incoming(stock_market, stock_code, weight)
+    ), eligible as (
+        select incoming.*
+        from incoming
+        where exists (
+            select 1 from ref.stock stock_ref
+            where stock_ref.market = incoming.stock_market
+              and stock_ref.code = incoming.stock_code
+              and {dated_concept_stock_condition('stock_ref', 'incoming.valid_from')}
+        )
+          and exists (
+              select 1 from fact.stock_daily_1d daily_rows
+              where daily_rows.market = incoming.stock_market
+                and daily_rows.code = incoming.stock_code
+                and daily_rows.trade_date = incoming.valid_from
+          )
+    )
+"""
+
+
+def _validate_concept_member_repair_scope(concept_id: str, trade_date: str) -> None:
+    if not is_concept_id(concept_id) or concept_id != concept_id.strip():
+        raise ValueError(f"invalid concept member repair concept: {concept_id}")
+    if date.fromisoformat(trade_date).isoformat() != trade_date:
+        raise ValueError(f"invalid concept member repair day: {trade_date}")
+
+
+def _concept_member_repair_weight(value: object) -> float | None:
+    if value is None:
+        return None
+    if type(value) not in (int, float) or not isfinite(value):
+        raise ValueError("concept member repair weight must be finite or null")
+    return float(value)
+
+
+def _require_persisted_concept_member_repair(
+    cursor: Cursor,
+    params: tuple[object, ...],
+    expected: Sequence[tuple[str, str, float | None]],
+    *,
+    lock_rows: bool = False,
+) -> None:
+    # The source observation owns its start date. An inclusive lifecycle end
+    # and a stored weight absent from the source are both compatible.
+    lock_clause = "for share of membership" if lock_rows else ""
+    cursor.execute(
+        _CONCEPT_MEMBER_REPAIR_ELIGIBLE_SQL + f"""
+        select membership.stock_market, membership.stock_code
+        from eligible
+        join ref.concept_stock_membership membership
+          on membership.concept_id = eligible.concept_id
+         and membership.stock_market = eligible.stock_market
+         and membership.stock_code = eligible.stock_code
+         and membership.valid_from = eligible.valid_from
+        where (membership.valid_to is null or membership.valid_to >= eligible.valid_from)
+          and (eligible.weight is null or membership.weight is not distinct from eligible.weight)
+        order by membership.stock_market, membership.stock_code
+        {lock_clause}
+        """,
+        params,
+    )
+    found = {(row["stock_market"], row["stock_code"]) for row in cursor.fetchall()}
+    missing = [(market, code) for market, code, _ in expected if (market, code) not in found]
+    if missing:
+        market, code = missing[0]
+        raise RuntimeError(
+            f"persisted concept member repair could not verify {len(missing)} of {len(expected)} "
+            f"observations for {params[0]} on {params[1]}, including {market}.{code}"
+        )
+
+
+def write_verified_concept_member_observations(
+    items: Sequence[ConceptMemberItem], concept_id: str, trade_date: str
+) -> tuple[list[ConceptMemberItem], dict[str, object]]:
+    """Commit an exact scoped observation batch and return its persisted coverage."""
+    reject_in_strict_public_read("sql_write:verified_concept_member_observations")
+    _validate_concept_member_repair_scope(concept_id, trade_date)
+    unique: dict[tuple[str, str], tuple[ConceptMemberItem, float | None]] = {}
+    for item in items:
+        if not member_in_scope(item.code):
+            continue
+        if item.concept_id != concept_id or format_date_value(item.join_date) != trade_date:
+            raise ValueError("concept member observation is outside the repair concept and day")
+        code = scoped_stock_code(item.code)
+        identity = (_stock_market(code), code)
+        weight = _concept_member_repair_weight(item.weight)
+        existing = unique.get(identity)
+        if existing is None or existing[1] is None:
+            unique[identity] = (item, weight)
+        elif weight is not None and existing[1] != weight:
+            raise ValueError(f"conflicting concept member repair weights for {identity[0]}.{code}")
+    if not unique:
+        raise ValueError("concept member repair has no Shanghai or Shenzhen observations")
+    ordered = sorted(unique.items())
+    expected = [(market, code, value[1]) for (market, code), value in ordered]
+    params = (concept_id, trade_date, *(list(column) for column in zip(*expected, strict=True)))
+    if not _ensure_concept_membership_table():
+        raise RuntimeError("concept membership schema is unavailable")
+
+    connection = _acquire_connection()
+    try:
+        with connection.cursor() as cursor:
+            acquire_stock_fact_publication_lock(cursor)
+            cursor.execute(
+                _CONCEPT_MEMBER_REPAIR_ELIGIBLE_SQL + """
+                insert into ref.concept_stock_membership
+                  (concept_id, stock_market, stock_code, valid_from, weight)
+                select concept_id, stock_market, stock_code, valid_from, weight
+                from eligible
+                order by stock_market, stock_code
+                on conflict (concept_id, stock_market, stock_code, valid_from) do nothing
+                """,
+                params,
+            )
+            inserted_rows = cursor.rowcount
+            # A separate statement sees any concurrent row that won an insert conflict.
+            _require_persisted_concept_member_repair(cursor, params, expected, lock_rows=True)
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        _release_connection(connection)
+    return [value[0] for _, value in ordered], {
+        "version": CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION,
+        "row_count": len(expected),
+        "inserted_rows": inserted_rows,
+        "observations": [list(row) for row in expected],
+    }
+
+
+def verify_concept_member_repair_receipt(receipt: object, concept_id: str, trade_date: str) -> int:
+    """Recheck receipt identities against published facts without changing storage."""
+    _validate_concept_member_repair_scope(concept_id, trade_date)
+    if (
+        not isinstance(receipt, dict)
+        or set(receipt) != {"version", "row_count", "inserted_rows", "observations"}
+        or receipt["version"] != CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION
+    ):
+        raise ValueError("invalid concept member repair receipt version or fields")
+    observations = receipt["observations"]
+    row_count = receipt["row_count"]
+    inserted_rows = receipt["inserted_rows"]
+    if (
+        type(row_count) is not int or type(inserted_rows) is not int
+        or not isinstance(observations, list) or not 0 < row_count == len(observations)
+        or not 0 <= inserted_rows <= row_count
+    ):
+        raise ValueError("invalid concept member repair receipt counts")
+
+    expected: list[tuple[str, str, float | None]] = []
+    previous = ("", "")
+    for row in observations:
+        if not isinstance(row, list) or len(row) != 3:
+            raise ValueError("invalid concept member repair receipt observation")
+        market, code, weight = row
+        if (
+            market not in ("SHSE", "SZSE") or not isinstance(code, str)
+            or scoped_stock_code(code, market) != code or (market, code) <= previous
+        ):
+            raise ValueError("invalid or duplicate concept member repair receipt identity")
+        previous = (market, code)
+        expected.append((market, code, _concept_member_repair_weight(weight)))
+
+    params = (concept_id, trade_date, *(list(column) for column in zip(*expected, strict=True)))
+    connection = _acquire_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("set transaction read only")
+            _require_persisted_concept_member_repair(cursor, params, expected)
+    finally:
+        try:
+            connection.rollback()
+        finally:
+            _release_connection(connection)
+    return row_count
 
 
 def _fill_concept_stock_names(
