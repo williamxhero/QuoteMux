@@ -8,8 +8,12 @@ from collections.abc import Mapping
 _SH = {"SH", "SHSE", "SSE", "XSHG"}
 _SZ = {"SZ", "SZSE", "XSHE"}
 STOCK_FINANCIAL_MARKET_SCOPE = "SHSE,SZSE"
+BLOCK_TRADES_CAPABILITY = "markets.events.block_trades"
+BLOCK_TRADE_KEY_FIELDS = ("trade_date", "code", "buyer", "seller", "price", "volume", "amount")
+BLOCK_TRADE_CACHE_SCOPE = f"market_scope={STOCK_FINANCIAL_MARKET_SCOPE}"
 CONCEPT_VALUE_MARKET_SCOPE = "SHSE,SZSE/derived_core-daily-v1"
 STOCK_FINANCIAL_SCOPED_COVERAGE = frozenset({
+    BLOCK_TRADES_CAPABILITY,
     "stocks.catalog.archive",
     "stocks.indicators.ah_comparisons",
     "stocks.indicators.risk_flags",
@@ -66,6 +70,14 @@ def scoped_stock_item_code(item: object) -> str:
         if scoped_stock_code(ts_code) != code:
             raise ValueError(f"conflicting stock identities: {raw_code}, {ts_code}")
     return code
+
+
+def block_trade_in_scope(item: object, requested_code: str = "") -> bool:
+    try:
+        code = scoped_stock_item_code(item)
+    except ValueError:
+        return False
+    return not requested_code or code == requested_code
 
 
 def stock_market_condition(
