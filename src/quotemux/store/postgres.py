@@ -14,6 +14,10 @@ from pydantic import BaseModel
 
 from quotemux.capabilities import get_capability_config_root, get_capability_definition, is_independently_configurable_capability_id, list_capability_definitions
 from quotemux.reports import ContractReport
+from quotemux.research_rankings import (
+    RANKING_HANDLERS, RANKING_PROVIDERS, RANKING_SAMPLE_SCOPE,
+    ranking_request_bounds, ranking_request_identity, ranking_sample_payloads,
+)
 from quotemux.market_capital_flow import (
     AKSHARE_MARKET_CAPITAL_FLOW_ENDPOINT, MARKET_CAPITAL_FLOW_CAPABILITY, MARKET_CAPITAL_FLOW_HANDLER,
     MARKET_CAPITAL_FLOW_SCOPE, market_capital_flow_closed_days, market_capital_flow_observation,
@@ -892,6 +896,20 @@ class CacheCoverageRepository:
         )
         return self._from_frame(frame)
 
+    def find_ranking_samples(self, capability_id: str, start: datetime, end: datetime) -> tuple[CacheCoverage, ...]:
+        if not _ensure_schema():
+            return ()
+        frame = query_dataframe(
+            """
+            select scope_identity, time_start, time_end, fresh_until, row_count, source_json
+            from capability_cache_coverage
+            where capability_id = %s and time_start = %s and time_end = %s and scope_identity like %s escape '\\'
+            order by updated_at desc, id desc
+            """,
+            (capability_id, start, end, _sql_like_descendant_prefix(RANKING_SAMPLE_SCOPE)),
+        )
+        return self._from_frame(frame)
+
     def find_scoped_market_event_overlaps(self, capability_id: str, scope: CacheScope) -> tuple[CacheCoverage, ...]:
         if not _ensure_schema():
             return ()
@@ -1543,6 +1561,47 @@ def _market_capital_flow_rowset_prefix(digest: str) -> str:
     return f"{MARKET_CAPITAL_FLOW_SCOPE}|rowset={digest}"
 
 
+def _ranking_sample_provider(capability_id: str, source: dict[str, object]) -> str:
+    report = source.get("report")
+    if not isinstance(report, dict) or report.get("capability_id") != capability_id:
+        return ""
+    instances = report.get("source_instance_reports")
+    hits = report.get("source_hit_counts")
+    if not isinstance(instances, list) or not isinstance(hits, dict):
+        return ""
+    providers = {
+        package for package in RANKING_PROVIDERS[capability_id]
+        if type(hits.get(package)) is int and hits[package] > 0
+        and any(isinstance(instance, dict) and instance.get("package_id") == package
+                and instance.get("handler") == RANKING_HANDLERS[capability_id]
+                and type(instance.get("success_count")) is int and instance["success_count"] > 0 for instance in instances)
+    }
+    return next(iter(providers)) if len(providers) == 1 else ""
+
+
+def _ranking_sample_receipt(
+    capability_id: str, identity: dict[str, object], payloads: tuple[dict[str, object], ...], source: dict[str, object], provider: str,
+) -> dict[str, object]:
+    metadata = {
+        "scope": RANKING_SAMPLE_SCOPE,
+        "capability_id": capability_id,
+        "request": identity,
+        "observed_count": len(payloads),
+        "provider": provider,
+        "handler": RANKING_HANDLERS[capability_id],
+        "source_report_sha256": _trading_session_digest(source),
+    }
+    return {**metadata, "rowset_sha256": _trading_session_digest({**metadata, "items": payloads})}
+
+
+def _ranking_sample_scope(cap: int) -> str:
+    return f"{RANKING_SAMPLE_SCOPE}|limit={cap}"
+
+
+def _ranking_sample_rowset(digest: object) -> str:
+    return f"{RANKING_SAMPLE_SCOPE}|rowset={digest}"
+
+
 def _trading_session_receipt(
     code: str, day: str, payloads: Sequence[dict[str, object]], source: dict[str, object],
 ) -> dict[str, str]:
@@ -1632,7 +1691,7 @@ class UnifiedPostgresCacheStore:
         self.status = CacheStatusRepository()
 
     def read(self, capability_id: str, request_identity: dict[str, object]) -> CacheReadResult:
-        if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY and request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
+        if (capability_id == MARKET_CAPITAL_FLOW_CAPABILITY or capability_id in RANKING_HANDLERS) and request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
             return CacheReadResult(CACHE_MISS, (), "", None, None, {"reason": "market_scope_required"})
         if capability_id == TRADING_SESSIONS_CAPABILITY:
             trading_session_request_codes(request_identity)
@@ -1648,6 +1707,8 @@ class UnifiedPostgresCacheStore:
             return self._read_audited_index_members(policy, request_identity)
         if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
             return self._read_market_capital_flow(policy, request_identity)
+        if capability_id in RANKING_HANDLERS:
+            return self._read_ranking_sample(policy, request_identity)
         scopes = _request_scopes(policy, request_identity)
         now = datetime.now()
         if capability_id == TRADING_SESSIONS_CAPABILITY:
@@ -1902,6 +1963,73 @@ class UnifiedPostgresCacheStore:
         source = {key: value for key, value in source_json.items() if key != "market_capital_flow"}
         return payload if receipt == _market_capital_flow_receipt(payload, source) else None
 
+    def _read_ranking_sample(self, policy: CachePolicy, request_identity: dict[str, object]) -> CacheReadResult:
+        capability = policy.capability_id
+        identity = ranking_request_identity(capability, request_identity)
+        start, end = ranking_request_bounds(identity)
+        limit = int(identity["limit"])
+        miss = CacheReadResult(CACHE_MISS, (), RANKING_SAMPLE_SCOPE, start, end, {})
+        prefix = f"{RANKING_SAMPLE_SCOPE}|limit="
+        winner = None
+        for entry in self.coverage.find_ranking_samples(capability, start, end):
+            suffix = entry.scope_identity.removeprefix(prefix)
+            if suffix.isascii() and suffix.isdecimal():
+                try:
+                    cap = int(suffix)
+                except ValueError:
+                    continue
+                if cap >= limit and entry.scope_identity == _ranking_sample_scope(cap):
+                    winner = entry
+                    break
+        if winner is None or not _is_fresh(policy, winner.fresh_until, datetime.now()) or not 0 < winner.row_count <= cap:
+            return miss
+        source = {key: value for key, value in winner.source_json.items() if key != "research_ranking"}
+        provider = _ranking_sample_provider(capability, source)
+        receipt = winner.source_json.get("research_ranking")
+        if not provider or not isinstance(receipt, dict):
+            return miss
+        digest = receipt.get("rowset_sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            return miss
+        payloads = self.rows.read(
+            capability, start, end, _policy_ignores_ttl(policy), _ranking_sample_rowset(digest),
+            source_sha256=_trading_session_digest(winner.source_json),
+        )
+        captured_identity = {**identity, "limit": cap}
+        normalized = ranking_sample_payloads(capability, captured_identity, payloads)
+        if len(payloads) != winner.row_count or payloads != normalized:
+            return miss
+        if receipt != _ranking_sample_receipt(capability, captured_identity, payloads, source, provider):
+            return miss
+        return CacheReadResult(CACHE_HIT, payloads[:limit], winner.scope_identity, start, end, {"research_ranking": receipt})
+
+    def _write_ranking_sample(
+        self, policy: CachePolicy, request_identity: dict[str, object], items: Sequence[object], report: ContractReport,
+    ) -> CacheWriteResult:
+        capability = policy.capability_id
+        if request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
+            raise ValueError(f"{capability} 写入仅支持沪深范围")
+        identity = ranking_request_identity(capability, request_identity)
+        source = _source_json(report)
+        provider = _ranking_sample_provider(capability, source)
+        payloads = ranking_sample_payloads(capability, identity, items)
+        if not provider or not payloads:
+            return CacheWriteResult(CACHE_SKIP, 0, 0)
+        receipt = _ranking_sample_receipt(capability, identity, payloads, source, provider)
+        source_json = {**source, "research_ranking": receipt}
+        prefix = _ranking_sample_rowset(receipt["rowset_sha256"])
+        start, end = ranking_request_bounds(identity)
+        fresh_until = _fresh_until_from_ttl(datetime.now(), policy.ttl_seconds)
+        rows = [
+            (datetime.fromisoformat(str(payload["trade_date"])) if "trade_date" in payload else start,
+             f"{prefix}|position={position:018d}", payload, source_json, fresh_until)
+            for position, payload in enumerate(payloads)
+        ]
+        scope = CacheScope(_ranking_sample_scope(int(identity["limit"])), {}, start, end)
+        rows_ok = self.rows.upsert_many(capability, rows)
+        coverage_ok = rows_ok and self.coverage.upsert_many(capability, ((scope, len(rows), fresh_until, source_json),))
+        return CacheWriteResult("write" if coverage_ok else CACHE_SKIP, len(rows) if rows_ok else 0, int(coverage_ok))
+
     def _write_market_capital_flow(
         self, policy: CachePolicy, request_identity: dict[str, object], items: Sequence[object], report: ContractReport,
     ) -> CacheWriteResult:
@@ -2141,6 +2269,11 @@ class UnifiedPostgresCacheStore:
 
     def write(self, capability_id: str, request_identity: dict[str, object], items: Sequence[object], report: ContractReport) -> CacheWriteResult:
         reject_in_strict_public_read(f"cache_write:{capability_id}")
+        if capability_id in RANKING_HANDLERS:
+            policy = self.policies.get(capability_id)
+            if policy is None or not policy.write_enabled:
+                return CacheWriteResult(CACHE_SKIP, 0, 0)
+            return self._write_ranking_sample(policy, request_identity, items, report)
         if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
             policy = self.policies.get(capability_id)
             if policy is None or not policy.write_enabled:
