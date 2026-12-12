@@ -8,6 +8,7 @@ from collections.abc import Mapping
 _SH = {"SH", "SHSE", "SSE", "XSHG"}
 _SZ = {"SZ", "SZSE", "XSHE"}
 STOCK_FINANCIAL_MARKET_SCOPE = "SHSE,SZSE"
+CONCEPT_VALUE_MARKET_SCOPE = "SHSE,SZSE/derived_core-daily-v1"
 STOCK_FINANCIAL_SCOPED_COVERAGE = frozenset({
     "stocks.catalog.archive",
     "stocks.indicators.ah_comparisons",

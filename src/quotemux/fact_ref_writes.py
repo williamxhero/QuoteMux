@@ -7,7 +7,7 @@ from math import isfinite
 from psycopg import Cursor
 from pydantic import BaseModel
 
-from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
+from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptMoneyFlowItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.index_scope import index_item_in_scope, is_bse_market
 from quotemux.stock_scope import dated_concept_stock_condition, scoped_stock_code, scoped_stock_item_code, stock_in_scope, stock_market_condition
@@ -1040,6 +1040,73 @@ def _upsert_concept_catalog(items: Sequence[ConceptCatalogItem]) -> bool:
             updated_at = now()
         """,
         params,
+    )
+
+
+def write_scoped_concept_quotes(items: Sequence[ConceptQuoteItem]) -> bool:
+    """Materialize the derived daily lane without modifying provider concept facts."""
+    if not items:
+        return True
+    if not execute_sql("create schema if not exists derived"):
+        return False
+    if not execute_sql(
+        """
+        create table if not exists derived.concept_daily_shsz_1d (
+            concept_id text not null,
+            trade_date date not null,
+            volume double precision not null,
+            amount double precision not null,
+            pct_chg double precision not null,
+            observed_at timestamptz not null default clock_timestamp(),
+            primary key (concept_id, trade_date)
+        )
+        """
+    ):
+        return False
+    return execute_many(
+        """
+        insert into derived.concept_daily_shsz_1d (concept_id, trade_date, volume, amount, pct_chg)
+        values (%s, %s::date, %s, %s, %s)
+        on conflict (concept_id, trade_date) do update set
+            volume = excluded.volume,
+            amount = excluded.amount,
+            pct_chg = excluded.pct_chg,
+            observed_at = clock_timestamp()
+        """,
+        [(item.concept_id, item.trade_time, item.volume, item.amount, item.pct_chg) for item in items],
+    )
+
+
+def write_scoped_concept_money_flow(items: Sequence[ConceptMoneyFlowItem]) -> bool:
+    if not items:
+        return True
+    if not execute_sql("create schema if not exists derived"):
+        return False
+    if not execute_sql(
+        """
+        create table if not exists derived.concept_money_flow_shsz_1d (
+            concept_id text not null,
+            trade_date date not null,
+            inflow double precision not null,
+            outflow double precision not null,
+            net_inflow double precision not null,
+            observed_at timestamptz not null default clock_timestamp(),
+            primary key (concept_id, trade_date)
+        )
+        """
+    ):
+        return False
+    return execute_many(
+        """
+        insert into derived.concept_money_flow_shsz_1d (concept_id, trade_date, inflow, outflow, net_inflow)
+        values (%s, %s::date, %s, %s, %s)
+        on conflict (concept_id, trade_date) do update set
+            inflow = excluded.inflow,
+            outflow = excluded.outflow,
+            net_inflow = excluded.net_inflow,
+            observed_at = clock_timestamp()
+        """,
+        [(item.concept_id, item.trade_date, item.inflow, item.outflow, item.net_inflow) for item in items],
     )
 
 
