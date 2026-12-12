@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import time
+from pathlib import Path
 from typing import Callable
 
 from quotemux.capabilities import get_capability_config_root, is_known_capability_id
@@ -185,8 +186,14 @@ class QuoteMuxCaptureAdmin:
         scope: dict[str, object],
         dataset_version: str = "",
         locked_precondition: Callable[[], None] | None = None,
+        *,
+        member_source_bundle: str | Path | None = None,
     ) -> dict[str, object]:
         root_dataset = get_capability_config_root(dataset)
+        if member_source_bundle is not None:
+            return self._job.run_repair(
+                root_dataset, scope, dataset_version, locked_precondition, member_source_bundle=member_source_bundle,
+            )
         if locked_precondition is None:
             # Keep third-party/legacy job implementations on the original public
             # three-argument contract.

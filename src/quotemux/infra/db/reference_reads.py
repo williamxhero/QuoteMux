@@ -1,7 +1,9 @@
 ﻿from __future__ import annotations
 
 import pandas as pd
+from psycopg import Cursor
 
+from quotemux.infra.common import parse_date_text
 from quotemux.infra.db.client import query_dataframe
 from quotemux.stock_scope import concept_membership_market_condition, dated_concept_stock_condition, scoped_stock_code, stock_market_condition
 
@@ -265,17 +267,53 @@ def concept_capture_market_allowed(
     ).empty
 
 
-def load_dated_concept_stock_codes(codes: list[str], trade_date: str) -> set[str]:
+def load_active_concept_member_aliases(
+    concept_id: str, trade_date: str, *, cursor: Cursor | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Read the whole dated crawler alias set in one read-only query."""
+    day = parse_date_text(trade_date)
+    if day is None:
+        raise ValueError("概念成分别名核验缺少观察日")
+    query = f"""
+        select alias.provider_concept_type, alias.provider_concept_code,
+               coalesce(alias.start_date, '') as start_date, coalesce(alias.end_date, '') as end_date
+        from derived.concept_alias_groups g
+        join derived.concept_alias_members alias using (concept_id)
+        where g.concept_id = %s and {_concept_catalog_market_condition('g.concept_id')}
+          and alias.provider_concept_type in ('em', 'ths')
+    """
+    params = (concept_id,)
+    rows = (
+        query_dataframe(query, params).to_dict("records")
+        if cursor is None else cursor.execute(query, params).fetchall()
+    )
+    active = set()
+    for row in rows:
+        start = parse_date_text(row["start_date"].strip())
+        end = parse_date_text(row["end_date"].strip())
+        if start is not None and end is not None and start > end:
+            raise ValueError("概念成分别名有效期倒置")
+        if (start is None or start <= day) and (end is None or end >= day):
+            active.add((row["provider_concept_type"], row["provider_concept_code"]))
+    return tuple(sorted(active))
+
+
+def load_dated_concept_stock_codes(
+    codes: list[str], trade_date: str, *, exclude_bse_competitors: bool = False,
+) -> set[str]:
     """Bind bare codes from an exact-date source to a single authoritative venue."""
     if not codes:
         return set()
+    condition = dated_concept_stock_condition(
+        "stock", "target.day", exclude_bse_competitors=exclude_bse_competitors,
+    )
     frame = query_dataframe(
         f"""
         with target as (select %s::date as day)
         select stock.code
         from ref.stock stock cross join target
         where stock.code = any(%s)
-          and {dated_concept_stock_condition('stock', 'target.day')}
+          and {condition}
         """,
         (trade_date, codes),
     )
