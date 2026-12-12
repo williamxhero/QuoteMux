@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from math import isfinite
-from typing import Literal
+from typing import Literal, cast
 
 from platform_models import BoardMoneyFlowItem, BoardQuoteItem
 
@@ -44,6 +44,7 @@ class ScopedConceptReport:
     items: tuple[ConceptReportItem, ...]
     expected_keys: tuple[ConceptDayKey, ...]
     missing_keys: tuple[ConceptDayKey, ...]
+    excluded_concept_ids: tuple[str, ...] = ()
 
 
 def _iso_date(value: object) -> str:
@@ -167,9 +168,10 @@ def _item_key_and_fields(
 
 
 def _validated_report(
-    raw: object, request: _ReportRequest, *, money_flow: bool
+    raw: object, request: _ReportRequest, *, money_flow: bool, for_repair: bool = False,
 ) -> ScopedConceptReport:
-    if not isinstance(raw, Mapping) or set(raw) != _REPORT_FIELDS:
+    fields = _REPORT_FIELDS | {"excluded_concept_ids"} if for_repair else _REPORT_FIELDS
+    if not isinstance(raw, Mapping) or set(raw) != fields:
         raise ValueError("concept report fields are invalid")
     if raw["market_scope"] != STOCK_FINANCIAL_MARKET_SCOPE:
         raise ValueError("concept report scope is not Shanghai and Shenzhen")
@@ -192,16 +194,31 @@ def _validated_report(
         items[key] = item
     if set(expected).difference(missing, items):
         raise ValueError("concept report is missing an item marked complete")
+    excluded = tuple(_sequence(raw["excluded_concept_ids"])) if for_repair else ()
+    observed_ids = {concept_id for _, concept_id in expected}
+    if any(not isinstance(value, str) or value not in request.ids or value in observed_ids for value in excluded):
+        raise ValueError("concept repair exclusions disagree with requested or reported concepts")
+    if excluded != tuple(sorted(set(excluded))):
+        raise ValueError("concept repair exclusions must be ordered and unique")
     ordered_items = tuple(items[key] for key in expected if key in items)
-    return ScopedConceptReport(ordered_items, expected, missing)
+    return ScopedConceptReport(ordered_items, expected, missing, cast(tuple[str, ...], excluded))
 
 
 def load_scoped_concept_report(
-    kind: ConceptReportKind, concept_ids: Sequence[str], start_date: str, end_date: str
+    kind: ConceptReportKind,
+    concept_ids: Sequence[str],
+    start_date: str,
+    end_date: str,
+    *,
+    for_repair: bool = False,
 ) -> ScopedConceptReport:
     """Load one local concept report without falling back to board providers or cached totals."""
     try:
         capability, handler_name = _HANDLERS[kind]
+        if for_repair:
+            if kind != "quotes":
+                raise ValueError("only the daily quote report supports exact concept repairs")
+            handler_name = "get_shsz_concept_daily_repair_report"
         request = _request(concept_ids, start_date, end_date)
         require_finance_review = (
             kind == "money_flow"
@@ -211,7 +228,7 @@ def load_scoped_concept_report(
             capability, handler_name, require_money_flow_finance_review=require_finance_review
         )
         raw = handler(sorted(request.ids), request.start_date, request.end_date)
-        return _validated_report(raw, request, money_flow=kind == "money_flow")
+        return _validated_report(raw, request, money_flow=kind == "money_flow", for_repair=for_repair)
     except Exception as exc:
         raise ScopedConceptReportUnavailable(
             f"local scoped concept {kind} report is unavailable: {exc}"

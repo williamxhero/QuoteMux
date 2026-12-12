@@ -328,18 +328,18 @@ class QuoteMuxConceptRuntime:
 
     def _scoped_concept_report(
         self, kind: Literal["quotes", "money_flow"], concepts: list[str],
-        start_date: str, end_date: str, *, capability: str
+        start_date: str, end_date: str, *, capability: str, for_repair: bool = False,
     ) -> ScopedConceptReport:
         fallback = CONCEPT_QUOTES_SOURCE_ORDER if kind == "quotes" else CONCEPT_MONEY_FLOW_SOURCE_ORDER
         if "derived_core" not in self._source_order(capability, fallback):
             raise ScopedConceptReportUnavailable("derived_core is disabled for the concept capability")
-        return load_scoped_concept_report(kind, concepts, start_date, end_date)
+        return load_scoped_concept_report(kind, concepts, start_date, end_date, for_repair=for_repair)
 
     def scoped_daily_quote_report(
-        self, concepts: list[str], start_date: str, end_date: str
+        self, concepts: list[str], start_date: str, end_date: str, *, for_repair: bool = False,
     ) -> tuple[ScopedConceptReport, list[ConceptQuoteItem]]:
         report = self._scoped_concept_report(
-            "quotes", concepts, start_date, end_date, capability="concepts.quotes.daily"
+            "quotes", concepts, start_date, end_date, capability="concepts.quotes.daily", for_repair=for_repair,
         )
         missing = set(report.missing_keys)
         items = [
