@@ -3807,7 +3807,7 @@ class QuoteMuxCaptureJob:
                 raise CaptureCheckpointError("概念成分请求缺少沪深范围凭据")
             if request.capability_id == "concepts.members":
                 if request.verify_member_observations:
-                    observations = self._runtime.concepts.refresh_members(**identity, deduplicate=False)
+                    observations = self._runtime.concepts.refresh_members(**identity, verified_repair=True)
                     accepted, receipt = write_verified_concept_member_observations(
                         observations, str(identity["concept_id"]), str(identity["trade_date"]),
                     )

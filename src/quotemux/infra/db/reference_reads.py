@@ -223,6 +223,7 @@ def load_scoped_concept_alias_catalog_frame(
     start_date: str = "",
     end_date: str = "",
     include_unobserved: bool = False,
+    scoped_observation_history: bool = False,
 ) -> pd.DataFrame:
     return query_dataframe(
         f"""
@@ -245,18 +246,22 @@ def load_scoped_concept_alias_catalog_frame(
               )
               or (%s and not exists (
                   select 1 from ref.concept_stock_membership observed where observed.concept_id = g.concept_id
+                    and (not %s or {concept_membership_market_condition('observed')})
               ))
           )
         order by substring(g.concept_id from 2)::integer, g.concept_id
         limit %s offset %s
         """,
-        (start_date, end_date, concept_id, concept_id, include_unobserved, limit, offset),
+        (start_date, end_date, concept_id, concept_id, include_unobserved, scoped_observation_history, limit, offset),
     )
 
 
-def concept_capture_market_allowed(concept_id: str, start_date: str, end_date: str) -> bool:
+def concept_capture_market_allowed(
+    concept_id: str, start_date: str, end_date: str, *, scoped_observation_history: bool = False,
+) -> bool:
     return not load_scoped_concept_alias_catalog_frame(
-        1, 0, concept_id, start_date=start_date, end_date=end_date, include_unobserved=True
+        1, 0, concept_id, start_date=start_date, end_date=end_date,
+        include_unobserved=True, scoped_observation_history=scoped_observation_history,
     ).empty
 
 

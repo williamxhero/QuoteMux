@@ -260,11 +260,15 @@ class QuoteMuxConceptRuntime:
         return get_local_concept_members(_concept_key(concept_id), trade_date)
 
     def refresh_members(
-        self, concept_id: str, trade_date: str, *, deduplicate: bool = True,
+        self, concept_id: str, trade_date: str, *, verified_repair: bool = False,
     ) -> list[ConceptMemberItem]:
         concept_id = _concept_key(concept_id)
         trade_date = format_date_value(trade_date)
-        if not is_concept_id(concept_id) or not trade_date or not concept_capture_market_allowed(concept_id, trade_date, trade_date):
+        if not is_concept_id(concept_id) or not trade_date:
+            return []
+        if not concept_capture_market_allowed(
+            concept_id, trade_date, trade_date, scoped_observation_history=verified_repair,
+        ):
             return []
         aliases = self._concept_aliases(concept_id, trade_date, "concepts.members", CONCEPT_MEMBERS_SOURCE_ORDER)
         sources: list[tuple[ConceptBoardAlias, list[BoardMemberItem]]] = []
@@ -292,7 +296,7 @@ class QuoteMuxConceptRuntime:
             for item in _rewrite_provider_member_items(rows, alias, scoped_codes)
         ]
         # Verified repairs must see conflicting observations before choosing a row.
-        return _dedupe_member_union(observations) if deduplicate else observations
+        return observations if verified_repair else _dedupe_member_union(observations)
 
     def get_member_history(self, concept_id: str, start_date: str, end_date: str) -> list[ConceptMemberHistoryItem]:
         return get_local_concept_member_history(_concept_key(concept_id), start_date, end_date)
