@@ -89,7 +89,13 @@ def concept_membership_market_condition(alias: str) -> str:
     return f"({alias}.stock_code ~ '^[0-9]{{6}}$' and {identity})"
 
 
-def dated_concept_stock_condition(alias: str, day: str) -> str:
+def dated_concept_stock_condition(alias: str, day: str, *, exclude_bse_competitors: bool = False) -> str:
+    competitor_scope = ""
+    if exclude_bse_competitors:
+        competitor_scope = """
+              and upper(btrim(competing.market)) not in
+                  ('BJ', 'BSE', 'BJSE', 'XBEI', 'XBSE', 'BEIJING', '北交所', '北京证券交易所')
+        """
     return f"""
         {alias}.code ~ '^[0-9]{{6}}$'
         and {stock_market_condition(alias)}
@@ -99,6 +105,7 @@ def dated_concept_stock_condition(alias: str, day: str) -> str:
         and not exists (
             select 1 from ref.stock competing
             where competing.code = {alias}.code and competing.market <> {alias}.market
+              {competitor_scope}
               and (competing.listed_date is null or competing.listed_date <= {day})
               and (competing.delisted_date is null or competing.delisted_date >= {day})
         )
