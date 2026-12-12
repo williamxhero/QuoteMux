@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from platform_models import BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, ConceptCatalogItem, ConceptCategoryItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptMoneyFlowItem, ConceptQuoteItem, StockMoneyFlowItem
 from quotemux.infra.common import format_date_value, parse_date_text
-from quotemux.infra.db.reference_reads import load_derivable_concept_ids_frame
+from quotemux.infra.db.reference_reads import concept_capture_market_allowed, load_dated_concept_stock_codes, load_derivable_concept_ids_frame, load_scoped_concept_alias_catalog_frame
 from quotemux.common import MARKET_DAILY_SNAPSHOT_LIMIT, build_missing_expected_date_ranges, ensure_limit, has_enough_stock_quote_rows, trim_items_per_key
 from quotemux.concepts import ConceptBoardAlias, QuoteMuxConcepts, _source_instance, is_concept_id
 from quotemux.fact_ref_writes import get_fact_ref_writer
@@ -14,6 +14,7 @@ from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query
 from quotemux.runtime_core.executor import SourceInstanceExecutor
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.settings import QuoteMuxSettings
+from quotemux.stock_scope import scoped_stock_item_code
 from quotemux.reports import ContractReport
 from quotemux.store import load_store_result, store_result
 
@@ -299,8 +300,31 @@ def _rewrite_provider_quote_items(items: list[BoardQuoteItem], alias: ConceptBoa
     return [ConceptQuoteItem(concept_id=alias.concept_id, concept_name=alias.canonical_name, trade_time=item.trade_time, freq=item.freq, open=item.open, high=item.high, low=item.low, close=item.close, pre_close=item.pre_close, change=item.change, pct_chg=item.pct_chg, volume=item.volume, amount=item.amount) for item in items]
 
 
-def _rewrite_provider_member_items(items: list[BoardMemberItem], alias: ConceptBoardAlias) -> list[ConceptMemberItem]:
-    return [ConceptMemberItem(concept_id=alias.concept_id, code=item.code, name=item.name, weight=item.weight, join_date=item.join_date) for item in items]
+def _rewrite_provider_member_items(
+    items: list[BoardMemberItem], alias: ConceptBoardAlias, dated_stock_codes: set[str] | None = None
+) -> list[ConceptMemberItem]:
+    scoped_items: list[ConceptMemberItem] = []
+    for item in items:
+        code = _provider_member_code(item, dated_stock_codes)
+        if code:
+            scoped_items.append(ConceptMemberItem(concept_id=alias.concept_id, code=code, name=item.name, weight=item.weight, join_date=item.join_date))
+    return scoped_items
+
+
+def _provider_member_code(
+    item: BoardMemberItem | BoardMemberHistoryItem, dated_stock_codes: set[str] | None = None
+) -> str:
+    # Old provider DTOs may have stripped the original market. A bare normalized
+    # code cannot disambiguate a mislabeled Beijing row from a Shanghai row.
+    has_original_market = "." in item.code or any(
+        getattr(item, field, None) for field in ("exchange", "stock_market", "ts_code")
+    )
+    if not has_original_market and (dated_stock_codes is None or item.code not in dated_stock_codes):
+        return ""
+    try:
+        return scoped_stock_item_code(item)
+    except ValueError:
+        return ""
 
 
 def _crawler_provider_alias(alias: ConceptBoardAlias) -> ConceptBoardAlias | None:
@@ -332,7 +356,13 @@ def _crawler_provider_aliases(aliases: tuple[ConceptBoardAlias, ...]) -> tuple[C
 
 
 def _rewrite_provider_member_history_items(items: list[BoardMemberHistoryItem], alias: ConceptBoardAlias) -> list[ConceptMemberHistoryItem]:
-    return [ConceptMemberHistoryItem(concept_id=alias.concept_id, code=item.code, name=item.name, effective_date=item.effective_date, action=item.action) for item in items]
+    scoped_items: list[ConceptMemberHistoryItem] = []
+    for item in items:
+        code = _provider_member_code(item)
+        action = {"add": "in", "remove": "out", "in": "in", "out": "out"}.get(item.action)
+        if code and action:
+            scoped_items.append(ConceptMemberHistoryItem(concept_id=alias.concept_id, code=code, name=item.name, effective_date=item.effective_date, action=action))
+    return scoped_items
 
 
 def _rewrite_provider_money_flow_items(items: list[BoardMoneyFlowItem], alias: ConceptBoardAlias, scope: str) -> list[ConceptMoneyFlowItem]:
@@ -528,58 +558,72 @@ class QuoteMuxConceptRuntime:
     def get_catalog(self, category: str, market: str, status: str, limit: int, offset: int) -> list[ConceptCatalogItem]:
         if category not in {"", "concept"} or market not in {"", "a_share"} or status not in {"", "active"}:
             return []
-        groups = self._concepts.list_alias_groups("")
-        sorted_items = [
-            ConceptCatalogItem(concept_id=group.concept_id, concept_name=group.canonical_name, category="concept", market="a_share", status="active", start_date=group.start_date, end_date=group.end_date)
-            for group in groups
-            if group.concept_id != ""
-        ]
-        return sorted_items[offset: offset + ensure_limit(limit)]
+        return self._catalog_items(ensure_limit(limit), offset)
 
     def get_profile(self, concept_id: str) -> ConceptCatalogItem | None:
         concept_id = _concept_key(concept_id)
         if not is_concept_id(concept_id):
             return None
-        group = self._concepts.get_alias_group(concept_id, "")
-        if group.concept_id == "":
-            return None
-        return ConceptCatalogItem(concept_id=group.concept_id, concept_name=group.canonical_name, category="concept", market="a_share", status="active", start_date=group.start_date, end_date=group.end_date)
+        items = self._catalog_items(1, 0, concept_id)
+        return items[0] if items else None
 
-    def _get_members(self, concept_id: str, trade_date: str, refresh: bool) -> list[ConceptMemberItem]:
-        local_items = get_local_concept_members(concept_id, trade_date)
-        if not refresh and local_items != [] and not any(item.name == "" for item in local_items):
-            return local_items
+    @staticmethod
+    def _catalog_items(limit: int, offset: int, concept_id: str = "") -> list[ConceptCatalogItem]:
+        frame = load_scoped_concept_alias_catalog_frame(limit, offset, concept_id)
+        return [
+            ConceptCatalogItem(
+                concept_id=str(row["concept_id"]),
+                concept_name=str(row["canonical_name"]),
+                category="concept",
+                market="a_share",
+                status="active",
+                start_date=str(row["start_date"]),
+                end_date=str(row["end_date"]),
+            )
+            for row in frame.to_dict("records")
+        ]
+
+    def get_members(self, concept_id: str, trade_date: str) -> list[ConceptMemberItem]:
+        return get_local_concept_members(_concept_key(concept_id), trade_date)
+
+    def refresh_members(self, concept_id: str, trade_date: str) -> list[ConceptMemberItem]:
+        concept_id = _concept_key(concept_id)
+        trade_date = format_date_value(trade_date)
+        if not is_concept_id(concept_id) or not trade_date or not concept_capture_market_allowed(concept_id, trade_date, trade_date):
+            return []
         aliases = self._concept_aliases(concept_id, trade_date, "concepts.members", CONCEPT_MEMBERS_SOURCE_ORDER)
-        items: list[ConceptMemberItem] = []
+        sources: list[tuple[ConceptBoardAlias, list[BoardMemberItem]]] = []
         for alias in _crawler_provider_aliases(aliases):
             try:
                 raw_items = _timed_source_package_call(self._settings, "concepts.members", "crawler_provider", "get_concept_members", f"{alias.board_type}:{alias.board_code}", trade_date)
             except Exception:
                 continue
             if isinstance(raw_items, list):
-                items.extend(_rewrite_provider_member_items([item for item in raw_items if isinstance(item, BoardMemberItem)], alias))
-        if items != []:
-            return _dedupe_member_union(items)
-        for alias in aliases:
-            if alias.provider == "crawler_provider":
-                continue
-            try:
-                raw_items = _timed_source_package_call(self._settings, "concepts.members", alias.provider, "get_concept_members", alias.board_code, trade_date)
-            except Exception:
-                continue
-            if isinstance(raw_items, list):
-                items.extend(_rewrite_provider_member_items([item for item in raw_items if isinstance(item, BoardMemberItem)], alias))
-        if items != []:
-            return _dedupe_member_union(items if refresh else [*local_items, *items])
-        return local_items
-
-    def get_members(self, concept_id: str, trade_date: str) -> list[ConceptMemberItem]:
-        return self._get_members(concept_id, trade_date, False)
-
-    def refresh_members(self, concept_id: str, trade_date: str) -> list[ConceptMemberItem]:
-        return self._get_members(concept_id, trade_date, True)
+                dated_items = [
+                    item for item in raw_items
+                    if isinstance(item, BoardMemberItem) and format_date_value(item.join_date) == trade_date
+                ]
+                sources.append((alias, dated_items))
+        # This handler reads only the requested Parquet partition and publishes
+        # its observation date as join_date. Other old DTOs have neither proof.
+        bare_codes = sorted({
+            item.code for _, rows in sources for item in rows
+            if len(item.code) == 6 and item.code.isascii() and item.code.isdigit()
+        })
+        scoped_codes = load_dated_concept_stock_codes(bare_codes, trade_date)
+        return _dedupe_member_union([
+            item for alias, rows in sources for item in _rewrite_provider_member_items(rows, alias, scoped_codes)
+        ])
 
     def get_member_history(self, concept_id: str, start_date: str, end_date: str) -> list[ConceptMemberHistoryItem]:
+        return get_local_concept_member_history(_concept_key(concept_id), start_date, end_date)
+
+    def refresh_member_history(self, concept_id: str, start_date: str, end_date: str) -> list[ConceptMemberHistoryItem]:
+        concept_id = _concept_key(concept_id)
+        start_date = format_date_value(start_date)
+        end_date = format_date_value(end_date)
+        if not is_concept_id(concept_id) or not start_date or not end_date or start_date > end_date or not concept_capture_market_allowed(concept_id, start_date, end_date):
+            return []
         aliases = self._concept_aliases(concept_id, start_date or end_date, "concepts.members.history", CONCEPT_MEMBER_HISTORY_SOURCE_ORDER)
         for alias in aliases:
             if not get_default_source_package_registry().has_handler(alias.provider, "get_concept_member_history"):
@@ -589,10 +633,15 @@ class QuoteMuxConceptRuntime:
             except Exception:
                 continue
             if isinstance(raw_items, list):
-                items = _rewrite_provider_member_history_items([item for item in raw_items if isinstance(item, BoardMemberHistoryItem)], alias)
+                dated_items = [
+                    item for item in raw_items
+                    if isinstance(item, BoardMemberHistoryItem)
+                    and start_date <= format_date_value(item.effective_date) <= end_date
+                ]
+                items = _rewrite_provider_member_history_items(dated_items, alias)
                 if items != []:
                     return sorted(items, key=lambda item: (item.effective_date, item.code, item.action))
-        return get_local_concept_member_history(concept_id, start_date, end_date)
+        return []
 
     def _get_concept_money_flow_from_stock_flows(self, concept_id: str, trade_date: str, start_date: str, end_date: str, scope: str) -> list[ConceptMoneyFlowItem]:
         if scope != "concept":
@@ -750,8 +799,7 @@ class QuoteMuxConceptRuntime:
         if actual_trade_date == "":
             return []
         actual_limit = ensure_limit(limit)
-        catalog_items = self.get_catalog("", "", "active", MARKET_DAILY_SNAPSHOT_LIMIT, 0)
-        concept_ids = [item.concept_id for item in catalog_items]
+        concept_ids = [group.concept_id for group in self._concepts.list_alias_groups("") if group.concept_id][:MARKET_DAILY_SNAPSHOT_LIMIT]
         if concept_ids == []:
             return []
         local_items = [item for item in get_local_concept_daily_snapshot(actual_trade_date, MARKET_DAILY_SNAPSHOT_LIMIT, 0) if is_concept_id(item.concept_id)]

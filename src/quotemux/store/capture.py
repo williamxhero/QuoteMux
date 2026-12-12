@@ -28,6 +28,7 @@ from quotemux.concepts import QuoteMuxConcepts
 from quotemux.fact_ref_writes import (
     StockIntradayCommitUnknown,
     get_fact_ref_writer,
+    write_concept_member_observations,
     write_stock_intraday,
 )
 from quotemux.infra.common import (
@@ -53,6 +54,7 @@ from quotemux.infra.db.config import (
 from quotemux.infra.db.reference_reads import (
     load_derivable_concept_ids_frame,
     load_index_catalog_frame,
+    load_scoped_concept_alias_catalog_frame,
     load_stock_active_codes_frame,
     load_trade_calendar_frame,
 )
@@ -121,6 +123,8 @@ PROFILE_INDEXES_RECENT_TRADING_DAYS = "indexes_recent_trading_days"
 PROFILE_DAILY_SNAPSHOT_RECENT_TRADING_DAYS = "daily_snapshot_recent_trading_days"
 PROFILE_TRADING_CALENDAR_YEAR_WINDOW = "trading_calendar_year_window"
 PROFILE_CONCEPTS_RECENT_TRADING_DAYS = "concepts_recent_trading_days"
+CONCEPT_MEMBERSHIP_CAPTURE_SCOPE = "shsz-v1"
+CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES = frozenset({"concepts.members", "concepts.members.history"})
 PROFILE_BOARDS_RECENT_TRADING_DAYS = "boards_recent_trading_days"
 PROFILE_CATALOG_SNAPSHOT = "catalog_snapshot"
 PROFILE_SINGLE_ENTITY_SNAPSHOT = "single_entity_snapshot"
@@ -698,6 +702,11 @@ def _has_terminal_checkpoint_result(run: CaptureRun) -> bool:
     )
 
 
+def _require_concept_membership_run_scope(run: CaptureRun) -> None:
+    if run.detail_json.get("market_scope") != CONCEPT_MEMBERSHIP_CAPTURE_SCOPE:
+        raise CaptureCheckpointError("概念成分历史任务的范围与当前沪深请求不匹配")
+
+
 def _checkpoint_needs_retry(
     run: CaptureRun, window: Sequence[CaptureRequest], end: int, total: int,
 ) -> bool:
@@ -781,7 +790,8 @@ def _requests_from_manifest(
             trade_date = request_identity.get("trade_date")
             invalid_request = "request manifest contains an invalid concept member request"
             if (
-                set(request_identity) != {"concept_id", "trade_date"}
+                set(request_identity) != {"concept_id", "trade_date", "market_scope"}
+                or request_identity.get("market_scope") != CONCEPT_MEMBERSHIP_CAPTURE_SCOPE
                 or not isinstance(concept_id, str)
                 or not concept_id.strip()
                 or not isinstance(trade_date, str)
@@ -952,7 +962,7 @@ class CaptureRunRepository:
 
     def latest_for_planned_time(self, capability_id: str, planned_time: datetime) -> CaptureRun | None:
         root_capability_id = get_capability_config_root(capability_id)
-        checkpointed = root_capability_id == "concepts.members"
+        checkpointed = root_capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES
         if not _ensure_capture_schema():
             if checkpointed:
                 raise CaptureCheckpointError("capture checkpoint run storage is unavailable")
@@ -1975,14 +1985,18 @@ def _index_member_requests(policy: CapturePolicy, capability_id: str, now: datet
 
 def _concept_member_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
     trading_days = _recent_trading_days(policy.window_count, now)
-    if trading_days == ():
-        return ()
-    concept_ids = _concept_ids()
     return tuple(
-        CaptureRequest(capability_id, {"concept_id": concept_id, "trade_date": trade_date})
+        CaptureRequest(capability_id, {"concept_id": concept_id, "trade_date": trade_date, "market_scope": CONCEPT_MEMBERSHIP_CAPTURE_SCOPE})
         for trade_date in trading_days
-        for concept_id in concept_ids
+        for concept_id in _scoped_concept_ids(trade_date, trade_date)
     )
+
+
+def _scoped_concept_ids(start_date: str, end_date: str) -> tuple[str, ...]:
+    frame = load_scoped_concept_alias_catalog_frame(
+        None, 0, start_date=start_date, end_date=end_date, include_unobserved=True
+    )
+    return tuple(str(row["concept_id"]) for row in frame.to_dict("records"))
 
 
 def _date_window(policy: CapturePolicy, now: datetime) -> tuple[str, str]:
@@ -2174,11 +2188,11 @@ def _concept_member_history_requests(policy: CapturePolicy, capability_id: str, 
     trading_days = _recent_trading_days(policy.window_count, now)
     if trading_days == ():
         return ()
-    requests: list[CaptureRequest] = []
-    for concept_id in _concept_ids():
-        request_identity = {"concept_id": concept_id, "start_date": trading_days[0], "end_date": trading_days[-1]}
-        _append_missing_range_requests(requests, capability_id, request_identity, trading_days)
-    return tuple(requests)
+    start_date, end_date = trading_days[0], trading_days[-1]
+    return tuple(
+        CaptureRequest(capability_id, {"concept_id": concept_id, "start_date": start_date, "end_date": end_date, "market_scope": CONCEPT_MEMBERSHIP_CAPTURE_SCOPE})
+        for concept_id in _scoped_concept_ids(start_date, end_date)
+    )
 
 
 def _concept_money_flow_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
@@ -2481,6 +2495,8 @@ def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datet
     if planned_time is None:
         return False
     previous = runs.latest_for_planned_time(policy.capability_id, planned_time)
+    if previous is not None and policy.capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES:
+        _require_concept_membership_run_scope(previous)
     return previous is None or previous.status in {CAPTURE_PARTIAL, CAPTURE_FAILED, CAPTURE_SKIPPED}
 
 
@@ -2520,7 +2536,6 @@ RUNTIME_METHODS: dict[str, tuple[str, str]] = {
     "concepts.catalog": ("concepts", "get_catalog"),
     "concepts.indicators.money_flow": ("concepts", "get_money_flow"),
     "concepts.indicators.money_flow.snapshot": ("concepts", "get_market_money_flow"),
-    "concepts.members.history": ("concepts", "get_member_history"),
     "concepts.profile": ("concepts", "get_profile"),
     "concepts.reference.categories": ("concepts", "get_categories"),
     "indexes.catalog": ("indexes", "get_catalog"),
@@ -2743,6 +2758,7 @@ class QuoteMuxCaptureJob:
             source_run = self._runs.get_by_id(source_run_id)
             if source_run is None or source_run.capability_id != root_capability_id:
                 raise CaptureCheckpointError("source run does not exist for this capability")
+            _require_concept_membership_run_scope(source_run)
             if source_run.status != CAPTURE_PARTIAL or source_run.detail_json.get("mode") != "scheduled":
                 raise CaptureCheckpointError("source run is not a scheduled partial checkpoint")
             latest = self._runs.latest_for_planned_time(root_capability_id, source_run.planned_time)
@@ -2798,6 +2814,7 @@ class QuoteMuxCaptureJob:
         expected_end = None
         source_end = None
         while True:
+            _require_concept_membership_run_scope(run)
             detail = run.detail_json
             start = detail.get("request_start_index")
             end = detail.get("request_next_index")
@@ -2838,6 +2855,39 @@ class QuoteMuxCaptureJob:
                 raise CaptureCheckpointError("checkpoint source run link is not contiguous")
             run = parent
             expected_end = start
+
+    def _require_completed_membership_checkpoint(
+        self, run: CaptureRun, plan: CaptureRequestPlan, request_total: int,
+    ) -> None:
+        detail = run.detail_json
+        start = detail.get("request_start_index")
+        request_limit = plan.manifest["request_limit"]
+        if (
+            detail.get("request_manifest_sha256") != plan.manifest_sha256
+            or detail.get("mode") != "scheduled"
+            or detail.get("request_total") != request_total
+            or detail.get("request_limit") != request_limit
+            or type(start) is not int
+            or not 0 <= start <= request_total
+            or (start == request_total and request_total != 0)
+            or min(start + request_limit, request_total) != request_total
+            or detail.get("request_next_index") != request_total
+            or detail.get("completed_request_count") != request_total - start
+            or detail.get("failed_batches") != []
+            or detail.get("partial_batches") != []
+            or not _has_terminal_checkpoint_result(run)
+        ):
+            raise CaptureCheckpointError("已完成概念成分任务与当前沪深请求清单不匹配")
+        parent_id = detail.get("checkpoint_source_run_id")
+        if start == 0:
+            if parent_id is not None:
+                raise CaptureCheckpointError("已完成概念成分任务的检查点祖先不连续")
+            return
+        if type(parent_id) is not int or not 0 < parent_id < run.id:
+            raise CaptureCheckpointError("已完成概念成分任务的检查点祖先不连续")
+        parent = self._runs.get_by_id(parent_id)
+        if parent is None or self._validate_checkpoint_chain(parent, plan, request_total, request_limit) != start:
+            raise CaptureCheckpointError("已完成概念成分任务的检查点祖先不连续")
 
     @staticmethod
     def repair_fingerprint(dataset: str, scope: dict[str, object], dataset_version: str = "") -> str:
@@ -2905,6 +2955,10 @@ class QuoteMuxCaptureJob:
                 locked_precondition()
             existing = self._runs.latest_success_for_repair_fingerprint(root_capability_id, fingerprint)
             if existing is not None:
+                if root_capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES:
+                    _require_concept_membership_run_scope(existing)
+                    if existing.detail_json.get("repair_scope") != canonical_scope:
+                        raise CaptureCheckpointError("概念成分历史补数范围与当前沪深请求不匹配")
                 lock.release()
                 return {**self._run_to_dict(existing), "repair_reused": True}
             skipped = self._precheck_repair_skip(policy, planned_time)
@@ -2955,6 +3009,10 @@ class QuoteMuxCaptureJob:
             run = self._create_finished_run(policy, actual_planned_time, CAPTURE_SKIPPED, 0, 0, "", {"reason": "advisory_lock_busy"})
             return self._run_to_dict(run)
         checkpoint_capture = policy.capability_id == "concepts.members" and run_detail.get("mode") == "scheduled"
+        scoped_membership_capture = policy.capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES
+        scheduled_membership_history = scoped_membership_capture and not checkpoint_capture and run_detail.get("mode") == "scheduled"
+        if scoped_membership_capture:
+            run_detail = {**run_detail, "market_scope": CONCEPT_MEMBERSHIP_CAPTURE_SCOPE}
         scheduled_official_calendar = (
             policy.capability_id == "markets.calendar.trading" and run_detail.get("mode") == "scheduled" and requests is None
         )
@@ -2966,14 +3024,17 @@ class QuoteMuxCaptureJob:
         try:
             if (checkpoint_capture or scheduled_official_calendar) and requests is None:
                 previous = self._runs.latest_for_planned_time(policy.capability_id, actual_planned_time)
-                if previous is not None and previous.status == CAPTURE_SUCCESS:
-                    return self._run_to_dict(previous)
+                if previous is not None:
+                    if checkpoint_capture:
+                        _require_concept_membership_run_scope(previous)
+                    elif previous.status == CAPTURE_SUCCESS:
+                        return self._run_to_dict(previous)
                 plan = self._request_plans.get(policy.capability_id, actual_planned_time)
                 if plan is None:
                     if previous is not None:
                         if scheduled_official_calendar:
                             raise CaptureCheckpointError("previous calendar capture has no immutable official request manifest")
-                        raise CaptureCheckpointError("partial capture has no immutable request manifest")
+                        raise CaptureCheckpointError("既有概念成分任务缺少沪深范围的不可变请求清单")
                     preserve_checkpoint = False
                     planning_time = (
                         actual_planned_time if scheduled_official_calendar else self._now_provider()
@@ -2989,10 +3050,21 @@ class QuoteMuxCaptureJob:
                 all_requests = _requests_from_manifest(
                     policy.capability_id, actual_planned_time, plan.manifest, plan.manifest_sha256,
                 )
+                if previous is not None and previous.status == CAPTURE_SUCCESS:
+                    self._require_completed_membership_checkpoint(previous, plan, len(all_requests))
+                    return self._run_to_dict(previous)
                 if scheduled_official_calendar:
                     calendar_year_requests(tuple(request.request_identity for request in all_requests))
                 run_detail = {**run_detail, "request_manifest_sha256": plan.manifest_sha256}
             else:
+                if scheduled_membership_history:
+                    previous_history = self._runs.latest_for_planned_time(policy.capability_id, actual_planned_time)
+                    if previous_history is not None:
+                        _require_concept_membership_run_scope(previous_history)
+                        if previous_history.status == CAPTURE_SUCCESS:
+                            if previous_history.detail_json.get("mode") != "scheduled" or not _has_terminal_checkpoint_result(previous_history):
+                                raise CaptureCheckpointError("已完成概念成分历史任务缺少当前沪深范围的确认结果")
+                            return self._run_to_dict(previous_history)
                 all_requests = build_capture_requests(policy, _policy_local_now(policy, self._now_provider())) if requests is None else tuple(requests)
             _validate_capture_scope(policy.capability_id, {})
             _validate_capture_requests(all_requests)
@@ -3534,13 +3606,26 @@ class QuoteMuxCaptureJob:
             store_result(request.capability_id, request.request_identity, normalized_items, ContractReport(contract_name=request.capability_id))
             fact_write_count = self._write_fact_ref_items(request.capability_id, normalized_items)
             return normalized_items, _CaptureRuntimeReport("boards.quotes.daily", fact_write_count)
-        if request.capability_id == "concepts.members":
-            refresh_members = getattr(self._runtime.concepts, "refresh_members", self._runtime.concepts.get_members)
-            items = self._normalize_runtime_items(refresh_members(**request.request_identity))
-            normalized_items = _normalized_capture_items(request.capability_id, request.request_identity, items)
-            write_result = store_result(request.capability_id, request.request_identity, normalized_items, ContractReport(contract_name=request.capability_id))
-            self._write_fact_ref_items(request.capability_id, normalized_items)
-            return normalized_items, _CaptureRuntimeReport("concepts.members", write_result.coverage_count)
+        if request.capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES:
+            identity = dict(request.request_identity)
+            if identity.pop("market_scope", None) != CONCEPT_MEMBERSHIP_CAPTURE_SCOPE:
+                raise CaptureCheckpointError("概念成分请求缺少沪深范围凭据")
+            if request.capability_id == "concepts.members":
+                observations = self._runtime.concepts.refresh_members(**identity)
+                if not observations:
+                    raise RuntimeError("概念成分缺少已验证的沪深原始身份和观察日期")
+                accepted = write_concept_member_observations(observations)
+                if not accepted:
+                    raise RuntimeError("沪深概念成分未写入事实记录")
+                return accepted, _CaptureRuntimeReport(request.capability_id, len(accepted))
+            else:
+                items = self._runtime.concepts.refresh_member_history(**identity)
+                written = self._write_fact_ref_items(request.capability_id, items)
+            if not items:
+                raise RuntimeError("概念成分缺少已验证的沪深原始身份和观察日期")
+            if not written:
+                raise RuntimeError("沪深概念成分未写入事实记录")
+            return items, _CaptureRuntimeReport(request.capability_id, written)
         if request.capability_id == "markets.events.news":
             return self._run_news_update(request)
         method_spec = RUNTIME_METHODS.get(request.capability_id)
@@ -3554,8 +3639,6 @@ class QuoteMuxCaptureJob:
                 receipt, write_count = observation.verify(normalized_items)
                 return normalized_items, _CaptureRuntimeReport(request.capability_id, write_count, receipt)
             items = getattr(component, method_name)(**request.request_identity)
-            if request.capability_id == "concepts.members.history":
-                return items, _CaptureRuntimeReport(request.capability_id, self._write_fact_ref_items(request.capability_id, items))
             normalized_items = self._normalize_runtime_items(items)
             if request.capability_id == "indexes.profile":
                 normalized_items = [item for item in normalized_items if index_item_in_scope(item)]
@@ -3820,6 +3903,10 @@ def _repair_scope_and_version(scope: dict[str, object], dataset_version: str) ->
 def _normalize_repair_scope_for_capability(capability_id: str, scope: dict[str, object]) -> dict[str, object]:
     """Keep explicit repairs aligned with the fact table they are meant to write."""
     _validate_capture_scope(capability_id, scope)
+    if capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES:
+        if scope.get("market_scope", CONCEPT_MEMBERSHIP_CAPTURE_SCOPE) != CONCEPT_MEMBERSHIP_CAPTURE_SCOPE:
+            raise CaptureCheckpointError("概念成分补数仅支持沪深范围")
+        return {**scope, "market_scope": CONCEPT_MEMBERSHIP_CAPTURE_SCOPE}
     if capability_id == "indexes.quotes.daily":
         request = IndexQuotesRequest(**scope)
         if request.freq.strip().lower() not in {"", "1d"} or not request.index_codes:

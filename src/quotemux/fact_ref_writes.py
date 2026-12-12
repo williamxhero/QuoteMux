@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.index_scope import index_item_in_scope, is_bse_market
-from quotemux.stock_scope import scoped_stock_code, scoped_stock_item_code, stock_in_scope, stock_market_condition
+from quotemux.stock_scope import dated_concept_stock_condition, scoped_stock_code, scoped_stock_item_code, stock_in_scope, stock_market_condition
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, stock_market_name
 from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
@@ -1044,41 +1044,40 @@ def _upsert_concept_catalog(items: Sequence[ConceptCatalogItem]) -> bool:
 
 
 def _upsert_concept_members(items: Sequence[ConceptMemberItem]) -> bool:
+    return bool(write_concept_member_observations(items))
+
+
+def write_concept_member_observations(items: Sequence[ConceptMemberItem]) -> list[ConceptMemberItem]:
     if not _ensure_concept_membership_table():
-        return False
-    params: list[tuple[object, ...]] = []
-    stock_params: list[tuple[object, ...]] = []
+        return []
+    observations: dict[tuple[str, str, str, str], ConceptMemberItem] = {}
     for item in items:
-        code = normalize_stock_code(item.code).zfill(6)
-        if item.concept_id == "" or code == "":
+        valid_from = format_date_value(item.join_date)
+        if not item.concept_id or not valid_from or not stock_in_scope(item.code):
             continue
+        code = scoped_stock_code(item.code)
         market = _stock_market(code)
-        valid_from = format_date_value(item.join_date) or "1900-01-01"
-        params.append((item.concept_id, market, code, valid_from, item.weight))
-        if item.name != "":
-            stock_params.append((market, code, item.name))
-    names_ok = _fill_concept_stock_names(stock_params)
-    if not names_ok:
-        return False
-    valid_params = _filter_concept_member_params(params)
-    members_ok = execute_many(
+        observations.setdefault((item.concept_id, market, code, valid_from), item)
+    valid_params = _filter_concept_member_params([
+        (*identity, item.weight) for identity, item in observations.items()
+    ])
+    if not valid_params:
+        return []
+    valid_identities = {tuple(row[:4]) for row in valid_params}
+    accepted = [(identity, item) for identity, item in observations.items() if identity in valid_identities]
+    if not _fill_concept_stock_names([(key[1], key[2], item.name) for key, item in accepted if item.name]):
+        return []
+    # Scoped observations need not be a full snapshot. They cannot authorize a
+    # prune of the original membership or invalidate the underlying concept bars.
+    wrote = execute_many(
         """
         insert into ref.concept_stock_membership (concept_id, stock_market, stock_code, valid_from, valid_to, weight)
         values (%s, %s, %s, %s::date, null, %s)
-        on conflict (concept_id, stock_market, stock_code, valid_from) do update set
-            valid_to = excluded.valid_to,
-            weight = excluded.weight,
-            updated_at = now()
+        on conflict (concept_id, stock_market, stock_code, valid_from) do nothing
         """,
         valid_params,
     )
-    if not members_ok:
-        return False
-    if not _prune_concept_member_snapshots(valid_params):
-        return False
-    return _invalidate_concept_daily_for_membership_changes(
-        tuple(sorted({(str(item[0]), str(item[3])) for item in valid_params}))
-    )
+    return [item for _, item in accepted] if wrote else []
 
 
 def _fill_concept_stock_names(
@@ -1147,7 +1146,7 @@ def _filter_concept_member_params(params: list[tuple[object, ...]]) -> list[tupl
     valid_froms = [str(item[3]) for item in params]
     weights = [item[4] for item in params]
     frame = query_dataframe(
-        """
+        f"""
         with incoming as (
             select *
             from unnest(%s::text[], %s::text[], %s::text[], %s::date[], %s::double precision[])
@@ -1164,16 +1163,14 @@ def _filter_concept_member_params(params: list[tuple[object, ...]]) -> list[tupl
             from ref.stock stock_ref
             where stock_ref.market = incoming.stock_market
               and stock_ref.code = incoming.stock_code
+              and {dated_concept_stock_condition('stock_ref', 'incoming.valid_from')}
         )
-          and (
-              incoming.valid_from = date '1900-01-01'
-              or exists (
-                  select 1
-                  from fact.stock_daily_1d daily_rows
-                  where daily_rows.market = incoming.stock_market
-                    and daily_rows.code = incoming.stock_code
-                    and daily_rows.trade_date = incoming.valid_from
-              )
+          and exists (
+              select 1
+              from fact.stock_daily_1d daily_rows
+              where daily_rows.market = incoming.stock_market
+                and daily_rows.code = incoming.stock_code
+                and daily_rows.trade_date = incoming.valid_from
           )
         """,
         (concept_ids, markets, codes, valid_froms, weights),
@@ -1186,76 +1183,19 @@ def _filter_concept_member_params(params: list[tuple[object, ...]]) -> list[tupl
     ]
 
 
-def _prune_concept_member_snapshots(params: list[tuple[object, ...]]) -> bool:
-    if params == []:
-        return True
-    concept_ids = [str(item[0]) for item in params]
-    markets = [str(item[1]) for item in params]
-    codes = [str(item[2]) for item in params]
-    valid_froms = [str(item[3]) for item in params]
-    return execute_sql(
-        """
-        with incoming as (
-            select distinct *
-            from unnest(%s::text[], %s::text[], %s::text[], %s::date[])
-              as rows(concept_id, stock_market, stock_code, valid_from)
-        ),
-        snapshots as (
-            select distinct concept_id, valid_from
-            from incoming
-        )
-        delete from ref.concept_stock_membership existing
-        using snapshots
-        where existing.concept_id = snapshots.concept_id
-          and existing.valid_from = snapshots.valid_from
-          and not exists (
-              select 1
-              from incoming
-              where incoming.concept_id = existing.concept_id
-                and incoming.stock_market = existing.stock_market
-                and incoming.stock_code = existing.stock_code
-                and incoming.valid_from = existing.valid_from
-          )
-        """,
-        (concept_ids, markets, codes, valid_froms),
-    )
-
-
-def _invalidate_concept_daily_for_membership_changes(changes: tuple[tuple[str, str], ...]) -> bool:
-    if changes == () or not _table_exists("fact", "concept_daily_1d"):
-        return True
-    return execute_many(
-        """
-        delete from fact.concept_daily_1d concept_rows
-        where concept_rows.concept_id = %s
-          and concept_rows.trade_date >= %s::date
-          and concept_rows.trade_date < coalesce(
-              (
-                  select min(next_snapshot.valid_from)
-                  from ref.concept_stock_membership next_snapshot
-                  where next_snapshot.concept_id = %s
-                    and next_snapshot.valid_from > %s::date
-              ),
-              date 'infinity'
-          )
-        """,
-        [(concept_id, valid_from, concept_id, valid_from) for concept_id, valid_from in changes],
-    )
-
-
 def _upsert_concept_member_history(items: Sequence[ConceptMemberHistoryItem]) -> bool:
     if not _ensure_concept_membership_table():
         return False
     in_params: list[tuple[object, ...]] = []
     out_params: list[tuple[object, ...]] = []
     for item in items:
-        code = normalize_stock_code(item.code).zfill(6)
         effective_date = format_date_value(item.effective_date)
-        if item.concept_id == "" or code == "" or effective_date == "":
+        if not item.concept_id or not effective_date or not stock_in_scope(item.code):
             continue
+        code = scoped_stock_code(item.code)
         if item.action == "out":
-            out_params.append((effective_date, item.concept_id, _stock_market(code), code))
-        else:
+            out_params.append((effective_date, item.concept_id, _stock_market(code), code, effective_date))
+        elif item.action == "in":
             in_params.append((item.concept_id, _stock_market(code), code, effective_date))
     insert_ok = execute_many(
         """
@@ -1273,14 +1213,12 @@ def _upsert_concept_member_history(items: Sequence[ConceptMemberHistoryItem]) ->
         where concept_id = %s
           and stock_market = %s
           and stock_code = %s
+          and valid_from <= %s::date
           and valid_to is null
         """,
         out_params,
     )
-    if not insert_ok or not update_ok:
-        return False
-    changes = tuple(sorted({(str(item[1]), str(item[0])) for item in out_params} | {(str(item[0]), str(item[3])) for item in in_params}))
-    return _invalidate_concept_daily_for_membership_changes(changes)
+    return insert_ok and update_ok
 
 
 def _upsert_index_catalog(items: Sequence[IndexCatalogItem]) -> bool:
