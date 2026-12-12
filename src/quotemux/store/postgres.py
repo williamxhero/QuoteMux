@@ -13,6 +13,10 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
 from quotemux.capabilities import get_capability_config_root, get_capability_definition, is_independently_configurable_capability_id, list_capability_definitions
+from quotemux.connect_scope import (
+    CONNECT_HANDLERS, CONNECT_MARKET_SCOPE, CONNECT_SAMPLE_SCOPE, CONNECT_TARGETS, CONNECT_TOP10,
+    connect_request_bounds, connect_request_identity, connect_source_tag, connect_target_payloads, connect_top10_payloads,
+)
 from quotemux.reports import ContractReport
 from quotemux.research_rankings import (
     RANKING_HANDLERS, RANKING_PROVIDERS, RANKING_SAMPLE_SCOPE,
@@ -896,17 +900,18 @@ class CacheCoverageRepository:
         )
         return self._from_frame(frame)
 
-    def find_ranking_samples(self, capability_id: str, start: datetime, end: datetime) -> tuple[CacheCoverage, ...]:
+    def find_exact_samples(self, capability_id: str, scope: str, start: datetime, end: datetime) -> tuple[CacheCoverage, ...]:
         if not _ensure_schema():
             return ()
         frame = query_dataframe(
             """
             select scope_identity, time_start, time_end, fresh_until, row_count, source_json
             from capability_cache_coverage
-            where capability_id = %s and time_start = %s and time_end = %s and scope_identity like %s escape '\\'
+            where capability_id = %s and time_start = %s and time_end = %s
+              and (scope_identity = %s or scope_identity like %s escape '\\')
             order by updated_at desc, id desc
             """,
-            (capability_id, start, end, _sql_like_descendant_prefix(RANKING_SAMPLE_SCOPE)),
+            (capability_id, start, end, scope, _sql_like_descendant_prefix(scope)),
         )
         return self._from_frame(frame)
 
@@ -1602,6 +1607,64 @@ def _ranking_sample_rowset(digest: object) -> str:
     return f"{RANKING_SAMPLE_SCOPE}|rowset={digest}"
 
 
+def _find_bounded_sample(coverages: Sequence[CacheCoverage], scope: str, limit: int) -> tuple[CacheCoverage | None, int]:
+    prefix = f"{scope}|limit="
+    for entry in coverages:
+        suffix = entry.scope_identity.removeprefix(prefix)
+        if suffix.isascii() and suffix.isdecimal():
+            try:
+                cap = int(suffix)
+            except ValueError:
+                continue
+            if cap >= limit and entry.scope_identity == f"{prefix}{cap}":
+                return entry, cap
+    return None, 0
+
+
+def _has_connect_sample_source(capability: str, source: dict[str, object]) -> bool:
+    report = source.get("report")
+    if not isinstance(report, dict) or report.get("capability_id") != capability:
+        return False
+    hits = report.get("source_hit_counts")
+    instances = report.get("source_instance_reports")
+    return (isinstance(hits, dict) and type(hits.get("tushare")) is int and hits["tushare"] > 0
+            and isinstance(instances, list) and any(
+                isinstance(instance, dict) and instance.get("package_id") == "tushare"
+                and instance.get("handler") == CONNECT_HANDLERS[capability]
+                and type(instance.get("success_count")) is int and instance["success_count"] > 0
+                for instance in instances
+            ))
+
+
+def _connect_sample_scope(capability: str, identity: dict[str, object]) -> str:
+    if capability == CONNECT_TARGETS:
+        direction, status = quote(str(identity["direction"]), safe=""), quote(str(identity["status"]), safe="")
+        return f"{CONNECT_SAMPLE_SCOPE}|direction={direction}|status={status}"
+    return f"{CONNECT_SAMPLE_SCOPE}|market_type={identity['market_type']}"
+
+
+def _connect_sample_receipt(
+    capability: str, identity: dict[str, object], source_identity: dict[str, object],
+    payloads: tuple[dict[str, object], ...], source: dict[str, object],
+) -> dict[str, object]:
+    details = {
+        "scope": CONNECT_SAMPLE_SCOPE,
+        "capability_id": capability,
+        "request": identity,
+        "source_request": source_identity,
+        "source_tag": connect_source_tag(capability),
+        "provider": "tushare",
+        "handler": CONNECT_HANDLERS[capability],
+        "observed_count": len(payloads),
+        "source_report_sha256": _trading_session_digest(source),
+    }
+    return {**details, "rowset_sha256": _trading_session_digest({**details, "items": payloads})}
+
+
+def _connect_sample_rowset(digest: object) -> str:
+    return f"{CONNECT_SAMPLE_SCOPE}|rowset={digest}"
+
+
 def _trading_session_receipt(
     code: str, day: str, payloads: Sequence[dict[str, object]], source: dict[str, object],
 ) -> dict[str, str]:
@@ -1691,6 +1754,8 @@ class UnifiedPostgresCacheStore:
         self.status = CacheStatusRepository()
 
     def read(self, capability_id: str, request_identity: dict[str, object]) -> CacheReadResult:
+        if capability_id in CONNECT_HANDLERS and request_identity.get("market_scope") != CONNECT_MARKET_SCOPE:
+            return CacheReadResult(CACHE_MISS, (), "", None, None, {"reason": "market_scope_required"})
         if (capability_id == MARKET_CAPITAL_FLOW_CAPABILITY or capability_id in RANKING_HANDLERS) and request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
             return CacheReadResult(CACHE_MISS, (), "", None, None, {"reason": "market_scope_required"})
         if capability_id == TRADING_SESSIONS_CAPABILITY:
@@ -1709,6 +1774,8 @@ class UnifiedPostgresCacheStore:
             return self._read_market_capital_flow(policy, request_identity)
         if capability_id in RANKING_HANDLERS:
             return self._read_ranking_sample(policy, request_identity)
+        if capability_id in CONNECT_HANDLERS:
+            return self._read_connect_sample(policy, request_identity)
         scopes = _request_scopes(policy, request_identity)
         now = datetime.now()
         if capability_id == TRADING_SESSIONS_CAPABILITY:
@@ -1969,18 +2036,8 @@ class UnifiedPostgresCacheStore:
         start, end = ranking_request_bounds(identity)
         limit = int(identity["limit"])
         miss = CacheReadResult(CACHE_MISS, (), RANKING_SAMPLE_SCOPE, start, end, {})
-        prefix = f"{RANKING_SAMPLE_SCOPE}|limit="
-        winner = None
-        for entry in self.coverage.find_ranking_samples(capability, start, end):
-            suffix = entry.scope_identity.removeprefix(prefix)
-            if suffix.isascii() and suffix.isdecimal():
-                try:
-                    cap = int(suffix)
-                except ValueError:
-                    continue
-                if cap >= limit and entry.scope_identity == _ranking_sample_scope(cap):
-                    winner = entry
-                    break
+        candidates = self.coverage.find_exact_samples(capability, RANKING_SAMPLE_SCOPE, start, end)
+        winner, cap = _find_bounded_sample(candidates, RANKING_SAMPLE_SCOPE, limit)
         if winner is None or not _is_fresh(policy, winner.fresh_until, datetime.now()) or not 0 < winner.row_count <= cap:
             return miss
         source = {key: value for key, value in winner.source_json.items() if key != "research_ranking"}
@@ -2002,6 +2059,81 @@ class UnifiedPostgresCacheStore:
         if receipt != _ranking_sample_receipt(capability, captured_identity, payloads, source, provider):
             return miss
         return CacheReadResult(CACHE_HIT, payloads[:limit], winner.scope_identity, start, end, {"research_ranking": receipt})
+
+    def _read_connect_sample(self, policy: CachePolicy, request_identity: dict[str, object]) -> CacheReadResult:
+        capability = policy.capability_id
+        identity = connect_request_identity(capability, request_identity)
+        scope = _connect_sample_scope(capability, identity)
+        start, end = connect_request_bounds(identity)
+        miss = CacheReadResult(CACHE_MISS, (), scope, start, end, {})
+        candidates = self.coverage.find_exact_samples(capability, scope, start, end)
+        limit = None
+        if capability == CONNECT_TOP10:
+            limit = int(identity["limit"])
+            winner, cap = _find_bounded_sample(candidates, scope, limit)
+            if winner is None or winner.row_count > cap:
+                return miss
+            captured = {**identity, "limit": cap}
+        else:
+            winner = next((entry for entry in candidates if entry.scope_identity == scope), None)
+            captured = identity
+        if winner is None or winner.row_count <= 0 or not _is_fresh(policy, winner.fresh_until, datetime.now()):
+            return miss
+        receipt = winner.source_json.get("connect_sample")
+        source = {key: value for key, value in winner.source_json.items() if key != "connect_sample"}
+        if not isinstance(receipt, dict) or not _has_connect_sample_source(capability, source):
+            return miss
+        origin = receipt.get("source_request")
+        if not isinstance(origin, dict):
+            return miss
+        if origin != captured and (capability != CONNECT_TARGETS or origin != {**captured, "direction": ""}):
+            return miss
+        digest = receipt.get("rowset_sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            return miss
+        rows = self.rows.read(capability, start, end, _policy_ignores_ttl(policy), _connect_sample_rowset(digest),
+                              source_sha256=_trading_session_digest(winner.source_json))
+        validate = connect_top10_payloads if capability == CONNECT_TOP10 else connect_target_payloads
+        if len(rows) != winner.row_count or rows != validate(captured, rows):
+            return miss
+        if receipt != _connect_sample_receipt(capability, captured, origin, rows, source):
+            return miss
+        return CacheReadResult(CACHE_HIT, rows[:limit], winner.scope_identity, start, end, {"connect_sample": receipt})
+
+    def _write_connect_sample(
+        self, policy: CachePolicy, request_identity: dict[str, object], items: Sequence[object], report: ContractReport,
+    ) -> CacheWriteResult:
+        if request_identity.get("market_scope") != CONNECT_MARKET_SCOPE:
+            raise ValueError("互联互通写入需要已核验的沪深北向和香港南向范围")
+        capability = policy.capability_id
+        identity = connect_request_identity(capability, request_identity)
+        source = _source_json(report)
+        if not _has_connect_sample_source(capability, source):
+            return CacheWriteResult(CACHE_SKIP, 0, 0)
+        validate = connect_top10_payloads if capability == CONNECT_TOP10 else connect_target_payloads
+        payloads = validate(identity, items)
+        if not payloads:
+            return CacheWriteResult(CACHE_SKIP, 0, 0)
+        samples = [(identity, payloads)]
+        if capability == CONNECT_TARGETS and identity["direction"] == "":
+            samples.extend(({**identity, "direction": direction}, tuple(row for row in payloads if row["direction"] == direction))
+                           for direction in ("northbound", "southbound"))
+        start, end = connect_request_bounds(identity)
+        fresh = _fresh_until_from_ttl(datetime.now(), policy.ttl_seconds)
+        rows, coverages = [], []
+        for selection, sample in samples:
+            receipt = _connect_sample_receipt(capability, selection, identity, sample, source)
+            source_json = {**source, "connect_sample": receipt}
+            prefix = _connect_sample_rowset(receipt["rowset_sha256"])
+            scope = _connect_sample_scope(capability, selection)
+            if capability == CONNECT_TOP10:
+                scope = f"{scope}|limit={identity['limit']}"
+            rows.extend((datetime.fromisoformat(str(row["trade_date"])) if capability == CONNECT_TOP10 else start,
+                         f"{prefix}|position={index:018d}", row, source_json, fresh) for index, row in enumerate(sample))
+            coverages.append((CacheScope(scope, {}, start, end), len(sample), fresh, source_json))
+        rows_ok = self.rows.upsert_many(capability, rows)
+        coverage_ok = rows_ok and self.coverage.upsert_many(capability, coverages)
+        return CacheWriteResult("write" if coverage_ok else CACHE_SKIP, len(rows) if rows_ok else 0, len(coverages) if coverage_ok else 0)
 
     def _write_ranking_sample(
         self, policy: CachePolicy, request_identity: dict[str, object], items: Sequence[object], report: ContractReport,
@@ -2269,6 +2401,11 @@ class UnifiedPostgresCacheStore:
 
     def write(self, capability_id: str, request_identity: dict[str, object], items: Sequence[object], report: ContractReport) -> CacheWriteResult:
         reject_in_strict_public_read(f"cache_write:{capability_id}")
+        if capability_id in CONNECT_HANDLERS:
+            policy = self.policies.get(capability_id)
+            if policy is None or not policy.write_enabled:
+                return CacheWriteResult(CACHE_SKIP, 0, 0)
+            return self._write_connect_sample(policy, request_identity, items, report)
         if capability_id in RANKING_HANDLERS:
             policy = self.policies.get(capability_id)
             if policy is None or not policy.write_enabled:
