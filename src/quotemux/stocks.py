@@ -32,6 +32,7 @@ from quotemux.source_packages.installed_derived_core import load_installed_deriv
 from quotemux.provider_timeout.runtime import run_provider_request
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.stock_reference_authority import (
+    LEGACY_CATALOG_REFRESH_PAUSED,
     REQUIRED_AUTHORITY_SHARDS,
     StockAuthorityInputError,
     StockReferenceReconciliationResult,
@@ -1741,15 +1742,7 @@ class QuoteMuxStocks:
             and offset == 0
         )
         if is_authority_refresh:
-            reconciliation = _refresh_tushare_authoritative_catalog(self._settings)
-            items = [
-                item
-                for item in get_local_stock_catalog([], "", "", "", True)
-                if _catalog_item_in_scope(item)
-            ]
-            if reconciliation.candidate_count > 0 and items == []:
-                raise RuntimeError("authoritative stock catalog committed but could not be read")
-            return items[: ensure_limit(limit)]
+            raise StockAuthorityInputError(LEGACY_CATALOG_REFRESH_PAUSED)
         items = [
             item
             for item in get_local_stock_catalog(
