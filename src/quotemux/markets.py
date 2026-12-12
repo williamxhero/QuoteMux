@@ -17,7 +17,9 @@ from quotemux.source_packages.registry import get_default_source_package_registr
 from quotemux.settings import QuoteMuxSettings
 from quotemux.stock_scope import (
     BLOCK_TRADES_CAPABILITY, DRAGON_TIGER_CAPABILITY, DRAGON_TIGER_INSTITUTIONS_CAPABILITY,
-    SCOPED_MARKET_EVENT_KEYS, STOCK_FINANCIAL_MARKET_SCOPE, scoped_stock_code, scoped_stock_item_code,
+    HOT_MONEY_DETAILS_CAPABILITY, HOT_MONEY_SAMPLE_PROBE_LIMIT, HOT_MONEY_SAMPLE_SCOPE,
+    SCOPED_MARKET_EVENT_KEYS, STOCK_FINANCIAL_MARKET_SCOPE,
+    hot_money_name_matches, hot_money_sample_dates, hot_money_sample_name, scoped_stock_code, scoped_stock_item_code,
     stock_event_in_scope,
 )
 from quotemux.store import load_store_result, store_result
@@ -329,30 +331,43 @@ class QuoteMuxMarkets:
             ("tushare", "akshare"), trade_date, start_date, end_date, code, limit, refresh=refresh,
         )
 
-    def _get_scoped_market_event[T: (BlockTradeItem, DragonTigerItem, DragonTigerInstitutionItem)](
+    def _get_scoped_market_event[T: (BlockTradeItem, DragonTigerItem, DragonTigerInstitutionItem, HotMoneyDetailItem)](
         self, capability_id: str, handler_name: str, model_type: type[T], sort_key: Callable[[T], tuple],
-        order: tuple[str, ...], trade_date: str, start_date: str, end_date: str, code: str, limit: int,
+        order: tuple[str, ...], trade_date: str, start_date: str, end_date: str, selection: str, limit: int,
         *, refresh: bool,
     ) -> tuple[list[T], ContractReport]:
-        requested_code = scoped_stock_code(code) if code.strip() else ""
-        fetch_limit = max(10_000, ensure_limit(limit)) + 1
-        label = "大宗交易" if capability_id == BLOCK_TRADES_CAPABILITY else "龙虎榜"
-        end = parse_date_text(trade_date or end_date or start_date or _today_text())
-        if end is None:
-            raise ValueError(f"{label}查询需要有效日期区间")
-        first_day = trade_date or start_date or end_date
-        start = parse_date_text(first_day) if first_day else end - timedelta(days=30)
-        if start is None or start > end:
-            raise ValueError(f"{label}查询需要有效日期区间")
+        actual_limit = ensure_limit(limit)
+        sampled = capability_id == HOT_MONEY_DETAILS_CAPABILITY
+        requested_name = hot_money_sample_name(selection) if sampled else ""
+        requested_code = scoped_stock_code(selection) if not sampled and selection.strip() else ""
+        if sampled:
+            label = "游资明细"
+            start, end = hot_money_sample_dates(trade_date, start_date, end_date)
+            fetch_limit = HOT_MONEY_SAMPLE_PROBE_LIMIT
+            scope = {"name": requested_name, "sample_scope": HOT_MONEY_SAMPLE_SCOPE}
+            provider_selection = requested_name
+        else:
+            label = "大宗交易" if capability_id == BLOCK_TRADES_CAPABILITY else "龙虎榜"
+            end = parse_date_text(trade_date or end_date or start_date or _today_text())
+            if end is None:
+                raise ValueError(f"{label}查询需要有效日期区间")
+            first_day = trade_date or start_date or end_date
+            start = parse_date_text(first_day) if first_day else end - timedelta(days=30)
+            if start is None or start > end:
+                raise ValueError(f"{label}查询需要有效日期区间")
+            fetch_limit = max(10_000, actual_limit) + 1
+            scope = {"code": requested_code}
+            provider_selection = requested_code
         store_identity = {
-            "start_date": start.isoformat(), "end_date": end.isoformat(), "code": requested_code,
-            "market_scope": STOCK_FINANCIAL_MARKET_SCOPE,
+            "start_date": start.isoformat(), "end_date": end.isoformat(),
+            "market_scope": STOCK_FINANCIAL_MARKET_SCOPE, **scope,
         }
 
         if not refresh:
             cached, read = load_store_result(
                 capability_id, store_identity, model_type,
-                payload_filter=lambda payload: stock_event_in_scope(payload, requested_code),
+                payload_filter=lambda payload: stock_event_in_scope(payload, requested_code)
+                and (not sampled or hot_money_name_matches(payload.get("name"), requested_name)),
             )
             if read.hit:
                 return sorted(cached, key=sort_key), ContractReport.empty(capability_id).with_store_stats(hit=True)
@@ -361,7 +376,7 @@ class QuoteMuxMarkets:
 
         def fetch(package_id: str) -> list[T]:
             raw_items = _source_package_call(
-                package_id, handler_name, "", start.isoformat(), end.isoformat(), requested_code, fetch_limit,
+                package_id, handler_name, "", start.isoformat(), end.isoformat(), provider_selection, fetch_limit,
             )
             if len(raw_items) >= fetch_limit:
                 raise RuntimeError(f"{label}来源结果达到上限，无法证明范围完整")
@@ -370,6 +385,8 @@ class QuoteMuxMarkets:
                 if not stock_event_in_scope(raw_item, requested_code):
                     continue
                 item = model_type.model_validate(raw_item)
+                if sampled and not hot_money_name_matches(item.name, requested_name):
+                    continue
                 day = parse_date_text(item.trade_date)
                 if day is not None and start <= day <= end:
                     items.append(item.model_copy(update={"code": scoped_stock_item_code(raw_item), "trade_date": day.isoformat()}))
@@ -436,20 +453,19 @@ class QuoteMuxMarkets:
         return items[offset: offset + ensure_limit(limit)]
 
     def get_hot_money_details(self, trade_date: str, start_date: str, end_date: str, name: str, limit: int, offset: int) -> list[HotMoneyDetailItem]:
-        store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date, "name": name, "limit": limit, "offset": offset}
-        actual_limit = ensure_limit(limit)
-        handlers = {
-            "get_hot_money_details": lambda instance: lambda: _source_package_call(instance.package_id, "get_hot_money_details", trade_date, start_date, end_date, name, actual_limit),
-        }
-        items = self._store_list(
-            "markets.participants.hot_money.details",
-            store_identity,
-            HotMoneyDetailItem,
-            ("trade_date", "name", "code"),
-            ("trade_date", "name", "code"),
-            lambda: self._source_list("markets.participants.hot_money.details", handlers, ("tushare",), ("trade_date", "name", "code")),
+        items, _ = self.get_hot_money_details_with_report(trade_date, start_date, end_date, name, limit, offset)
+        return items[offset: offset + limit]
+
+    def get_hot_money_details_with_report(
+        self, trade_date: str, start_date: str, end_date: str, name: str, limit: int, offset: int, *, refresh: bool = False,
+    ) -> tuple[list[HotMoneyDetailItem], ContractReport]:
+        if offset < 0:
+            raise ValueError("offset 不能为负数")
+        return self._get_scoped_market_event(
+            HOT_MONEY_DETAILS_CAPABILITY, "get_hot_money_details", HotMoneyDetailItem,
+            lambda item: (item.trade_date, item.name, item.code),
+            ("tushare",), trade_date, start_date, end_date, name, limit, refresh=refresh,
         )
-        return items[offset: offset + actual_limit]
 
     def get_open_auctions(self, codes: str, trade_date: str) -> list[AuctionItem]:
         store_identity = {"code": codes, "trade_date": trade_date}

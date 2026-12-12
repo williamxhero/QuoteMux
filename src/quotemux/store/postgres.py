@@ -6,6 +6,7 @@ import hashlib
 import json
 from threading import Lock
 from typing import Sequence
+from urllib.parse import quote
 
 import pandas as pd
 from psycopg.types.json import Jsonb
@@ -14,10 +15,10 @@ from pydantic import BaseModel
 from quotemux.capabilities import get_capability_config_root, get_capability_definition, is_independently_configurable_capability_id, list_capability_definitions
 from quotemux.reports import ContractReport
 from quotemux.stock_scope import (
-    BLOCK_TRADES_CAPABILITY, DRAGON_TIGER_INSTITUTIONS_CAPABILITY, MARKET_EVENT_CACHE_SCOPE,
-    SCOPED_MARKET_EVENT_KEYS,
+    BLOCK_TRADES_CAPABILITY, DRAGON_TIGER_INSTITUTIONS_CAPABILITY, HOT_MONEY_DETAILS_CAPABILITY,
+    HOT_MONEY_SAMPLE_PROBE_LIMIT, HOT_MONEY_SAMPLE_SCOPE, MARKET_EVENT_CACHE_SCOPE, SCOPED_MARKET_EVENT_KEYS,
     STOCK_FINANCIAL_MARKET_SCOPE, STOCK_FINANCIAL_SCOPED_COVERAGE,
-    scoped_stock_code, scoped_stock_item_code, stock_event_in_scope,
+    hot_money_name_matches, hot_money_sample_name, scoped_stock_code, scoped_stock_item_code, stock_event_in_scope,
 )
 from quotemux.store.cache_db import execute_many, execute_sql, query_dataframe
 from quotemux.store.default_update_policy import cache_enabled_from_ttl_days, get_capability_update_policy_default, ttl_seconds_from_days
@@ -319,8 +320,6 @@ def _key_fields_for_capability(capability_id: str) -> tuple[str, ...]:
         return SCOPED_MARKET_EVENT_KEYS[capability_id]
     if capability_id == "markets.participants.hot_money":
         return ("name",)
-    if capability_id == "markets.participants.hot_money.details":
-        return ("trade_date", "name", "code")
     if capability_id.startswith("rankings.research."):
         if capability_id == "rankings.research.broker_monthly_picks":
             return ("trade_month", "code", "institution")
@@ -862,11 +861,16 @@ class CacheCoverageRepository:
                    updated_at at time zone current_setting('TimeZone') as updated_at
             from capability_cache_coverage
             where capability_id = %s and time_end >= %s and time_start <= %s
-              and (scope_identity in (%s, %s) or (%s and scope_identity like %s escape '\\'))
+              and (
+                    scope_identity = %s or (%s and (
+                        scope_identity = %s or (%s and scope_identity like %s escape '\\')
+                    ))
+                  )
             """,
             (
                 capability_id, scope.time_start, scope.time_end,
-                MARKET_EVENT_CACHE_SCOPE, scope.scope_identity, scope.scope_identity == MARKET_EVENT_CACHE_SCOPE,
+                scope.scope_identity, capability_id != HOT_MONEY_DETAILS_CAPABILITY,
+                MARKET_EVENT_CACHE_SCOPE, scope.scope_identity == MARKET_EVENT_CACHE_SCOPE,
                 _sql_like_descendant_prefix(MARKET_EVENT_CACHE_SCOPE),
             ),
         )
@@ -1173,6 +1177,11 @@ def _request_scopes(policy: CachePolicy, request_identity: dict[str, object]) ->
         and request_identity.get("market_scope") == STOCK_FINANCIAL_MARKET_SCOPE
         else ""
     )
+    if policy.capability_id == HOT_MONEY_DETAILS_CAPABILITY and market_scope:
+        name = hot_money_sample_name(request_identity.get("name", ""))
+        if request_identity.get("sample_scope") != HOT_MONEY_SAMPLE_SCOPE:
+            raise ValueError("游资明细沪深凭据缺少来源采样范围")
+        return (CacheScope(_hot_money_scope_identity(name), {"name": name}, time_start, time_end),)
     if policy.request_scope_fields == ():
         return (CacheScope(market_scope, {}, time_start, time_end),)
     scopes: list[CacheScope] = [CacheScope("", {}, time_start, time_end)]
@@ -1253,6 +1262,20 @@ def _market_event_receipt_key(capability_id: str, field: str) -> str:
     return f"{prefix}_{field}"
 
 
+def _hot_money_scope_identity(name: str) -> str:
+    return f"{MARKET_EVENT_CACHE_SCOPE}|sample_scope={HOT_MONEY_SAMPLE_SCOPE}|name={quote(name, safe='')}"
+
+
+def _hot_money_sample_contract(name: str, start: datetime, end: datetime) -> dict[str, object]:
+    return {
+        "scope": HOT_MONEY_SAMPLE_SCOPE,
+        "name": name,
+        "start_date": start.date().isoformat(),
+        "end_date": end.date().isoformat(),
+        "provider_probe_limit": HOT_MONEY_SAMPLE_PROBE_LIMIT,
+    }
+
+
 def _market_event_row_key(capability_id: str, payload: dict[str, object]) -> str:
     # JSON keeps delimiters inside a source field from aliasing another event.
     fields = [payload.get(field) for field in SCOPED_MARKET_EVENT_KEYS[capability_id]]
@@ -1275,9 +1298,12 @@ def _ordered_market_event_rows(capability_id: str, payloads: Sequence[dict[str, 
     return sorted(payloads, key=lambda item: _market_event_row_key(capability_id, item))
 
 
-def _market_event_rowset_digest(capability_id: str, payloads: Sequence[dict[str, object]]) -> str:
+def _market_event_rowset_digest(
+    capability_id: str, payloads: Sequence[dict[str, object]], sample: dict[str, object] | None = None,
+) -> str:
     ordered = _ordered_market_event_rows(capability_id, payloads)
-    encoded = json.dumps(ordered, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    document = ordered if sample is None else {"sample": sample, "items": ordered}
+    encoded = json.dumps(document, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
@@ -1497,7 +1523,11 @@ class UnifiedPostgresCacheStore:
 
     def _read_scoped_market_events(self, policy: CachePolicy, scope: CacheScope, now: datetime) -> CacheReadResult:
         capability_id = policy.capability_id
+        sampled = capability_id == HOT_MONEY_DETAILS_CAPABILITY
         coverages = self.coverage.find_scoped_market_event_overlaps(capability_id, scope)
+        if sampled:
+            # A wider date window can rank a different roster.
+            coverages = tuple(c for c in coverages if (c.time_start, c.time_end) == (scope.time_start, scope.time_end))
         newest = _latest_market_event_coverage(capability_id, scope, coverages)
         if (
             newest is not None
@@ -1510,7 +1540,7 @@ class UnifiedPostgresCacheStore:
                 items = tuple(
                     payload for payload in payloads
                     if scope.time_start <= build_time_key(payload, "trade_date") <= scope.time_end
-                    and _payload_matches_scope(payload, scope)
+                    and (sampled or _payload_matches_scope(payload, scope))
                 )
                 self.audit.write(
                     capability_id, "cache_hit", scope.scope_identity, scope.time_start, scope.time_end,
@@ -1518,7 +1548,10 @@ class UnifiedPostgresCacheStore:
                 )
                 return CacheReadResult(
                     CACHE_HIT, items, scope.scope_identity, scope.time_start, scope.time_end,
-                    {_market_event_receipt_key(capability_id, "rowset_sha256"): digest, "row_count": len(items)},
+                    {
+                        _market_event_receipt_key(capability_id, "rowset_sha256"): digest, "row_count": len(items),
+                        **({"hot_money_sample": newest.source_json["hot_money_sample"]} if sampled else {}),
+                    },
                 )
         self.audit.write(capability_id, "cache_miss", scope.scope_identity, scope.time_start, scope.time_end, {})
         return CacheReadResult(CACHE_MISS, (), scope.scope_identity, scope.time_start, scope.time_end, {})
@@ -1535,10 +1568,22 @@ class UnifiedPostgresCacheStore:
             f"{MARKET_EVENT_CACHE_SCOPE}|rowset={digest}",
         )
         source_code = coverage.scope_identity.partition("|code=")[2]
+        sample = None
+        if capability_id == HOT_MONEY_DETAILS_CAPABILITY:
+            sample = coverage.source_json.get("hot_money_sample")
+            if not isinstance(sample, dict) or not isinstance(sample.get("name"), str):
+                return None
+            name = sample["name"]
+            if (
+                coverage.scope_identity != _hot_money_scope_identity(name)
+                or sample != _hot_money_sample_contract(name, coverage.time_start, coverage.time_end)
+                or not all(hot_money_name_matches(payload.get("name"), name) for payload in payloads)
+            ):
+                return None
         if (
             len(payloads) != coverage.row_count
             or not all(stock_event_in_scope(payload, source_code) for payload in payloads)
-            or _market_event_rowset_digest(capability_id, payloads) != digest
+            or _market_event_rowset_digest(capability_id, payloads, sample) != digest
         ):
             return None
         return payloads
@@ -1546,6 +1591,8 @@ class UnifiedPostgresCacheStore:
     def scoped_market_event_covered_ranges(self, policy: CachePolicy, scope: CacheScope) -> tuple[tuple[datetime, datetime], ...]:
         capability_id = policy.capability_id
         coverages = self.coverage.find_scoped_market_event_overlaps(capability_id, scope)
+        if capability_id == HOT_MONEY_DETAILS_CAPABILITY:
+            coverages = tuple(c for c in coverages if (c.time_start, c.time_end) == (scope.time_start, scope.time_end))
         now = datetime.now()
         result = []
         for coverage in coverages:
@@ -1652,12 +1699,22 @@ class UnifiedPostgresCacheStore:
     def write(self, capability_id: str, request_identity: dict[str, object], items: Sequence[object], report: ContractReport) -> CacheWriteResult:
         reject_in_strict_public_read(f"cache_write:{capability_id}")
         scoped_event = capability_id in SCOPED_MARKET_EVENT_KEYS
+        sampled = capability_id == HOT_MONEY_DETAILS_CAPABILITY
+        sample = None
         if scoped_event:
             if request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
                 raise ValueError(f"{capability_id} 写入仅支持沪深范围")
-            code = str(request_identity.get("code", "")).strip()
-            requested_code = scoped_stock_code(code) if code else ""
-            request_identity = {**request_identity, "code": requested_code}
+            if sampled:
+                name = hot_money_sample_name(request_identity.get("name", ""))
+                if request_identity.get("sample_scope") != HOT_MONEY_SAMPLE_SCOPE:
+                    raise ValueError("游资明细沪深写入缺少来源采样范围")
+                if len(items) >= HOT_MONEY_SAMPLE_PROBE_LIMIT:
+                    return CacheWriteResult(CACHE_SKIP, 0, 0)
+                requested_code = ""
+            else:
+                code = str(request_identity.get("code", "")).strip()
+                requested_code = scoped_stock_code(code) if code else ""
+                request_identity = {**request_identity, "code": requested_code}
         policy = self.policies.get(capability_id)
         if policy is None or not policy.write_enabled:
             self.audit.write(capability_id, "cache_skip", "", None, None, {"reason": "policy_disabled"})
@@ -1669,9 +1726,14 @@ class UnifiedPostgresCacheStore:
         typed_payloads = [payload for payload in payloads if isinstance(payload, dict)]
         if scoped_event:
             start, end = _time_range_from_request(request_identity)
+            if sampled:
+                sample = _hot_money_sample_contract(name, start, end)
+                source_json["hot_money_sample"] = sample
             current_trades = {}
             for payload in typed_payloads:
                 if not stock_event_in_scope(payload, requested_code):
+                    continue
+                if sampled and not hot_money_name_matches(payload.get("name"), name):
                     continue
                 day = build_time_key(payload, "trade_date")
                 if start <= day <= end:
@@ -1682,7 +1744,7 @@ class UnifiedPostgresCacheStore:
                 return CacheWriteResult(CACHE_SKIP, 0, 0)
             if capability_id == DRAGON_TIGER_INSTITUTIONS_CAPABILITY:
                 typed_payloads = _ordered_market_event_rows(capability_id, typed_payloads)
-            rowset_digest = _market_event_rowset_digest(capability_id, typed_payloads)
+            rowset_digest = _market_event_rowset_digest(capability_id, typed_payloads, sample)
             source_json[_market_event_receipt_key(capability_id, "rowset_sha256")] = rowset_digest
             source_json[_market_event_receipt_key(capability_id, "stored_at")] = datetime.now(timezone.utc).isoformat()
         member_receipt = None
@@ -1729,7 +1791,10 @@ class UnifiedPostgresCacheStore:
             ),)
         else:
             scopes = _request_scopes(policy, request_identity)
-        coverages = _build_actual_coverage_rows(policy, scopes, typed_payloads, fresh_until, source_json)
+        if sampled:
+            coverages = [(first_scope, len(typed_payloads), fresh_until, source_json) for first_scope in scopes]
+        else:
+            coverages = _build_actual_coverage_rows(policy, scopes, typed_payloads, fresh_until, source_json)
         coverage_ok = self.coverage.upsert_many(capability_id, coverages)
         status = "write" if rows_ok and coverage_ok else CACHE_SKIP
         first_scope = scopes[0]
