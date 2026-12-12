@@ -9,11 +9,17 @@ _SH = {"SH", "SHSE", "SSE", "XSHG"}
 _SZ = {"SZ", "SZSE", "XSHE"}
 STOCK_FINANCIAL_MARKET_SCOPE = "SHSE,SZSE"
 BLOCK_TRADES_CAPABILITY = "markets.events.block_trades"
-BLOCK_TRADE_KEY_FIELDS = ("trade_date", "code", "buyer", "seller", "price", "volume", "amount")
-BLOCK_TRADE_CACHE_SCOPE = f"market_scope={STOCK_FINANCIAL_MARKET_SCOPE}"
+DRAGON_TIGER_CAPABILITY = "markets.participants.dragon_tiger"
+DRAGON_TIGER_INSTITUTIONS_CAPABILITY = "markets.participants.dragon_tiger.institutions"
+SCOPED_MARKET_EVENT_KEYS = {
+    BLOCK_TRADES_CAPABILITY: ("trade_date", "code", "buyer", "seller", "price", "volume", "amount"),
+    DRAGON_TIGER_CAPABILITY: ("trade_date", "code", "reason"),
+    DRAGON_TIGER_INSTITUTIONS_CAPABILITY: ("trade_date", "code", "institution_count"),
+}
+MARKET_EVENT_CACHE_SCOPE = f"market_scope={STOCK_FINANCIAL_MARKET_SCOPE}"
 CONCEPT_VALUE_MARKET_SCOPE = "SHSE,SZSE/derived_core-daily-v1"
 STOCK_FINANCIAL_SCOPED_COVERAGE = frozenset({
-    BLOCK_TRADES_CAPABILITY,
+    *SCOPED_MARKET_EVENT_KEYS,
     "stocks.catalog.archive",
     "stocks.indicators.ah_comparisons",
     "stocks.indicators.risk_flags",
@@ -72,7 +78,7 @@ def scoped_stock_item_code(item: object) -> str:
     return code
 
 
-def block_trade_in_scope(item: object, requested_code: str = "") -> bool:
+def stock_event_in_scope(item: object, requested_code: str = "") -> bool:
     try:
         code = scoped_stock_item_code(item)
     except ValueError:

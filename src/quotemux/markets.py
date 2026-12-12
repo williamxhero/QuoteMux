@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from platform_models import AuctionItem, BlockTradeItem, ConnectActiveTop10Item, ConnectCapitalFlowItem, ConnectQuotaItem, DragonTigerInstitutionItem, DragonTigerItem, HotMoneyDetailItem, HotMoneyProfileItem, MarketCapitalFlowItem, TradingCalendarItem, TradingSessionItem
@@ -15,8 +16,9 @@ from quotemux.requests.markets import NextTradingDaysRequest, PreviousTradingDay
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.settings import QuoteMuxSettings
 from quotemux.stock_scope import (
-    BLOCK_TRADES_CAPABILITY, BLOCK_TRADE_KEY_FIELDS, STOCK_FINANCIAL_MARKET_SCOPE,
-    block_trade_in_scope, scoped_stock_code, scoped_stock_item_code,
+    BLOCK_TRADES_CAPABILITY, DRAGON_TIGER_CAPABILITY, DRAGON_TIGER_INSTITUTIONS_CAPABILITY,
+    SCOPED_MARKET_EVENT_KEYS, STOCK_FINANCIAL_MARKET_SCOPE, scoped_stock_code, scoped_stock_item_code,
+    stock_event_in_scope,
 )
 from quotemux.store import load_store_result, store_result
 from quotemux.strict_read import reject_in_strict_public_read
@@ -322,15 +324,26 @@ class QuoteMuxMarkets:
     def get_block_trades_with_report(
         self, trade_date: str, start_date: str, end_date: str, code: str, limit: int, *, refresh: bool = False,
     ) -> tuple[list[BlockTradeItem], ContractReport]:
+        return self._get_scoped_market_event(
+            BLOCK_TRADES_CAPABILITY, "get_block_trades", BlockTradeItem, _block_trade_sort_key,
+            ("tushare", "akshare"), trade_date, start_date, end_date, code, limit, refresh=refresh,
+        )
+
+    def _get_scoped_market_event[T: (BlockTradeItem, DragonTigerItem, DragonTigerInstitutionItem)](
+        self, capability_id: str, handler_name: str, model_type: type[T], sort_key: Callable[[T], tuple],
+        order: tuple[str, ...], trade_date: str, start_date: str, end_date: str, code: str, limit: int,
+        *, refresh: bool,
+    ) -> tuple[list[T], ContractReport]:
         requested_code = scoped_stock_code(code) if code.strip() else ""
         fetch_limit = max(10_000, ensure_limit(limit)) + 1
+        label = "大宗交易" if capability_id == BLOCK_TRADES_CAPABILITY else "龙虎榜"
         end = parse_date_text(trade_date or end_date or start_date or _today_text())
         if end is None:
-            raise ValueError("大宗交易查询需要有效日期区间")
+            raise ValueError(f"{label}查询需要有效日期区间")
         first_day = trade_date or start_date or end_date
         start = parse_date_text(first_day) if first_day else end - timedelta(days=30)
         if start is None or start > end:
-            raise ValueError("大宗交易查询需要有效日期区间")
+            raise ValueError(f"{label}查询需要有效日期区间")
         store_identity = {
             "start_date": start.isoformat(), "end_date": end.isoformat(), "code": requested_code,
             "market_scope": STOCK_FINANCIAL_MARKET_SCOPE,
@@ -338,75 +351,71 @@ class QuoteMuxMarkets:
 
         if not refresh:
             cached, read = load_store_result(
-                BLOCK_TRADES_CAPABILITY, store_identity, BlockTradeItem,
-                payload_filter=lambda payload: block_trade_in_scope(payload, requested_code),
+                capability_id, store_identity, model_type,
+                payload_filter=lambda payload: stock_event_in_scope(payload, requested_code),
             )
             if read.hit:
-                return sorted(cached, key=_block_trade_sort_key), ContractReport.empty(BLOCK_TRADES_CAPABILITY).with_store_stats(hit=True)
+                return sorted(cached, key=sort_key), ContractReport.empty(capability_id).with_store_stats(hit=True)
 
-        reject_in_strict_public_read(f"provider_request:{BLOCK_TRADES_CAPABILITY}")
+        reject_in_strict_public_read(f"provider_request:{capability_id}")
 
-        def fetch(package_id: str) -> list[BlockTradeItem]:
+        def fetch(package_id: str) -> list[T]:
             raw_items = _source_package_call(
-                package_id, "get_block_trades", "", start.isoformat(), end.isoformat(), requested_code, fetch_limit,
+                package_id, handler_name, "", start.isoformat(), end.isoformat(), requested_code, fetch_limit,
             )
             if len(raw_items) >= fetch_limit:
-                raise RuntimeError("大宗交易来源结果达到上限，无法证明范围完整")
+                raise RuntimeError(f"{label}来源结果达到上限，无法证明范围完整")
             items = []
             for raw_item in raw_items:
-                if not block_trade_in_scope(raw_item, requested_code):
+                if not stock_event_in_scope(raw_item, requested_code):
                     continue
-                item = BlockTradeItem.model_validate(raw_item)
+                item = model_type.model_validate(raw_item)
                 day = parse_date_text(item.trade_date)
                 if day is not None and start <= day <= end:
                     items.append(item.model_copy(update={"code": scoped_stock_item_code(raw_item), "trade_date": day.isoformat()}))
             return items
 
-        order = ("tushare", "akshare")
         handlers = {
-            "get_block_trades": lambda instance: lambda: fetch(instance.package_id),
+            handler_name: lambda instance: lambda: fetch(instance.package_id),
         }
+        request_builder = _build_named_event_requests if capability_id == BLOCK_TRADES_CAPABILITY else lambda items: [] if items else [()]
         items, fallback = run_fallback_chain_with_report(
-            BLOCK_TRADES_CAPABILITY, [], BLOCK_TRADE_KEY_FIELDS, _build_named_event_requests,
-            SourceInstanceExecutor(self._settings).build_steps(BLOCK_TRADES_CAPABILITY, handlers, order),
-            self._settings.get_contract_source_order(BLOCK_TRADES_CAPABILITY, order),
+            capability_id, [], SCOPED_MARKET_EVENT_KEYS[capability_id], request_builder,
+            SourceInstanceExecutor(self._settings).build_steps(capability_id, handlers, order),
+            self._settings.get_contract_source_order(capability_id, order),
         )
-        items = sorted(items, key=_block_trade_sort_key)
-        report = ContractReport.from_fallback_report(BLOCK_TRADES_CAPABILITY, fallback)
+        items = sorted(items, key=sort_key)
+        report = ContractReport.from_fallback_report(capability_id, fallback)
         if not items:
             return items, report.with_store_stats(miss=True)
-        write = store_result(BLOCK_TRADES_CAPABILITY, store_identity, items, report, report.quarantine_count)
+        write = store_result(capability_id, store_identity, items, report, report.quarantine_count)
         return items, report.with_store_stats(miss=True, write=write.status == "write")
 
     def get_dragon_tiger(self, trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[DragonTigerItem]:
-        store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date, "code": code, "limit": limit}
-        handlers = {
-            "get_dragon_tiger": lambda instance: lambda: _source_package_call(instance.package_id, "get_dragon_tiger", trade_date, start_date, end_date, code, ensure_limit(limit)),
-        }
-        items = self._store_list(
-            "markets.participants.dragon_tiger",
-            store_identity,
-            DragonTigerItem,
-            ("trade_date", "code", "reason"),
-            ("trade_date", "code", "reason"),
-            lambda: self._source_list("markets.participants.dragon_tiger", handlers, ("tushare", "akshare", "efinance"), ("trade_date", "code", "reason")),
-        )
+        items, _ = self.get_dragon_tiger_with_report(trade_date, start_date, end_date, code, limit)
         return items[: ensure_limit(limit)]
 
-    def get_dragon_tiger_institutions(self, trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[DragonTigerInstitutionItem]:
-        store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date, "code": code, "limit": limit}
-        handlers = {
-            "get_dragon_tiger_institutions": lambda instance: lambda: _source_package_call(instance.package_id, "get_dragon_tiger_institutions", trade_date, start_date, end_date, code, ensure_limit(limit)),
-        }
-        items = self._store_list(
-            "markets.participants.dragon_tiger.institutions",
-            store_identity,
-            DragonTigerInstitutionItem,
-            ("trade_date", "code", "institution_count"),
-            ("trade_date", "code"),
-            lambda: self._source_list("markets.participants.dragon_tiger.institutions", handlers, ("tushare", "akshare"), ("trade_date", "code", "institution_count")),
+    def get_dragon_tiger_with_report(
+        self, trade_date: str, start_date: str, end_date: str, code: str, limit: int, *, refresh: bool = False,
+    ) -> tuple[list[DragonTigerItem], ContractReport]:
+        return self._get_scoped_market_event(
+            DRAGON_TIGER_CAPABILITY, "get_dragon_tiger", DragonTigerItem,
+            lambda item: (item.trade_date, item.code, item.reason),
+            ("tushare", "akshare", "efinance"), trade_date, start_date, end_date, code, limit, refresh=refresh,
         )
+
+    def get_dragon_tiger_institutions(self, trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[DragonTigerInstitutionItem]:
+        items, _ = self.get_dragon_tiger_institutions_with_report(trade_date, start_date, end_date, code, limit)
         return items[: ensure_limit(limit)]
+
+    def get_dragon_tiger_institutions_with_report(
+        self, trade_date: str, start_date: str, end_date: str, code: str, limit: int, *, refresh: bool = False,
+    ) -> tuple[list[DragonTigerInstitutionItem], ContractReport]:
+        return self._get_scoped_market_event(
+            DRAGON_TIGER_INSTITUTIONS_CAPABILITY, "get_dragon_tiger_institutions", DragonTigerInstitutionItem,
+            lambda item: (item.trade_date, item.code),
+            ("tushare", "akshare"), trade_date, start_date, end_date, code, limit, refresh=refresh,
+        )
 
     def get_hot_money(self, name: str, tag: str, limit: int, offset: int) -> list[HotMoneyProfileItem]:
         store_identity = {"name": name, "tag": tag, "limit": limit, "offset": offset}
