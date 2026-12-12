@@ -11,6 +11,10 @@ from quotemux.runtime_core.executor import ProviderStep, SourceInstanceExecutor,
 from quotemux.common import ensure_limit
 from quotemux.fact_ref_writes import get_fact_ref_writer
 from quotemux.local_store import get_local_trading_calendar
+from quotemux.market_capital_flow import (
+    AKSHARE_MARKET_CAPITAL_FLOW_TARGET, MARKET_CAPITAL_FLOW_CAPABILITY, MARKET_CAPITAL_FLOW_HANDLER,
+    NativeMarketCapitalFlow, market_capital_flow_observation, market_capital_flow_window,
+)
 from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query
 from quotemux.reports import ContractReport
 from quotemux.requests.markets import NextTradingDaysRequest, PreviousTradingDaysRequest, TradingCalendarRequest, YearlyTradingCalendarRequest
@@ -27,7 +31,7 @@ from quotemux.stock_scope import (
     stock_event_in_scope,
 )
 from quotemux.store import load_store_result, store_result
-from quotemux.strict_read import reject_in_strict_public_read
+from quotemux.strict_read import is_strict_public_read, reject_in_strict_public_read
 from quotemux.trading_sessions import (
     TRADING_SESSIONS_CAPABILITY, TRADING_SESSION_KEYS, trading_session_codes, trading_session_payloads,
 )
@@ -87,14 +91,6 @@ def _build_missing_calendar_ranges(start_date: str, end_date: str, existing_date
     return items
 
 
-def _build_market_flow_requests(items: list[MarketCapitalFlowItem], trade_date: str, start_date: str, end_date: str) -> list[tuple[object, ...]]:
-    actual_trade_date = trade_date or (start_date if start_date != "" and start_date == end_date else "")
-    if actual_trade_date == "":
-        return [()] if items == [] else []
-    complete = any(item.trade_date == actual_trade_date and item.net_inflow is not None and item.main_inflow is not None and item.main_outflow is not None for item in items)
-    return [] if complete else [()]
-
-
 def _build_connect_flow_requests(items: list[ConnectCapitalFlowItem], trade_date: str, start_date: str, end_date: str) -> list[tuple[object, ...]]:
     actual_trade_date = trade_date or (start_date if start_date != "" and start_date == end_date else "")
     if actual_trade_date == "":
@@ -114,11 +110,6 @@ def _build_named_event_requests(items: list[object]) -> list[tuple[object, ...]]
 def _block_trade_sort_key(item: BlockTradeItem) -> tuple:
     amounts = tuple((value is None, value or 0.0) for value in (item.price, item.volume, item.amount))
     return item.trade_date, item.code, item.buyer, item.seller, amounts
-
-
-def _dedupe_market_flow_items(items: list[MarketCapitalFlowItem]) -> list[MarketCapitalFlowItem]:
-    keyed_items = {(format_date_value(item.trade_date), item.market): item.model_copy(update={"trade_date": format_date_value(item.trade_date)}) for item in items}
-    return [keyed_items[key] for key in sorted(keyed_items)]
 
 
 def _sum_optional_values(first: float | None, second: float | None) -> float | None:
@@ -192,23 +183,90 @@ class QuoteMuxMarkets:
         return items
 
     def get_main_capital_flow(self, trade_date: str, start_date: str, end_date: str) -> list[MarketCapitalFlowItem]:
-        store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date}
-        handlers = {
-            "get_market_capital_flow": lambda instance: lambda: _source_package_call(instance.package_id, "get_market_capital_flow", trade_date, start_date, end_date),
-        }
-        items, _ = execute_capability_query(
-            CapabilityQuerySpec(
-                capability_id="markets.indicators.main_capital_flow",
-                store_identity=store_identity,
-                model_type=MarketCapitalFlowItem,
-                key_fields=("market", "trade_date"),
-                sort_fields=("trade_date", "market"),
-                request_builder=lambda current_items: _build_market_flow_requests(current_items, trade_date, start_date, end_date),
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("markets.indicators.main_capital_flow", handlers, ("tushare", "akshare")),
-                source_order=self._settings.get_contract_source_order("markets.indicators.main_capital_flow", ("tushare", "akshare")),
-            )
+        items, _ = self.get_main_capital_flow_with_report(trade_date, start_date, end_date, allow_unproved_native=True)
+        return items
+
+    def get_main_capital_flow_with_report(
+        self, trade_date: str, start_date: str, end_date: str, *,
+        refresh: bool = False, allow_unproved_native: bool = False,
+    ) -> tuple[list[MarketCapitalFlowItem], ContractReport]:
+        capability = MARKET_CAPITAL_FLOW_CAPABILITY
+        start, end = market_capital_flow_window(trade_date, start_date, end_date)
+        today = _today_text()
+        identity = {"start_date": start or today, "end_date": end or today, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
+        cached, read = load_store_result(capability, identity, MarketCapitalFlowItem)
+        online_native_default = not start and allow_unproved_native and not is_strict_public_read() and not cached
+        if read.hit and (not refresh or not cached) and not online_native_default:
+            return cached, ContractReport.empty(capability).with_store_stats(hit=True)
+
+        reject_in_strict_public_read(f"provider_request:{capability}")
+        if start and start > today:
+            return [], ContractReport.empty(capability).with_store_stats(miss=True)
+        handler = MARKET_CAPITAL_FLOW_HANDLER
+        allowed = ("tushare", "akshare") if allow_unproved_native else ("akshare",)
+        request_args = (start, "", "") if trade_date else ("", start, end)
+        existing = {} if refresh else {item.trade_date: item for item in cached}
+        closed = set(read.provenance.get("closed_days", ()))
+        calendar_days = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).days + 1 if start else 0
+
+        def fetch(package_id: str) -> list[NativeMarketCapitalFlow]:
+            manifest = get_default_source_package_registry().get_manifest(package_id)
+            target = AKSHARE_MARKET_CAPITAL_FLOW_TARGET if package_id == "akshare" else f"quotemux_packages.tushare.source:{handler}"
+            if manifest.origin != "builtin" or manifest.get_handler_target(handler) != target:
+                return []
+            per_day = {}
+            for raw in _source_package_call(package_id, handler, *request_args):
+                item = market_capital_flow_observation(raw, package_id)
+                if item is None or item.trade_date in closed or item.trade_date > today:
+                    continue
+                if start and not start <= item.trade_date <= end:
+                    continue
+                day = item.trade_date
+                first = per_day.get(day, item)
+                per_day[day] = item if first == item else None
+            return [
+                NativeMarketCapitalFlow(**item.model_dump(), source_package=package_id)
+                for item in per_day.values() if item is not None
+            ]
+
+        def missing(items: list[NativeMarketCapitalFlow]) -> list[tuple[object, ...]]:
+            if not start:
+                return [] if items else [()]
+            seen = existing.keys() | {item.trade_date for item in items} | closed
+            return [] if len(seen) >= calendar_days else [()]
+
+        handlers = {handler: lambda instance: lambda: fetch(instance.package_id)}
+        steps = tuple(
+            step for step in SourceInstanceExecutor(self._settings).build_steps(capability, handlers, allowed)
+            if step.name in allowed
         )
-        return _dedupe_market_flow_items(items)
+        observations, fallback = run_fallback_chain_with_report(
+            capability, [], ("source_package", "trade_date"), missing, steps,
+            self._settings.get_contract_source_order(capability, allowed),
+        )
+        report = ContractReport.from_fallback_report(capability, fallback)
+        if not observations:
+            return list(existing.values()), report.with_store_stats(miss=True)
+
+        proved = [item for item in observations if item.source_package == "akshare" and item.trade_date not in existing]
+        write_count = 0
+        if proved:
+            publication = identity if start else {
+                **identity,
+                "start_date": min(item.trade_date for item in proved),
+                "end_date": max(item.trade_date for item in proved),
+            }
+            write = store_result(capability, publication, proved, report)
+            if write.status == "write":
+                write_count = write.coverage_count
+        for item in observations:
+            existing.setdefault(item.trade_date, MarketCapitalFlowItem(**item.model_dump()))
+        if not allow_unproved_native and start:
+            verified, after = load_store_result(capability, identity, MarketCapitalFlowItem)
+            if after.hit:
+                return verified, replace(report.with_store_stats(miss=True), store_write_count=write_count)
+            report = replace(report, degraded=True)
+        return [existing[day] for day in sorted(existing)], replace(report.with_store_stats(miss=True), store_write_count=write_count)
 
     def get_trading_calendar(self, request: TradingCalendarRequest) -> list[TradingCalendarItem]:
         items, _ = self.get_trading_calendar_with_report(request)

@@ -14,6 +14,11 @@ from pydantic import BaseModel
 
 from quotemux.capabilities import get_capability_config_root, get_capability_definition, is_independently_configurable_capability_id, list_capability_definitions
 from quotemux.reports import ContractReport
+from quotemux.market_capital_flow import (
+    AKSHARE_MARKET_CAPITAL_FLOW_ENDPOINT, MARKET_CAPITAL_FLOW_CAPABILITY, MARKET_CAPITAL_FLOW_HANDLER,
+    MARKET_CAPITAL_FLOW_SCOPE, market_capital_flow_closed_days, market_capital_flow_observation,
+    market_capital_flow_window,
+)
 from quotemux.stock_scope import (
     BLOCK_TRADES_CAPABILITY, DRAGON_TIGER_CAPABILITY, DRAGON_TIGER_INSTITUTIONS_CAPABILITY, HOT_MONEY_DETAILS_CAPABILITY,
     HOT_MONEY_SAMPLE_PROBE_LIMIT, HOT_MONEY_SAMPLE_SCOPE, MARKET_EVENT_CACHE_SCOPE, OPEN_AUCTIONS_CAPABILITY,
@@ -872,6 +877,21 @@ class CacheCoverageRepository:
         )
         return self._from_frame(frame)
 
+    def find_market_capital_flow_days(self, start: datetime, end: datetime) -> tuple[CacheCoverage, ...]:
+        if not _ensure_schema():
+            return ()
+        frame = query_dataframe(
+            """
+            select scope_identity, time_start, time_end, fresh_until, row_count, source_json
+            from capability_cache_coverage
+            where capability_id = %s and scope_identity = %s and time_start between %s and %s
+              and time_start = time_end and date_trunc('day', time_start) = time_start
+            order by time_start
+            """,
+            (MARKET_CAPITAL_FLOW_CAPABILITY, MARKET_CAPITAL_FLOW_SCOPE, start, end),
+        )
+        return self._from_frame(frame)
+
     def find_scoped_market_event_overlaps(self, capability_id: str, scope: CacheScope) -> tuple[CacheCoverage, ...]:
         if not _ensure_schema():
             return ()
@@ -928,7 +948,7 @@ class CacheCoverageRepository:
     def upsert_many(self, capability_id: str, coverages: Sequence[tuple[CacheScope, int, datetime, dict[str, object]]]) -> bool:
         if not _ensure_schema():
             return False
-        scoped_event = capability_id in SCOPED_MARKET_EVENT_KEYS
+        scoped_event = capability_id in SCOPED_MARKET_EVENT_KEYS or capability_id == MARKET_CAPITAL_FLOW_CAPABILITY
         allow_receipt_recovery = scoped_event and capability_id != BLOCK_TRADES_CAPABILITY
         stored_at_key = _market_event_receipt_key(capability_id, "stored_at")
         params = [
@@ -1491,6 +1511,38 @@ def _has_static_session_source(source_json: dict[str, object]) -> bool:
     )
 
 
+def _has_akshare_market_capital_flow_source(source_json: dict[str, object]) -> bool:
+    report = source_json.get("report")
+    if not isinstance(report, dict) or report.get("capability_id") != MARKET_CAPITAL_FLOW_CAPABILITY:
+        return False
+    instances = report.get("source_instance_reports")
+    return isinstance(instances, list) and any(
+        isinstance(instance, dict)
+        and instance.get("package_id") == "akshare"
+        and instance.get("handler") == MARKET_CAPITAL_FLOW_HANDLER
+        and type(instance.get("success_count")) is int
+        and instance["success_count"] > 0
+        for instance in instances
+    )
+
+
+def _market_capital_flow_receipt(payload: dict[str, object], source: dict[str, object]) -> dict[str, object]:
+    metadata = {
+        "scope": MARKET_CAPITAL_FLOW_SCOPE,
+        "market_scope": STOCK_FINANCIAL_MARKET_SCOPE,
+        "trade_date": payload["trade_date"],
+        "provider": "akshare",
+        "handler": MARKET_CAPITAL_FLOW_HANDLER,
+        "source_endpoint": AKSHARE_MARKET_CAPITAL_FLOW_ENDPOINT,
+        "source_report_sha256": _trading_session_digest(source),
+    }
+    return {**metadata, "rowset_sha256": _trading_session_digest({**metadata, "row": payload})}
+
+
+def _market_capital_flow_rowset_prefix(digest: str) -> str:
+    return f"{MARKET_CAPITAL_FLOW_SCOPE}|rowset={digest}"
+
+
 def _trading_session_receipt(
     code: str, day: str, payloads: Sequence[dict[str, object]], source: dict[str, object],
 ) -> dict[str, str]:
@@ -1580,6 +1632,8 @@ class UnifiedPostgresCacheStore:
         self.status = CacheStatusRepository()
 
     def read(self, capability_id: str, request_identity: dict[str, object]) -> CacheReadResult:
+        if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY and request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
+            return CacheReadResult(CACHE_MISS, (), "", None, None, {"reason": "market_scope_required"})
         if capability_id == TRADING_SESSIONS_CAPABILITY:
             trading_session_request_codes(request_identity)
         if capability_id == OPEN_AUCTIONS_CAPABILITY and request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
@@ -1592,6 +1646,8 @@ class UnifiedPostgresCacheStore:
             return self._read_index_catalog_observation(policy, request_identity)
         if capability_id == "indexes.members":
             return self._read_audited_index_members(policy, request_identity)
+        if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
+            return self._read_market_capital_flow(policy, request_identity)
         scopes = _request_scopes(policy, request_identity)
         now = datetime.now()
         if capability_id == TRADING_SESSIONS_CAPABILITY:
@@ -1797,6 +1853,101 @@ class UnifiedPostgresCacheStore:
                 result.append((start, end))
         return tuple(result)
 
+    def _read_market_capital_flow(self, policy: CachePolicy, request_identity: dict[str, object]) -> CacheReadResult:
+        start, end = market_capital_flow_window(
+            request_identity.get("trade_date", ""), request_identity.get("start_date", ""), request_identity.get("end_date", ""),
+        )
+        now = datetime.now()
+        today = now.date().isoformat()
+        start, end = start or today, end or today
+        start_day = datetime.fromisoformat(start)
+        end_day = datetime.fromisoformat(end)
+        scopes = self.coverage.find_market_capital_flow_days(start_day, min(end_day, datetime.fromisoformat(today)))
+        found = {}
+        for coverage in scopes:
+            if not _is_fresh(policy, coverage.fresh_until, now):
+                continue
+            verified = self._verified_market_capital_flow_day(policy, coverage)
+            if verified is not None:
+                found[verified["trade_date"]] = verified
+        expected = (end_day - start_day).days + 1
+        closed = market_capital_flow_closed_days(start, min(end, today)) if start <= today else set()
+        complete = len(found.keys() | closed) == expected
+        status = CACHE_HIT if complete else CACHE_PARTIAL_HIT if found else CACHE_MISS
+        return CacheReadResult(
+            status, tuple(found[day] for day in sorted(found) if day not in closed),
+            MARKET_CAPITAL_FLOW_SCOPE, start_day, end_day, {"closed_days": sorted(closed)},
+        )
+
+    def _verified_market_capital_flow_day(self, policy: CachePolicy, coverage: CacheCoverage) -> dict[str, object] | None:
+        source_json = coverage.source_json
+        receipt = source_json.get("market_capital_flow")
+        if coverage.row_count != 1 or not isinstance(receipt, dict) or not _has_akshare_market_capital_flow_source(source_json):
+            return None
+        if _market_event_stored_at(policy.capability_id, coverage) is None:
+            return None
+        digest = receipt.get("rowset_sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            return None
+        payloads = self.rows.read(
+            policy.capability_id, coverage.time_start, coverage.time_end, _policy_ignores_ttl(policy),
+            _market_capital_flow_rowset_prefix(digest), source_sha256=_trading_session_digest(source_json),
+        )
+        if len(payloads) != 1:
+            return None
+        payload, = payloads
+        observation = market_capital_flow_observation(payload)
+        if observation is None or observation.trade_date != coverage.time_start.date().isoformat() or payload != observation.model_dump():
+            return None
+        source = {key: value for key, value in source_json.items() if key != "market_capital_flow"}
+        return payload if receipt == _market_capital_flow_receipt(payload, source) else None
+
+    def _write_market_capital_flow(
+        self, policy: CachePolicy, request_identity: dict[str, object], items: Sequence[object], report: ContractReport,
+    ) -> CacheWriteResult:
+        if request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
+            raise ValueError("市场主力资金流写入仅接受沪深范围")
+        start, end = market_capital_flow_window(
+            request_identity.get("trade_date", ""), request_identity.get("start_date", ""), request_identity.get("end_date", ""),
+        )
+        if not start or not end:
+            raise ValueError("市场主力资金流写入需要有效日期范围")
+        source = _source_json(report)
+        if not _has_akshare_market_capital_flow_source(source):
+            return CacheWriteResult(CACHE_SKIP, 0, 0)
+
+        written_at = datetime.now()
+        today = written_at.date().isoformat()
+        fresh_until = _fresh_until_from_ttl(written_at, policy.ttl_seconds)
+        source[_market_event_receipt_key(policy.capability_id, "stored_at")] = datetime.now(timezone.utc).isoformat()
+        per_day = {}
+        for item in items:
+            observation = market_capital_flow_observation(item, "akshare")
+            if observation is None or not start <= observation.trade_date <= min(end, today):
+                continue
+            day = observation.trade_date
+            payload = observation.model_dump()
+            first = per_day.get(day, payload)
+            per_day[day] = payload if first == payload else None
+
+        rows = []
+        coverages = []
+        for day, payload in per_day.items():
+            if payload is None:
+                continue
+            date_key = datetime.fromisoformat(day)
+            receipt = _market_capital_flow_receipt(payload, source)
+            source_json = {**source, "market_capital_flow": receipt}
+            prefix = _market_capital_flow_rowset_prefix(str(receipt["rowset_sha256"]))
+            rows.append((date_key, prefix, payload, source_json, fresh_until))
+            coverages.append((CacheScope(MARKET_CAPITAL_FLOW_SCOPE, {}, date_key, date_key), 1, fresh_until, source_json))
+        if not rows:
+            return CacheWriteResult(CACHE_SKIP, 0, 0)
+        rows_ok = self.rows.upsert_many(policy.capability_id, rows)
+        coverage_ok = rows_ok and self.coverage.upsert_many(policy.capability_id, coverages)
+        status = "write" if coverage_ok else CACHE_SKIP
+        return CacheWriteResult(status, len(rows) if rows_ok else 0, len(coverages) if coverage_ok else 0)
+
     def _read_trading_sessions(
         self, policy: CachePolicy, scopes: tuple[CacheScope, ...], now: datetime,
     ) -> CacheReadResult:
@@ -1990,6 +2141,11 @@ class UnifiedPostgresCacheStore:
 
     def write(self, capability_id: str, request_identity: dict[str, object], items: Sequence[object], report: ContractReport) -> CacheWriteResult:
         reject_in_strict_public_read(f"cache_write:{capability_id}")
+        if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
+            policy = self.policies.get(capability_id)
+            if policy is None or not policy.write_enabled:
+                return CacheWriteResult(CACHE_SKIP, 0, 0)
+            return self._write_market_capital_flow(policy, request_identity, items, report)
         if capability_id == TRADING_SESSIONS_CAPABILITY:
             trading_session_request_codes(request_identity)
             policy = self.policies.get(capability_id)

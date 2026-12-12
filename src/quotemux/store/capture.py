@@ -83,6 +83,7 @@ from quotemux.source_packages.installed_derived_core import (
 )
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.index_scope import index_in_scope, index_item_in_scope, is_bse_market
+from quotemux.market_capital_flow import MARKET_CAPITAL_FLOW_CAPABILITY, MARKET_CAPITAL_FLOW_SCOPE, market_capital_flow_window
 from quotemux.stock_reference_authority import LEGACY_CATALOG_REFRESH_PAUSED
 from quotemux.stock_scope import (
     BLOCK_TRADES_CAPABILITY,
@@ -694,6 +695,12 @@ def _validate_capture_scope(capability_id: str, identity: dict[str, object]) -> 
         _session_capture_codes(identity)
         if identity.keys() - {"code", "codes", "market_scope"}:
             raise CaptureCheckpointError("交易时段请求包含不支持的范围字段")
+    if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
+        if identity.keys() - {"trade_date", "start_date", "end_date", "market_scope"}:
+            raise CaptureCheckpointError("市场主力资金流请求包含不支持的范围字段")
+        if identity.get("market_scope", STOCK_FINANCIAL_MARKET_SCOPE) != STOCK_FINANCIAL_MARKET_SCOPE:
+            raise CaptureCheckpointError("市场主力资金流采集仅支持沪深范围")
+        _market_capital_flow_capture_window(identity)
     if capability_id in SCOPED_MARKET_EVENT_KEYS:
         if identity.get("market_scope", STOCK_FINANCIAL_MARKET_SCOPE) != STOCK_FINANCIAL_MARKET_SCOPE:
             raise CaptureCheckpointError(f"{capability_id} 采集仅支持沪深范围")
@@ -723,6 +730,8 @@ def _require_market_event_scope(capability_id: str, identity: dict[str, object])
         raise CaptureCheckpointError(f"{capability_id} 请求清单缺少沪深范围")
     if capability_id == TRADING_SESSIONS_CAPABILITY and identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
         raise CaptureCheckpointError("交易时段请求清单缺少沪深范围")
+    if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY and identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
+        raise CaptureCheckpointError("市场主力资金流请求清单缺少沪深范围")
     if capability_id == HOT_MONEY_DETAILS_CAPABILITY and identity.get("sample_scope") != HOT_MONEY_SAMPLE_SCOPE:
         raise CaptureCheckpointError("游资明细请求清单缺少来源采样范围")
     if capability_id == OPEN_AUCTIONS_CAPABILITY:
@@ -747,6 +756,16 @@ def _auction_capture_codes(identity: dict[str, object]) -> tuple[str, ...]:
 def _session_capture_codes(identity: dict[str, object]) -> tuple[str, ...]:
     try:
         return trading_session_request_codes(identity)
+    except ValueError as exc:
+        raise CaptureCheckpointError(str(exc)) from exc
+
+
+def _market_capital_flow_capture_window(identity: dict[str, object]) -> tuple[str, str]:
+    values = tuple(identity.get(field, "") for field in ("trade_date", "start_date", "end_date"))
+    if any(not isinstance(value, str) for value in values):
+        raise CaptureCheckpointError("市场主力资金流请求需要有效日期")
+    try:
+        return market_capital_flow_window(*values)
     except ValueError as exc:
         raise CaptureCheckpointError(str(exc)) from exc
 
@@ -1218,7 +1237,9 @@ class CaptureRunRepository:
                 limit 1
             ) as latest on true
             """,
-            (root_capability_id, planned_time, root_capability_id in SCOPED_MARKET_EVENT_KEYS, checkpointed),
+            (root_capability_id, planned_time,
+             root_capability_id in SCOPED_MARKET_EVENT_KEYS or root_capability_id == MARKET_CAPITAL_FLOW_CAPABILITY,
+             checkpointed),
         )
         if _is_empty_dataframe(frame):
             if checkpointed:
@@ -2335,11 +2356,24 @@ def _market_recent_trading_day_requests(policy: CapturePolicy, capability_id: st
             for identity in samples if _single_date_missing(capability_id, identity)
         )
     identities = {
-        "markets.indicators.main_capital_flow": {"trade_date": "", "start_date": start_date, "end_date": end_date},
         "markets.connect.capital_flow": {"trade_date": "", "start_date": start_date, "end_date": end_date},
         "markets.connect.quotas": {"trade_date": "", "start_date": start_date, "end_date": end_date, "market_type": ""},
         "markets.connect.active_top10": {"trade_date": "", "start_date": start_date, "end_date": end_date, "market_type": "", "limit": 10000},
     }
+    if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
+        identity = {"start_date": start_date, "end_date": end_date, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
+        if recent_days:
+            identity = {**identity, "start_date": min(recent_days), "end_date": max(recent_days)}
+        read = get_postgres_cache_store().read(capability_id, identity)
+        if read.hit:
+            return ()
+        if recent_days:
+            observed = {item["trade_date"] for item in read.items}
+            missing = [day for day in recent_days if day not in observed]
+            if not missing:
+                return ()
+            identity = {**identity, "start_date": min(missing), "end_date": max(missing)}
+        return (CaptureRequest(capability_id, identity),)
     if capability_id == OPEN_AUCTIONS_CAPABILITY:
         samples = (
             {"codes": "", "trade_date": trade_date, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE,
@@ -2744,6 +2778,9 @@ def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datet
             return True
         if policy.capability_id == OPEN_AUCTIONS_CAPABILITY and previous.detail_json.get("sample_scope") != OPEN_AUCTION_SAMPLE_SCOPE:
             return True
+    if policy.capability_id == MARKET_CAPITAL_FLOW_CAPABILITY and previous is not None:
+        if previous.detail_json.get("market_capital_flow_scope") != MARKET_CAPITAL_FLOW_SCOPE:
+            return True
     if previous is not None and policy.capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES:
         _require_concept_membership_run_scope(previous)
     if previous is not None and policy.capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES:
@@ -2802,7 +2839,6 @@ RUNTIME_METHODS: dict[str, tuple[str, str]] = {
     "markets.connect.active_top10": ("markets", "get_connect_active_top10"),
     "markets.connect.capital_flow": ("markets", "get_connect_capital_flow"),
     "markets.connect.quotas": ("markets", "get_connect_quotas"),
-    "markets.indicators.main_capital_flow": ("markets", "get_main_capital_flow"),
     "markets.participants.hot_money": ("markets", "get_hot_money"),
     "rankings.research.broker_monthly_picks": ("rankings", "get_broker_monthly_picks"),
     "rankings.research.reports": ("rankings", "get_research_reports"),
@@ -3265,7 +3301,10 @@ class QuoteMuxCaptureJob:
             existing = self._runs.latest_success_for_repair_fingerprint(root_capability_id, fingerprint)
             if (
                 existing is not None
-                and root_capability_id in {HOT_MONEY_DETAILS_CAPABILITY, OPEN_AUCTIONS_CAPABILITY, TRADING_SESSIONS_CAPABILITY}
+                and root_capability_id in {
+                    HOT_MONEY_DETAILS_CAPABILITY, OPEN_AUCTIONS_CAPABILITY, TRADING_SESSIONS_CAPABILITY,
+                    MARKET_CAPITAL_FLOW_CAPABILITY,
+                }
                 and not self._cache_store.read(root_capability_id, canonical_scope).hit
             ):
                 existing = None
@@ -3307,7 +3346,10 @@ class QuoteMuxCaptureJob:
                 verify_member_observations=verify_member_observations,
                 verify_concept_quotes=verify_concept_quotes,
                 member_source=member_source,
-                refresh_market_event=root_capability_id in SCOPED_MARKET_EVENT_KEYS or root_capability_id == TRADING_SESSIONS_CAPABILITY,
+                refresh_market_event=(
+                    root_capability_id in SCOPED_MARKET_EVENT_KEYS
+                    or root_capability_id in {TRADING_SESSIONS_CAPABILITY, MARKET_CAPITAL_FLOW_CAPABILITY}
+                ),
             )
             return self._run_capture_requests(
                 policy,
@@ -3430,6 +3472,8 @@ class QuoteMuxCaptureJob:
             run_detail = {**run_detail, "sample_scope": OPEN_AUCTION_SAMPLE_SCOPE}
         if policy.capability_id == TRADING_SESSIONS_CAPABILITY:
             run_detail = {**run_detail, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE, "session_scope": TRADING_SESSIONS_PROOF}
+        if policy.capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
+            run_detail = {**run_detail, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE, "market_capital_flow_scope": MARKET_CAPITAL_FLOW_SCOPE}
         if policy.capability_id in CONCEPT_MONEY_FLOW_CAPTURE_CAPABILITIES:
             run_detail = {
                 **run_detail,
@@ -3856,6 +3900,14 @@ class QuoteMuxCaptureJob:
 
     def _run_capture_batch(self, request: CaptureRequest) -> _CaptureBatchResult:
         _validate_capture_requests((request,))
+        if request.capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
+            start, end = _market_capital_flow_capture_window(request.request_identity)
+            items, report = self._runtime.markets.get_main_capital_flow_with_report(
+                "", start, end, refresh=request.refresh_market_event,
+            )
+            if report.degraded or not (report.store_hit or report.store_write_count):
+                return _CaptureBatchResult(tuple(items), report.store_write_count, ("市场主力资金流缺少有效的沪深逐日凭据",))
+            return _CaptureBatchResult(tuple(items), report.store_write_count)
         if request.capability_id == TRADING_SESSIONS_CAPABILITY:
             items, report = self._runtime.markets.get_sessions_with_report(
                 ",".join(_session_capture_codes(request.request_identity)), refresh=request.refresh_market_event,
@@ -4330,6 +4382,7 @@ class QuoteMuxCaptureJob:
         if capability_id == "futures.quotes.back_adjusted_continuous.1m":
             return self._back_adjusted_repair_evidence is not None and self._dataset_version_guard is not None
         return capability_id in {
+            MARKET_CAPITAL_FLOW_CAPABILITY,
             TRADING_SESSIONS_CAPABILITY,
             "futures.quotes.main_continuous.1m",
             "stocks.quotes.daily",
@@ -4520,6 +4573,10 @@ def _concept_quote_repair_scope(scope: dict[str, object]) -> dict[str, object]:
 def _normalize_repair_scope_for_capability(capability_id: str, scope: dict[str, object]) -> dict[str, object]:
     """Keep explicit repairs aligned with the fact table they are meant to write."""
     _validate_capture_scope(capability_id, scope)
+    if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
+        start, end = _market_capital_flow_capture_window(scope)
+        today = datetime.now().date().isoformat()
+        return {"start_date": start or today, "end_date": end or today, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
     if capability_id == TRADING_SESSIONS_CAPABILITY:
         return {"codes": ",".join(_session_capture_codes(scope)), "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
     if capability_id == OPEN_AUCTIONS_CAPABILITY:
