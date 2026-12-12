@@ -160,6 +160,9 @@ class QuoteMuxCaptureAdmin:
         root_capability_id = "" if capability_id == "" else get_capability_config_root(capability_id)
         return self._job.list_runs(root_capability_id, status, limit)
 
+    def get_due_concept_quote_run(self, run_id: int, due_owner: str) -> dict[str, object] | None:
+        return self._job.get_due_concept_quote_run(run_id, due_owner)
+
     def list_gaps(self, capability_id: str = "", status: str = "", limit: int = 500) -> tuple[dict[str, object], ...]:
         root_capability_id = "" if capability_id == "" else get_capability_config_root(capability_id)
         return self._job.list_gaps(root_capability_id, status, limit)
@@ -197,5 +200,7 @@ class QuoteMuxCaptureAdmin:
         """Attach MarketHub's verified dataset version to this exact catalog repair."""
         return self._job.finalize_catalog_repair_publication(run_id, publication)
 
-    def run_due_captures(self) -> tuple[dict[str, object], ...]:
-        return self._job.run_due_captures()
+    def run_due_captures(self, *, due_owner: str | None = None) -> tuple[dict[str, object], ...]:
+        if due_owner is None:
+            return self._job.run_due_captures()
+        return self._job.run_due_captures(due_owner=due_owner)
