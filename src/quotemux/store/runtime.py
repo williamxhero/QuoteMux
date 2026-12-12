@@ -10,7 +10,7 @@ from datetime import datetime
 import hashlib
 import json
 from threading import Lock
-from typing import Iterator, Sequence, TypeVar
+from typing import Callable, Iterator, Sequence, TypeVar
 
 from pydantic import BaseModel
 
@@ -190,7 +190,10 @@ def _to_store_read_result(capability_id: str, result: CacheReadResult) -> Capabi
     )
 
 
-def load_store_result(capability_id: str, request_identity: dict[str, object], model_type: type[T]) -> tuple[list[T], CapabilityStoreReadResult]:
+def load_store_result(
+    capability_id: str, request_identity: dict[str, object], model_type: type[T],
+    *, payload_filter: Callable[[dict[str, object]], bool] | None = None,
+) -> tuple[list[T], CapabilityStoreReadResult]:
     result = get_postgres_cache_store().read(capability_id, request_identity)
     observation = _snapshot_observation_for(capability_id, request_identity)
     if observation is not None:
@@ -209,7 +212,7 @@ def load_store_result(capability_id: str, request_identity: dict[str, object], m
             "watermark": read_result.watermark,
         },
     )
-    return [model_type(**item) for item in result.items], read_result
+    return [model_type(**item) for item in result.items if payload_filter is None or payload_filter(item)], read_result
 
 
 def store_result(capability_id: str, request_identity: dict[str, object], items: Sequence[object], report: ContractReport, quarantine_count: int = 0) -> CacheWriteResult:

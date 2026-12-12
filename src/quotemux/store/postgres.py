@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from quotemux.capabilities import get_capability_config_root, get_capability_definition, is_independently_configurable_capability_id, list_capability_definitions
 from quotemux.reports import ContractReport
+from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE, STOCK_FINANCIAL_SCOPED_COVERAGE
 from quotemux.store.cache_db import execute_many, execute_sql, query_dataframe
 from quotemux.store.default_update_policy import cache_enabled_from_ttl_days, get_capability_update_policy_default, ttl_seconds_from_days
 from quotemux.store.payload_store import CachePayloadRef, get_payload, put_payload
@@ -1126,8 +1127,14 @@ def _request_scopes(policy: CachePolicy, request_identity: dict[str, object]) ->
         time_start, time_end = datetime.min, datetime.max
     else:
         time_start, time_end = _time_range_from_request(request_identity)
+    market_scope = (
+        f"market_scope={STOCK_FINANCIAL_MARKET_SCOPE}"
+        if policy.capability_id in STOCK_FINANCIAL_SCOPED_COVERAGE
+        and request_identity.get("market_scope") == STOCK_FINANCIAL_MARKET_SCOPE
+        else ""
+    )
     if policy.request_scope_fields == ():
-        return (CacheScope("", {}, time_start, time_end),)
+        return (CacheScope(market_scope, {}, time_start, time_end),)
     scopes: list[CacheScope] = [CacheScope("", {}, time_start, time_end)]
     for field in policy.request_scope_fields:
         next_scopes: list[CacheScope] = []
@@ -1135,6 +1142,11 @@ def _request_scopes(policy: CachePolicy, request_identity: dict[str, object]) ->
             for scope in scopes:
                 criteria = dict(scope.criteria) if _normalize_text(value) == "" else {**scope.criteria, field: value}
                 scope_identity = build_scope_identity(criteria, policy.request_scope_fields)
+                if market_scope:
+                    # The public corporate-action page expects the whole-market
+                    # receipt. Only include nonempty request criteria here.
+                    criteria_key = build_scope_identity(criteria, tuple(criteria))
+                    scope_identity = "|".join(part for part in (market_scope, criteria_key) if part)
                 next_scopes.append(CacheScope(scope_identity, criteria, time_start, time_end))
         scopes = next_scopes
     return tuple(scopes)

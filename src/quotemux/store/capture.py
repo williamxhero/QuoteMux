@@ -62,7 +62,13 @@ from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.index_scope import index_in_scope, index_item_in_scope, is_bse_market
-from quotemux.stock_scope import scoped_stock_code, stock_in_scope, stock_market_condition
+from quotemux.stock_scope import (
+    STOCK_FINANCIAL_MARKET_SCOPE,
+    STOCK_FINANCIAL_SCOPED_COVERAGE,
+    scoped_stock_code,
+    stock_in_scope,
+    stock_market_condition,
+)
 from quotemux.store.capture_gaps import STOCK_1M_FACT_COVERAGE_SQL, CaptureGap, CaptureGapRepository
 from quotemux.store.default_update_policy import get_capability_update_policy_default
 from quotemux.store.planner import CacheMissingPlanner, CacheMissingRange
@@ -77,6 +83,7 @@ from quotemux.store.postgres import (
     _time_range_from_request,
     build_scope_identity,
     get_postgres_cache_store,
+    _request_scopes,
 )
 from quotemux.store.postgres import _serialize_value as _serialize_cache_payload
 from quotemux.store.runtime import observe_snapshot_store_receipt, store_result
@@ -1478,6 +1485,9 @@ def _scope_identities(capability_id: str, request_identity: dict[str, object]) -
     policy = get_postgres_cache_store().get_policy(capability_id)
     if policy is None:
         return ("",)
+    if capability_id in STOCK_FINANCIAL_SCOPED_COVERAGE:
+        scoped_request = {**request_identity, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
+        return tuple(dict.fromkeys(scope.scope_identity for scope in _request_scopes(policy, scoped_request)))
     if policy.request_scope_fields == ():
         return ("",)
     scope_ids: list[str] = [""]

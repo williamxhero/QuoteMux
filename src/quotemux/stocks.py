@@ -1,10 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 import os
 
 from platform_models import AdjFactorItem, AuditItem, AuctionItem, BSECodeMappingItem, CcassHoldingDetailItem, CcassHoldingItem, ChipDistributionItem, ChipPerformanceItem, CorporateActionCoverage, DisclosureDateItem, DividendItem, DividendPage, ExpressItem, ForecastItem, HKConnectHoldingItem, HKConnectTargetItem, HLSignalItem, LimitOrderAmountItem, MainBusinessItem, ManagementRewardItem, NameHistoryItem, NineTurnItem, PledgeDetailItem, PledgeStatItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, RightsIssuePage, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockAHComparisonItem, StockArchiveItem, StockBasicInfo, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinanceIndicatorItem, StockFinancialPitRawItem, StockFinancialStatementItem, StockManagerItem, StockMarginItem, StockMoneyFlowItem, StockPremarketItem, StockProfileItem, StockQuoteCodeSummary, StockQuoteItem, StockQuotesMeta, StockQuotesQueryResult, StockRiskFlagItem, StockStrategyFactorItem, SurveyItem, TechnicalFactorItem, UnlockScheduleItem
-from quotemux.stock_scope import scoped_stock_code, stock_in_scope
+from quotemux.stock_scope import (
+    STOCK_FINANCIAL_MARKET_SCOPE,
+    STOCK_FINANCIAL_SCOPED_COVERAGE,
+    scoped_stock_code,
+    scoped_stock_item_code,
+    stock_in_scope,
+)
 from quotemux.infra.common import build_time_bounds, format_date_value, format_datetime_value, normalize_stock_code, parse_date_text
 from quotemux.infra.db.reference_reads import load_stock_active_codes_frame, load_stock_catalog_frame
 from quotemux.infra.db.market_reads import load_stock_suspension_history_frame
@@ -14,7 +23,7 @@ from quotemux.common import MARKET_DAILY_SNAPSHOT_LIMIT, build_missing_expected_
 from quotemux.fact_ref_writes import get_fact_ref_writer
 from quotemux.local_daily import get_local_stock_adj_factors, get_stock_codes_missing_adj_factors, get_stock_daily_local_window as get_local_stock_daily_local_window, get_stock_daily_snapshot_full as get_local_stock_daily_snapshot_full, get_stock_quotes as get_local_stock_quotes
 from quotemux.local_store import get_local_stock_catalog, get_local_stock_hl_signal, get_local_stock_intraday_quotes, get_local_stock_name_history, get_local_trading_calendar
-from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query
+from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query, filter_provider_steps
 from quotemux.reports import ContractReport
 from quotemux.requests.stocks import StockDailyLocalWindowRequest, StockDailySnapshotRequest, StockQuotesRequest
 from quotemux.provider_timeout.runtime import run_provider_request
@@ -37,6 +46,7 @@ MAX_DAILY_INDICATOR_CODES = 200
 QUOTE_REQUEST_CODE_BATCH_SIZE = 20
 SNAPSHOT_FULL_REFRESH_MISSING_THRESHOLD = 100
 MONEY_FLOW_REQUEST_CODE_BATCH_SIZE = 10
+FINANCIAL_SOURCE_PAGE_SIZE = 500
 HL_SIGNAL_RECENT_WINDOW_DAYS = 20
 LIMIT_PRICE_TOLERANCE = 0.001
 LIMIT_ORDER_AMOUNT_CAPABILITY = "stocks.signals.limit_order_amount"
@@ -952,13 +962,131 @@ def _build_daily_snapshot_steps(settings: QuoteMuxSettings) -> tuple[ProviderSte
     )
 
 
+def _financial_codes(codes: str) -> list[str]:
+    if codes == "":
+        return []
+    return list(dict.fromkeys(scoped_stock_code(code) for code in codes.split(",")))
+
+
 def _indicator_codes_from_params(code: str, codes: str) -> list[str]:
-    items: list[str] = []
-    if code:
-        items.append(normalize_stock_code(code))
-    if codes:
-        items.extend(normalize_stock_code(item) for item in str(codes).split(","))
-    return [item for item in dict.fromkeys(items) if item]
+    explicit = [scoped_stock_code(code)] if code else []
+    return list(dict.fromkeys(explicit + _financial_codes(codes)))
+
+
+_CCASS_CAPABILITIES = {"stocks.ownership.ccass_holdings", "stocks.ownership.ccass_holding_details"}
+_HK_MARKETS = {"HK", "HKEX", "XHKG", "SEHK", "香港", "港股"}
+
+
+def _hong_kong_stock_code(value: object) -> str:
+    code, dot, exchange = str(value).strip().upper().partition(".")
+    if dot and code in _HK_MARKETS:
+        code, exchange = exchange, code
+    if 1 <= len(code) <= 5 and code.isascii() and code.isdigit() and (not dot or exchange in _HK_MARKETS):
+        return code
+    return ""
+
+
+def _financial_item_code(item: object, capability_id: str) -> str:
+    def field(name: str) -> object:
+        return item.get(name, "") if isinstance(item, Mapping) else getattr(item, name, "")
+
+    if capability_id in _CCASS_CAPABILITIES or (
+        capability_id == "stocks.reference.hk_connect_targets" and field("direction") == "southbound"
+    ):
+        code = _hong_kong_stock_code(field("code"))
+        if code:
+            for name in ("market", "exchange", "stock_market"):
+                value = field(name)
+                if value is not None and str(value).strip().upper() not in _HK_MARKETS | {"", "NAN", "<NA>"}:
+                    raise ValueError(f"conflicting Hong Kong stock market: {value}")
+            ts_code = field("ts_code")
+            if ts_code and _hong_kong_stock_code(ts_code) != code:
+                raise ValueError(f"conflicting Hong Kong stock identities: {code}, {ts_code}")
+            return code
+    return scoped_stock_item_code(item)
+
+
+def _financial_item_in_scope(
+    item: object, requested_codes: frozenset[str] = frozenset(), capability_id: str = "",
+) -> bool:
+    try:
+        code = _financial_item_code(item, capability_id)
+    except ValueError:
+        return False
+    return not requested_codes or code in requested_codes
+
+
+def _scoped_financial_items(
+    items: list, requested_codes: frozenset[str] = frozenset(), capability_id: str = "",
+) -> list:
+    scoped_items = []
+    for item in items:
+        try:
+            code = _financial_item_code(item, capability_id)
+        except ValueError:
+            continue
+        if requested_codes and code not in requested_codes:
+            continue
+        scoped_items.append(item if item.code == code else item.model_copy(update={"code": code}))
+    return scoped_items
+
+
+def _financial_request_codes(identity: dict[str, object]) -> frozenset[str]:
+    requested = set()
+    for key in ("code", "codes"):
+        value = identity.get(key, "")
+        if isinstance(value, str):
+            requested.update(_financial_codes(value))
+        elif isinstance(value, (list, tuple)):
+            requested.update(scoped_stock_code(code) for code in value)
+    return frozenset(requested)
+
+
+def _ccass_request_codes(code: str) -> frozenset[str]:
+    return frozenset({_hong_kong_stock_code(code) or scoped_stock_code(code)}) if code else frozenset()
+
+
+def _execute_financial_query(spec: CapabilityQuerySpec):
+    if spec.capability_id in _CCASS_CAPABILITIES:
+        requested_codes = _ccass_request_codes(str(spec.store_identity.get("code", "")))
+    else:
+        requested_codes = _financial_request_codes(spec.store_identity)
+    store_identity = spec.store_identity
+    if spec.capability_id in STOCK_FINANCIAL_SCOPED_COVERAGE:
+        store_identity = {**store_identity, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
+    return execute_capability_query(replace(
+        spec,
+        store_identity=store_identity,
+        filter_items=lambda items: _scoped_financial_items(items, requested_codes, spec.capability_id),
+        filter_store_payload=lambda payload: _financial_item_in_scope(payload, requested_codes, spec.capability_id),
+    ))
+
+
+def _fetch_financial_rows(fetch) -> list:
+    """Read provider pages before applying the caller's market-scoped offset."""
+    result = []
+    offset = 0
+    seen_pages: set[str] = set()
+    while True:
+        page = fetch(FINANCIAL_SOURCE_PAGE_SIZE, offset)
+        if not page:
+            return result
+        page_digest = sha256(repr([item.model_dump() for item in page]).encode("utf-8")).hexdigest()
+        if page_digest in seen_pages:
+            raise RuntimeError("financial provider repeated a page")
+        seen_pages.add(page_digest)
+        result.extend(page)
+        if len(page) < FINANCIAL_SOURCE_PAGE_SIZE:
+            return result
+        offset += len(page)
+
+
+def _missing_financial_code_request(items: list, requested_codes: list[str]) -> list[tuple[list[str]]]:
+    if not requested_codes:
+        return [] if items else [([],)]
+    present = {item.code for item in items}
+    missing = [code for code in requested_codes if code not in present]
+    return [(missing,)] if missing else []
 
 
 def _single_day_indicator_request(trade_date: str, start_date: str, end_date: str) -> str:
@@ -1011,7 +1139,7 @@ class QuoteMuxStocks:
         fetcher,
         payload_builder=None,
     ) -> tuple[list[object], ContractReport]:
-        items, report = execute_capability_query(
+        items, report = _execute_financial_query(
             CapabilityQuerySpec(
                 capability_id=capability_id,
                 store_identity=store_identity,
@@ -1026,13 +1154,22 @@ class QuoteMuxStocks:
         )
         return list(items), report
 
-    def _source_list(self, capability_id: str, handlers: dict[str, object], source_order: tuple[str, ...], key_fields: tuple[str, ...]) -> list[object]:
+    def _source_list(
+        self, capability_id: str, handlers: dict[str, object], source_order: tuple[str, ...],
+        key_fields: tuple[str, ...], *, code: str = "", codes: str | list[str] = "",
+    ) -> list[object]:
+        requested_codes = (
+            _ccass_request_codes(code) if capability_id in _CCASS_CAPABILITIES
+            else _financial_request_codes({"code": code, "codes": codes})
+        )
+        steps = SourceInstanceExecutor(self._settings).build_steps(capability_id, handlers, source_order)
+
         items, _ = run_fallback_chain_with_report(
             capability_id,
             [],
             key_fields,
-            lambda current_items: [()] if current_items == [] else [],
-            SourceInstanceExecutor(self._settings).build_steps(capability_id, handlers, source_order),
+            lambda current_items: [] if current_items else [()],
+            filter_provider_steps(steps, lambda items: _scoped_financial_items(items, requested_codes, capability_id)),
             self._settings.get_contract_source_order(capability_id, source_order),
         )
         return items
@@ -1244,11 +1381,12 @@ class QuoteMuxStocks:
         return missing_ranges
 
     def get_money_flow(self, code: str, trade_date: str, start_date: str, end_date: str, view: str) -> list[StockMoneyFlowItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date, "view": view}
         handlers = {
             "get_stock_money_flow": lambda instance: lambda missing_start, missing_end: _source_package_call(instance.package_id, "get_stock_money_flow", code, trade_date, missing_start, missing_end, view),
         }
-        sorted_items, _ = execute_capability_query(
+        sorted_items, _ = _execute_financial_query(
             CapabilityQuerySpec(
                 capability_id="stocks.indicators.money_flow",
                 store_identity=store_identity,
@@ -1264,10 +1402,9 @@ class QuoteMuxStocks:
 
     def get_money_flow_batch(self, codes: str, trade_date: str, view: str) -> list[StockMoneyFlowItem]:
         """批量查询多只股票指定日期的资金流数据"""
-        code_list = [c.strip() for c in codes.split(",") if c.strip()]
-        if not code_list:
+        normalized_codes = _financial_codes(codes)
+        if not normalized_codes:
             return []
-        normalized_codes = [code for code in (normalize_stock_code(code) for code in code_list) if code]
         requested_codes = set(normalized_codes)
         actual_trade_date = format_date_value(trade_date)
 
@@ -1284,7 +1421,7 @@ class QuoteMuxStocks:
         handlers = {
             "get_stock_money_flow_batch": lambda instance: lambda code_batch: _source_package_call(instance.package_id, "get_stock_money_flow_batch", ",".join(code_batch), trade_date, view),
         }
-        sorted_items, _ = execute_capability_query(
+        sorted_items, _ = _execute_financial_query(
             CapabilityQuerySpec(
                 capability_id="stocks.indicators.money_flow.batch",
                 store_identity=store_identity,
@@ -1382,44 +1519,56 @@ class QuoteMuxStocks:
         )
 
     def get_financial_statements(self, codes: list[str], report_period: str, start_period: str, end_period: str, report_type: str) -> list[StockFinancialStatementItem]:
-        store_identity = {
-            "codes": list(codes),
-            "report_period": report_period,
-            "start_period": start_period,
-            "end_period": end_period,
-            "report_type": report_type,
-        }
+        codes = list(dict.fromkeys(scoped_stock_code(code) for code in codes))
+        capability_id = "stocks.finance.statements"
+        source_order = ("tushare", "akshare")
         handlers = {
-            "get_stock_financial_statements": lambda instance: lambda: _source_package_call(instance.package_id, "get_stock_financial_statements", codes, report_period, start_period, end_period, report_type),
+            "get_stock_financial_statements": lambda instance: lambda missing_codes: _source_package_call(
+                instance.package_id, "get_stock_financial_statements", missing_codes, report_period, start_period, end_period, report_type,
+            ),
         }
-        return self._store_list(
-            "stocks.finance.statements",
-            store_identity,
-            StockFinancialStatementItem,
-            ("code", "report_period", "report_type", "announce_date"),
-            ("code", "report_period", "announce_date", "report_type"),
-            lambda: self._source_list("stocks.finance.statements", handlers, ("tushare", "akshare"), ("code", "report_period", "report_type", "announce_date")),
-        )
+        items, _ = _execute_financial_query(CapabilityQuerySpec(
+            capability_id=capability_id,
+            store_identity={
+                "codes": codes, "report_period": report_period, "start_period": start_period,
+                "end_period": end_period, "report_type": report_type,
+            },
+            model_type=StockFinancialStatementItem,
+            key_fields=("code", "report_period", "report_type", "announce_date"),
+            sort_fields=("code", "report_period", "announce_date", "report_type"),
+            request_builder=lambda items: _missing_financial_code_request(items, codes),
+            provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps(capability_id, handlers, source_order),
+            source_order=self._settings.get_contract_source_order(capability_id, source_order),
+        ))
+        return items
 
     def get_finance_indicators(self, code: str, codes: str, report_period: str, start_period: str, end_period: str) -> list[StockFinanceIndicatorItem]:
-        store_identity = {
-            "code": code,
-            "codes": codes,
-            "report_period": report_period,
-            "start_period": start_period,
-            "end_period": end_period,
-        }
+        code = scoped_stock_code(code) if code else ""
+        codes = ",".join(_financial_codes(codes))
+        requested_codes = _indicator_codes_from_params(code, codes)
+        capability_id = "stocks.finance.indicators"
+        source_order = ("tushare", "akshare", "efinance")
         handlers = {
-            "get_stock_finance_indicators": lambda instance: lambda: _source_package_call(instance.package_id, "get_stock_finance_indicators", code, codes, report_period, start_period, end_period),
+            "get_stock_finance_indicators": lambda instance: lambda missing_codes: _source_package_call(
+                instance.package_id, "get_stock_finance_indicators",
+                code if code in missing_codes else "", ",".join(item for item in missing_codes if item != code),
+                report_period, start_period, end_period,
+            ),
         }
-        return self._store_list(
-            "stocks.finance.indicators",
-            store_identity,
-            StockFinanceIndicatorItem,
-            ("code", "report_period"),
-            ("code", "report_period"),
-            lambda: self._source_list("stocks.finance.indicators", handlers, ("tushare", "akshare", "efinance"), ("code", "report_period")),
-        )
+        items, _ = _execute_financial_query(CapabilityQuerySpec(
+            capability_id=capability_id,
+            store_identity={
+                "code": code, "codes": codes, "report_period": report_period, "start_period": start_period,
+                "end_period": end_period,
+            },
+            model_type=StockFinanceIndicatorItem,
+            key_fields=("code", "report_period"),
+            sort_fields=("code", "report_period"),
+            request_builder=lambda items: _missing_financial_code_request(items, requested_codes),
+            provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps(capability_id, handlers, source_order),
+            source_order=self._settings.get_contract_source_order(capability_id, source_order),
+        ))
+        return items
 
     def get_catalog(self, codes: list[str], name: str, exchange: str, list_status: str, include_delisted: bool, limit: int, offset: int, refresh: bool = False, data_version: str = "") -> list[StockBasicInfo]:
         codes = [scoped_stock_code(code) for code in codes]
@@ -1462,25 +1611,33 @@ class QuoteMuxStocks:
         return items[offset: offset + ensure_limit(limit)]
 
     def get_archive(self, trade_date: str, code: str, name: str, industry: str, area: str, limit: int, offset: int) -> list[StockArchiveItem]:
+        code = scoped_stock_code(code) if code else ""
+        actual_limit = ensure_limit(limit)
         store_identity = {"trade_date": trade_date, "code": code, "name": name, "industry": industry, "area": area, "limit": ensure_limit(limit), "offset": offset}
         handlers = {
-            "get_stock_archive": lambda instance: lambda: _source_package_call(instance.package_id, "get_stock_archive", trade_date, code, name, industry, area, ensure_limit(limit), offset),
+            "get_stock_archive": lambda instance: lambda: _fetch_financial_rows(
+                lambda raw_limit, raw_offset: _source_package_call(
+                    instance.package_id, "get_stock_archive", trade_date, code, name, industry, area, raw_limit, raw_offset,
+                )
+            ),
         }
-        return self._store_list(
+        items = self._store_list(
             "stocks.catalog.archive",
             store_identity,
             StockArchiveItem,
             ("code", "trade_date"),
             ("trade_date", "code"),
-            lambda: self._source_list("stocks.catalog.archive", handlers, ("tushare",), ("code", "trade_date")),
+            lambda: self._source_list("stocks.catalog.archive", handlers, ("tushare",), ("code", "trade_date"), code=code),
         )
+        return items[offset:offset + actual_limit]
 
     def get_basic(self, code: str) -> StockBasicInfo | None:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code}
         handlers = {
             "get_stock_basic": lambda instance: lambda: _source_package_singleton(instance.package_id, "get_stock_basic", code),
         }
-        items, _ = execute_capability_query(
+        items, _ = _execute_financial_query(
             CapabilityQuerySpec(
                 capability_id="stocks.profile.basic",
                 store_identity=store_identity,
@@ -1498,11 +1655,12 @@ class QuoteMuxStocks:
         return items[0] if items else None
 
     def get_profile(self, code: str) -> StockProfileItem | None:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code}
         handlers = {
             "get_company_profile": lambda instance: lambda: _source_package_singleton(instance.package_id, "get_company_profile", code),
         }
-        items, _ = execute_capability_query(
+        items, _ = _execute_financial_query(
             CapabilityQuerySpec(
                 capability_id="stocks.profile.company",
                 store_identity=store_identity,
@@ -1518,11 +1676,12 @@ class QuoteMuxStocks:
         return items[0] if items else None
 
     def get_name_history(self, code: str, start_date: str, end_date: str) -> list[NameHistoryItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_stock_name_history": lambda instance: lambda: _source_package_call(instance.package_id, "get_stock_name_history", code, start_date, end_date),
         }
-        items, _ = execute_capability_query(
+        items, _ = _execute_financial_query(
             CapabilityQuerySpec(
                 capability_id="stocks.profile.name_history",
                 store_identity=store_identity,
@@ -1540,6 +1699,7 @@ class QuoteMuxStocks:
         return items
 
     def get_managers(self, code: str) -> list[StockManagerItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code}
         handlers = {
             "get_managers": lambda instance: lambda: _source_package_call(instance.package_id, "get_managers", code),
@@ -1550,11 +1710,12 @@ class QuoteMuxStocks:
             StockManagerItem,
             ("code", "name", "title", "begin_date"),
             ("code", "name", "begin_date"),
-            lambda: self._source_list("stocks.profile.managers", handlers, ("tushare",), ("code", "name", "title", "begin_date")),
+            lambda: self._source_list("stocks.profile.managers", handlers, ("tushare",), ("code", "name", "title", "begin_date"), code=code),
             _payloads_with_as_of_date,
         )
 
     def get_management_rewards(self, code: str, start_date: str, end_date: str) -> list[ManagementRewardItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_management_rewards": lambda instance: lambda: _source_package_call(instance.package_id, "get_management_rewards", code, start_date, end_date),
@@ -1565,10 +1726,11 @@ class QuoteMuxStocks:
             ManagementRewardItem,
             ("code", "ann_date", "name", "title"),
             ("code", "ann_date", "name"),
-            lambda: self._source_list("stocks.profile.management_rewards", handlers, ("tushare",), ("code", "ann_date", "name", "title")),
+            lambda: self._source_list("stocks.profile.management_rewards", handlers, ("tushare",), ("code", "ann_date", "name", "title"), code=code),
         )
 
     def get_hl_signal(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[HLSignalItem]:
+        code = scoped_stock_code(code) if code else ""
         normalized = normalize_stock_code(code)
         if normalized == "":
             return []
@@ -1576,7 +1738,7 @@ class QuoteMuxStocks:
         handlers = {
             "get_hl_signal": lambda instance: lambda missing_start, missing_end: _source_package_call(instance.package_id, "get_hl_signal", normalized, "", missing_start, missing_end),
         }
-        items, _ = execute_capability_query(
+        items, _ = _execute_financial_query(
             CapabilityQuerySpec(
                 capability_id="stocks.signals.hl",
                 store_identity=store_identity,
@@ -1593,6 +1755,7 @@ class QuoteMuxStocks:
         return list(items)
 
     def get_nine_turn(self, code: str, freq: str, trade_date: str, start_date: str, end_date: str) -> list[NineTurnItem]:
+        code = scoped_stock_code(code) if code else ""
         if freq not in {"", "D", "daily"}:
             items = _source_package_call("derived_core", "get_nine_turn", code, freq, trade_date, start_date, end_date)
             return sorted([item for item in items if isinstance(item, NineTurnItem)], key=lambda item: (item.code, item.trade_time, item.freq)) if isinstance(items, list) else []
@@ -1606,7 +1769,7 @@ class QuoteMuxStocks:
             NineTurnItem,
             ("code", "trade_time", "freq"),
             ("code", "trade_time", "freq"),
-            lambda: self._source_list("stocks.signals.nine_turn", handlers, ("tushare", "derived_core"), ("code", "trade_time", "freq")),
+            lambda: self._source_list("stocks.signals.nine_turn", handlers, ("tushare", "derived_core"), ("code", "trade_time", "freq"), code=code),
         )
 
     def get_adj_factors(self, code: str, start_date: str, end_date: str, base_date: str) -> list[AdjFactorItem]:
@@ -1645,6 +1808,7 @@ class QuoteMuxStocks:
         return items
 
     def get_technical_factors(self, code: str, trade_date: str, start_date: str, end_date: str, adjust: str) -> list[TechnicalFactorItem]:
+        code = scoped_stock_code(code) if code else ""
         normalized = normalize_stock_code(code)
         if normalized == "":
             return []
@@ -1658,10 +1822,11 @@ class QuoteMuxStocks:
             TechnicalFactorItem,
             ("code", "trade_date", "adjust"),
             ("code", "trade_date", "adjust"),
-            lambda: self._source_list("stocks.factors.technical", handlers, ("derived_core",), ("code", "trade_date", "adjust")),
+            lambda: self._source_list("stocks.factors.technical", handlers, ("derived_core",), ("code", "trade_date", "adjust"), code=code),
         )
 
     def get_strategy_factor_window(self, start_date: str, end_date: str, codes: str = "") -> list[StockStrategyFactorItem]:
+        codes = ",".join(_financial_codes(codes))
         handlers = {
             "get_strategy_factor_window": lambda instance: lambda: _source_package_call(
                 instance.package_id,
@@ -1676,8 +1841,11 @@ class QuoteMuxStocks:
             [],
             ("code", "trade_date"),
             lambda current_items: [()] if current_items == [] else [],
-            SourceInstanceExecutor(self._settings).build_steps(
-                "stocks.factors.strategy_window", handlers, ("derived_core",)
+            filter_provider_steps(
+                SourceInstanceExecutor(self._settings).build_steps(
+                    "stocks.factors.strategy_window", handlers, ("derived_core",)
+                ),
+                lambda items: _scoped_financial_items(items, frozenset(_financial_codes(codes))),
             ),
             self._settings.get_contract_source_order(
                 "stocks.factors.strategy_window", ("derived_core",)
@@ -1710,18 +1878,25 @@ class QuoteMuxStocks:
         )
 
     def get_ah_comparisons(self, code: str, trade_date: str, start_date: str, end_date: str, limit: int, offset: int) -> list[StockAHComparisonItem]:
+        code = scoped_stock_code(code) if code else ""
+        actual_limit = ensure_limit(limit)
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date, "limit": ensure_limit(limit), "offset": offset}
         handlers = {
-            "get_stock_ah_comparisons": lambda instance: lambda: _source_package_call(instance.package_id, "get_stock_ah_comparisons", code, trade_date, start_date, end_date, ensure_limit(limit), offset),
+            "get_stock_ah_comparisons": lambda instance: lambda: _fetch_financial_rows(
+                lambda raw_limit, raw_offset: _source_package_call(
+                    instance.package_id, "get_stock_ah_comparisons", code, trade_date, start_date, end_date, raw_limit, raw_offset,
+                )
+            ),
         }
-        return self._store_list(
+        items = self._store_list(
             "stocks.indicators.ah_comparisons",
             store_identity,
             StockAHComparisonItem,
             ("code", "trade_date"),
             ("trade_date", "code"),
-            lambda: self._source_list("stocks.indicators.ah_comparisons", handlers, ("tushare",), ("code", "trade_date")),
+            lambda: self._source_list("stocks.indicators.ah_comparisons", handlers, ("tushare",), ("code", "trade_date"), code=code),
         )
+        return items[offset:offset + actual_limit]
 
     def _resolve_indicator_request(self, code: str, codes: str, trade_date: str, start_date: str, end_date: str) -> tuple[list[str], str, str, str]:
         actual_codes = _indicator_codes_from_params(code, codes)
@@ -1761,14 +1936,16 @@ class QuoteMuxStocks:
                 "" if actual_codes == [] else actual_end,
             ),
         }
-        sorted_items, _ = execute_capability_query(
+        sorted_items, _ = _execute_financial_query(
             CapabilityQuerySpec(
                 capability_id=capability_id,
                 store_identity=store_identity,
                 model_type=model_type,
                 key_fields=("code", "trade_date"),
                 sort_fields=("code", "trade_date"),
-                request_builder=lambda current_items: [()] if current_items == [] else [],
+                request_builder=lambda current_items: (
+                    [()] if not current_items or set(actual_codes) - {item.code for item in current_items} else []
+                ),
                 provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps(capability_id, handlers, ("tushare",)),
                 source_order=self._settings.get_contract_source_order(capability_id, ("tushare",)),
             )
@@ -1779,9 +1956,13 @@ class QuoteMuxStocks:
         actual_limit = ensure_limit(limit)
         store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date, "flag_type": flag_type, "status": status, "limit": actual_limit, "offset": offset}
         handlers = {
-            "get_stock_risk_flags": lambda instance: lambda: _source_package_call(instance.package_id, "get_stock_risk_flags", trade_date, start_date, end_date, flag_type, status, actual_limit, offset),
+            "get_stock_risk_flags": lambda instance: lambda: _fetch_financial_rows(
+                lambda raw_limit, raw_offset: _source_package_call(
+                    instance.package_id, "get_stock_risk_flags", trade_date, start_date, end_date, flag_type, status, raw_limit, raw_offset,
+                )
+            ),
         }
-        items, report = self._store_list_with_report(
+        items = self._store_list(
             "stocks.indicators.risk_flags",
             store_identity,
             StockRiskFlagItem,
@@ -1789,11 +1970,10 @@ class QuoteMuxStocks:
             ("start_date", "code", "flag_type"),
             lambda: self._source_list("stocks.indicators.risk_flags", handlers, ("tushare",), ("code", "flag_type", "start_date", "end_date", "status")),
         )
-        if report.store_hit_count > 0 or report.store_partial_hit_count > 0:
-            return items[offset: offset + actual_limit]
-        return items[:actual_limit]
+        return items[offset:offset + actual_limit]
 
     def get_premarket(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[StockPremarketItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_premarket": lambda instance: lambda: _source_package_call(instance.package_id, "get_premarket", code, trade_date, start_date, end_date),
@@ -1804,7 +1984,7 @@ class QuoteMuxStocks:
             StockPremarketItem,
             ("code", "trade_date"),
             ("code", "trade_date"),
-            lambda: self._source_list("stocks.indicators.premarket", handlers, ("tushare",), ("code", "trade_date")),
+            lambda: self._source_list("stocks.indicators.premarket", handlers, ("tushare",), ("code", "trade_date"), code=code),
         )
 
     def get_limit_order_amount(self, trade_date: str) -> list[LimitOrderAmountItem]:
@@ -1812,12 +1992,15 @@ class QuoteMuxStocks:
         if actual_trade_date == "":
             raise ValueError("trade_date 不能为空")
         store_identity = {"trade_date": actual_trade_date}
-        items, _ = load_store_result(LIMIT_ORDER_AMOUNT_CAPABILITY, store_identity, LimitOrderAmountItem)
+        items, _ = load_store_result(
+            LIMIT_ORDER_AMOUNT_CAPABILITY, store_identity, LimitOrderAmountItem, payload_filter=_financial_item_in_scope,
+        )
+        items = _scoped_financial_items(items)
         if items == [] and self._settings.is_source_enabled("crawler_provider"):
             raw_items = _source_package_call("crawler_provider", "get_limit_order_amount", actual_trade_date)
             if not isinstance(raw_items, list):
                 raise RuntimeError("crawler_provider 涨跌停封单额返回值不是列表")
-            items = [item for item in raw_items if isinstance(item, LimitOrderAmountItem)]
+            items = _scoped_financial_items([item for item in raw_items if isinstance(item, LimitOrderAmountItem)])
             if items != []:
                 report = ContractReport(contract_name=LIMIT_ORDER_AMOUNT_CAPABILITY, source_hit_counts={"crawler_provider": 1}, source_request_counts={"crawler_provider": 1})
                 write_result = store_result(LIMIT_ORDER_AMOUNT_CAPABILITY, store_identity, items, report, report.quarantine_count)
@@ -1826,7 +2009,7 @@ class QuoteMuxStocks:
             raw_items = _source_package_call("akshare", "get_limit_order_amount", actual_trade_date)
             if not isinstance(raw_items, list):
                 raise RuntimeError("akshare 涨跌停封单额返回值不是列表")
-            items = [item for item in raw_items if isinstance(item, LimitOrderAmountItem)]
+            items = _scoped_financial_items([item for item in raw_items if isinstance(item, LimitOrderAmountItem)])
             if items != []:
                 report = ContractReport(contract_name=LIMIT_ORDER_AMOUNT_CAPABILITY, source_hit_counts={"akshare": 1}, source_request_counts={"akshare": 1})
                 write_result = store_result(LIMIT_ORDER_AMOUNT_CAPABILITY, store_identity, items, report, report.quarantine_count)
@@ -1840,14 +2023,14 @@ class QuoteMuxStocks:
         candidates = _source_package_call("crawler_provider", "get_limit_stock_candidates", actual_trade_date)
         if not isinstance(candidates, list):
             raise RuntimeError("crawler_provider 涨跌停候选返回值不是列表")
-        return sorted(candidates, key=lambda item: (item.limit_side, item.code))
+        return sorted(_scoped_financial_items(candidates), key=lambda item: (item.limit_side, item.code))
 
     def run_limit_order_amount_capture(self, trade_date: str) -> dict[str, object]:
         actual_trade_date = format_date_value(trade_date) or datetime.now().strftime("%Y-%m-%d")
         raw_items = _source_package_call("crawler_provider", "get_limit_order_amount", actual_trade_date)
         if not isinstance(raw_items, list):
             raise RuntimeError("crawler_provider 涨跌停封单额返回值不是列表")
-        items = [item for item in raw_items if isinstance(item, LimitOrderAmountItem)]
+        items = _scoped_financial_items([item for item in raw_items if isinstance(item, LimitOrderAmountItem)])
         sorted_items = sorted(items, key=lambda item: (item.limit_side, item.code))
         report = ContractReport(contract_name=LIMIT_ORDER_AMOUNT_CAPABILITY, source_hit_counts={"crawler_provider": 1}, source_request_counts={"crawler_provider": 1})
         if sorted_items == []:
@@ -1872,6 +2055,7 @@ class QuoteMuxStocks:
         }
 
     def get_chip_distribution(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[ChipDistributionItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_chip_distribution": lambda instance: lambda: _source_package_call(instance.package_id, "get_chip_distribution", code, trade_date, start_date, end_date),
@@ -1882,10 +2066,11 @@ class QuoteMuxStocks:
             ChipDistributionItem,
             ("code", "trade_date", "price"),
             ("code", "trade_date", "price"),
-            lambda: self._source_list("stocks.indicators.chip_distribution", handlers, ("tushare",), ("code", "trade_date", "price")),
+            lambda: self._source_list("stocks.indicators.chip_distribution", handlers, ("tushare",), ("code", "trade_date", "price"), code=code),
         )
 
     def get_chip_performance(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[ChipPerformanceItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_chip_performance": lambda instance: lambda: _source_package_call(instance.package_id, "get_chip_performance", code, trade_date, start_date, end_date),
@@ -1896,10 +2081,11 @@ class QuoteMuxStocks:
             ChipPerformanceItem,
             ("code", "trade_date"),
             ("code", "trade_date"),
-            lambda: self._source_list("stocks.indicators.chip_performance", handlers, ("tushare",), ("code", "trade_date")),
+            lambda: self._source_list("stocks.indicators.chip_performance", handlers, ("tushare",), ("code", "trade_date"), code=code),
         )
 
     def get_dividends(self, code: str, start_date: str, end_date: str) -> list[DividendItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_dividends": lambda instance: lambda: _source_package_call(instance.package_id, "get_dividends", code, start_date, end_date),
@@ -1910,10 +2096,11 @@ class QuoteMuxStocks:
             DividendItem,
             ("code", "announce_date", "record_date", "ex_date"),
             ("code", "announce_date", "record_date", "ex_date"),
-            lambda: self._source_list("stocks.corporate_actions.dividends", handlers, ("tushare", "akshare"), ("code", "announce_date", "record_date", "ex_date")),
+            lambda: self._source_list("stocks.corporate_actions.dividends", handlers, ("tushare", "akshare"), ("code", "announce_date", "record_date", "ex_date"), code=code),
         )
 
     def get_repurchases(self, code: str, start_date: str, end_date: str) -> list[RepurchaseItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_repurchases": lambda instance: lambda: _source_package_call(instance.package_id, "get_repurchases", code, start_date, end_date),
@@ -1924,10 +2111,11 @@ class QuoteMuxStocks:
             RepurchaseItem,
             ("code", "announce_date", "progress"),
             ("code", "announce_date", "progress"),
-            lambda: self._source_list("stocks.corporate_actions.repurchases", handlers, ("tushare", "akshare"), ("code", "announce_date", "progress")),
+            lambda: self._source_list("stocks.corporate_actions.repurchases", handlers, ("tushare", "akshare"), ("code", "announce_date", "progress"), code=code),
         )
 
     def get_rights_issues(self, code: str, start_date: str, end_date: str) -> list[RightsIssueItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_rights_issues": lambda instance: lambda: _source_package_call(instance.package_id, "get_rights_issues", code, start_date, end_date),
@@ -1938,7 +2126,7 @@ class QuoteMuxStocks:
             RightsIssueItem,
             ("code", "announce_date", "record_date"),
             ("code", "announce_date", "record_date"),
-            lambda: self._source_list("stocks.corporate_actions.rights_issues", handlers, ("tushare", "akshare"), ("code", "announce_date", "record_date")),
+            lambda: self._source_list("stocks.corporate_actions.rights_issues", handlers, ("tushare", "akshare"), ("code", "announce_date", "record_date"), code=code),
         )
 
     def get_dividends_page(self, codes: str, start_date: str, end_date: str, offset: int, limit: int) -> DividendPage:
@@ -1954,18 +2142,19 @@ class QuoteMuxStocks:
         actual_end = format_date_value(end_date)
         if actual_start == "" or actual_end == "" or actual_start > actual_end:
             raise ValueError("start_date 和 end_date 必须是有效日期，且 start_date 不得晚于 end_date")
-        current_start = datetime.fromisoformat(actual_start)
-        requested_end = datetime.fromisoformat(actual_end) + timedelta(days=1) - timedelta(microseconds=1)
+        current_start = datetime.fromisoformat(actual_start).date()
+        requested_end = datetime.fromisoformat(actual_end).date()
         missing_ranges: list[str] = []
-        for coverage in get_postgres_cache_store().coverage.find_for_scope(capability_id, ""):
-            if coverage.fresh_until <= datetime.now() or coverage.time_end < current_start:
+        scope = f"market_scope={STOCK_FINANCIAL_MARKET_SCOPE}"
+        for coverage in get_postgres_cache_store().coverage.find_for_scope(capability_id, scope):
+            covered_start = coverage.time_start.date()
+            covered_end = coverage.time_end.date()
+            if coverage.fresh_until <= datetime.now() or covered_end < current_start:
                 continue
-            if coverage.time_start > current_start:
-                gap_end = min(requested_end, coverage.time_start - timedelta(microseconds=1))
-                if current_start <= gap_end:
-                    missing_ranges.append(f"{current_start:%Y-%m-%d}/{gap_end:%Y-%m-%d}")
-            if coverage.time_end >= current_start:
-                current_start = max(current_start, coverage.time_end + timedelta(microseconds=1))
+            if covered_start > current_start:
+                gap_end = min(requested_end, covered_start - timedelta(days=1))
+                missing_ranges.append(f"{current_start:%Y-%m-%d}/{gap_end:%Y-%m-%d}")
+            current_start = covered_end + timedelta(days=1)
             if current_start > requested_end:
                 break
         if current_start <= requested_end:
@@ -1985,7 +2174,7 @@ class QuoteMuxStocks:
         actual_end = format_date_value(end_date)
         if actual_start == "" or actual_end == "" or actual_start > actual_end:
             raise ValueError("start_date 和 end_date 必须是有效日期，且 start_date 不得晚于 end_date")
-        requested_codes = {normalize_stock_code(code) for code in codes.split(",") if normalize_stock_code(code) != ""}
+        requested_codes = frozenset(_financial_codes(codes))
         payloads = get_postgres_cache_store().rows.read(
             capability_id,
             datetime.fromisoformat(actual_start),
@@ -1993,13 +2182,14 @@ class QuoteMuxStocks:
             False,
         )
         items = [
-            model_type.model_validate(payload)
+            model_type.model_validate({**payload, "code": scoped_stock_item_code(payload)})
             for payload in payloads
-            if requested_codes == set() or normalize_stock_code(str(payload.get("code", ""))) in requested_codes
+            if _financial_item_in_scope(payload, requested_codes)
         ]
         return sorted(items, key=lambda item: (item.announce_date, item.code, item.record_date))
 
     def get_share_changes(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[ShareChangeItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_share_changes": lambda instance: lambda: _source_package_call(instance.package_id, "get_share_changes", code, trade_date, start_date, end_date),
@@ -2010,10 +2200,11 @@ class QuoteMuxStocks:
             ShareChangeItem,
             ("code", "change_date", "reason"),
             ("code", "change_date", "reason"),
-            lambda: self._source_list("stocks.corporate_actions.share_changes", handlers, ("tushare", "akshare"), ("code", "change_date", "reason")),
+            lambda: self._source_list("stocks.corporate_actions.share_changes", handlers, ("tushare", "akshare"), ("code", "change_date", "reason"), code=code),
         )
 
     def get_unlock_schedules(self, code: str, unlock_date: str, start_date: str, end_date: str) -> list[UnlockScheduleItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "unlock_date": unlock_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_unlock_schedules": lambda instance: lambda: _source_package_call(instance.package_id, "get_unlock_schedules", code, unlock_date, start_date, end_date),
@@ -2024,10 +2215,11 @@ class QuoteMuxStocks:
             UnlockScheduleItem,
             ("code", "unlock_date", "holder_type", "share_type"),
             ("code", "unlock_date", "holder_type", "share_type"),
-            lambda: self._source_list("stocks.corporate_actions.unlock_schedules", handlers, ("tushare", "akshare"), ("code", "unlock_date", "holder_type", "share_type")),
+            lambda: self._source_list("stocks.corporate_actions.unlock_schedules", handlers, ("tushare", "akshare"), ("code", "unlock_date", "holder_type", "share_type"), code=code),
         )
 
     def get_audits(self, code: str, report_period: str, start_period: str, end_period: str) -> list[AuditItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "report_period": report_period, "start_period": start_period, "end_period": end_period}
         handlers = {
             "get_audits": lambda instance: lambda: _source_package_call(instance.package_id, "get_audits", code, report_period, start_period, end_period),
@@ -2038,10 +2230,11 @@ class QuoteMuxStocks:
             AuditItem,
             ("code", "report_period", "announce_date"),
             ("code", "report_period", "announce_date"),
-            lambda: self._source_list("stocks.finance.audits", handlers, ("tushare",), ("code", "report_period", "announce_date")),
+            lambda: self._source_list("stocks.finance.audits", handlers, ("tushare",), ("code", "report_period", "announce_date"), code=code),
         )
 
     def get_disclosure_dates(self, code: str, report_period: str, start_period: str, end_period: str) -> list[DisclosureDateItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "report_period": report_period, "start_period": start_period, "end_period": end_period}
         handlers = {
             "get_disclosure_dates": lambda instance: lambda: _source_package_call(instance.package_id, "get_disclosure_dates", code, report_period, start_period, end_period),
@@ -2052,10 +2245,11 @@ class QuoteMuxStocks:
             DisclosureDateItem,
             ("code", "report_period", "plan_date", "actual_date"),
             ("code", "report_period", "plan_date", "actual_date"),
-            lambda: self._source_list("stocks.finance.disclosure_dates", handlers, ("tushare", "akshare"), ("code", "report_period", "plan_date", "actual_date")),
+            lambda: self._source_list("stocks.finance.disclosure_dates", handlers, ("tushare", "akshare"), ("code", "report_period", "plan_date", "actual_date"), code=code),
         )
 
     def get_express(self, code: str, report_period: str, start_period: str, end_period: str) -> list[ExpressItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "report_period": report_period, "start_period": start_period, "end_period": end_period}
         handlers = {
             "get_express": lambda instance: lambda: _source_package_call(instance.package_id, "get_express", code, report_period, start_period, end_period),
@@ -2066,10 +2260,11 @@ class QuoteMuxStocks:
             ExpressItem,
             ("code", "report_period", "announce_date"),
             ("code", "report_period", "announce_date"),
-            lambda: self._source_list("stocks.finance.express", handlers, ("efinance", "tushare", "akshare"), ("code", "report_period", "announce_date")),
+            lambda: self._source_list("stocks.finance.express", handlers, ("efinance", "tushare", "akshare"), ("code", "report_period", "announce_date"), code=code),
         )
 
     def get_forecasts(self, code: str, report_period: str, start_period: str, end_period: str) -> list[ForecastItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "report_period": report_period, "start_period": start_period, "end_period": end_period}
         handlers = {
             "get_forecasts": lambda instance: lambda: _source_package_call(instance.package_id, "get_forecasts", code, report_period, start_period, end_period),
@@ -2080,10 +2275,11 @@ class QuoteMuxStocks:
             ForecastItem,
             ("code", "report_period", "forecast_type"),
             ("code", "report_period", "forecast_type"),
-            lambda: self._source_list("stocks.finance.forecasts", handlers, ("tushare", "akshare"), ("code", "report_period", "forecast_type")),
+            lambda: self._source_list("stocks.finance.forecasts", handlers, ("tushare", "akshare"), ("code", "report_period", "forecast_type"), code=code),
         )
 
     def get_main_business(self, code: str, report_period: str, start_period: str, end_period: str, classification: str) -> list[MainBusinessItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {
             "code": code,
             "report_period": report_period,
@@ -2104,10 +2300,12 @@ class QuoteMuxStocks:
                 },
                 ("tushare", "akshare"),
                 ("code", "report_period", "classification", "segment_name"),
+                code=code,
             ),
         )
 
     def get_ccass_holdings(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[CcassHoldingItem]:
+        code = (_hong_kong_stock_code(code) or scoped_stock_code(code)) if code else ""
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_ccass_holdings": lambda instance: lambda: _source_package_call(instance.package_id, "get_ccass_holdings", code, trade_date, start_date, end_date),
@@ -2118,10 +2316,11 @@ class QuoteMuxStocks:
             CcassHoldingItem,
             ("code", "trade_date"),
             ("code", "trade_date"),
-            lambda: self._source_list("stocks.ownership.ccass_holdings", handlers, ("tushare",), ("code", "trade_date")),
+            lambda: self._source_list("stocks.ownership.ccass_holdings", handlers, ("tushare",), ("code", "trade_date"), code=code),
         )
 
     def get_ccass_holding_details(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[CcassHoldingDetailItem]:
+        code = (_hong_kong_stock_code(code) or scoped_stock_code(code)) if code else ""
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_ccass_holding_details": lambda instance: lambda: _source_package_call(instance.package_id, "get_ccass_holding_details", code, trade_date, start_date, end_date),
@@ -2132,10 +2331,11 @@ class QuoteMuxStocks:
             CcassHoldingDetailItem,
             ("code", "trade_date", "participant_id"),
             ("code", "trade_date", "participant_id"),
-            lambda: self._source_list("stocks.ownership.ccass_holding_details", handlers, ("tushare",), ("code", "trade_date", "participant_id")),
+            lambda: self._source_list("stocks.ownership.ccass_holding_details", handlers, ("tushare",), ("code", "trade_date", "participant_id"), code=code),
         )
 
     def get_hk_connect_holdings(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[HKConnectHoldingItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_hk_connect_holdings": lambda instance: lambda: _source_package_call(instance.package_id, "get_hk_connect_holdings", code, trade_date, start_date, end_date),
@@ -2146,10 +2346,11 @@ class QuoteMuxStocks:
             HKConnectHoldingItem,
             ("code", "trade_date"),
             ("code", "trade_date"),
-            lambda: self._source_list("stocks.ownership.hk_connect_holdings", handlers, ("tushare", "akshare"), ("code", "trade_date")),
+            lambda: self._source_list("stocks.ownership.hk_connect_holdings", handlers, ("tushare", "akshare"), ("code", "trade_date"), code=code),
         )
 
     def get_pledge_stats(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[PledgeStatItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_pledge_stats": lambda instance: lambda: _source_package_call(instance.package_id, "get_pledge_stats", code, trade_date, start_date, end_date),
@@ -2160,10 +2361,11 @@ class QuoteMuxStocks:
             PledgeStatItem,
             ("code", "trade_date"),
             ("code", "trade_date"),
-            lambda: self._source_list("stocks.ownership.pledges.stats", handlers, ("tushare", "akshare"), ("code", "trade_date")),
+            lambda: self._source_list("stocks.ownership.pledges.stats", handlers, ("tushare", "akshare"), ("code", "trade_date"), code=code),
         )
 
     def get_pledge_details(self, code: str, start_date: str, end_date: str, status: str) -> list[PledgeDetailItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "start_date": start_date, "end_date": end_date, "status": status}
         handlers = {
             "get_pledge_details": lambda instance: lambda: _source_package_call(instance.package_id, "get_pledge_details", code, start_date, end_date, status),
@@ -2174,10 +2376,11 @@ class QuoteMuxStocks:
             PledgeDetailItem,
             ("code", "holder_name", "start_date", "end_date", "status"),
             ("code", "start_date", "end_date", "holder_name"),
-            lambda: self._source_list("stocks.ownership.pledges.details", handlers, ("tushare", "akshare"), ("code", "holder_name", "start_date", "end_date", "status")),
+            lambda: self._source_list("stocks.ownership.pledges.details", handlers, ("tushare", "akshare"), ("code", "holder_name", "start_date", "end_date", "status"), code=code),
         )
 
     def get_shareholder_count(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[ShareholderCountItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_shareholder_count": lambda instance: lambda: _source_package_call(instance.package_id, "get_shareholder_count", code, trade_date, start_date, end_date),
@@ -2188,10 +2391,11 @@ class QuoteMuxStocks:
             ShareholderCountItem,
             ("code", "trade_date"),
             ("code", "trade_date"),
-            lambda: self._source_list("stocks.ownership.shareholders.count", handlers, ("tushare", "akshare", "efinance"), ("code", "trade_date")),
+            lambda: self._source_list("stocks.ownership.shareholders.count", handlers, ("tushare", "akshare", "efinance"), ("code", "trade_date"), code=code),
         )
 
     def get_shareholder_changes(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[ShareholderChangeItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_shareholder_changes": lambda instance: lambda: _source_package_call(instance.package_id, "get_shareholder_changes", code, trade_date, start_date, end_date),
@@ -2202,15 +2406,16 @@ class QuoteMuxStocks:
             ShareholderChangeItem,
             ("code", "trade_date"),
             ("code", "trade_date"),
-            lambda: self._source_list("stocks.ownership.shareholders.changes", handlers, ("derived_core",), ("code", "trade_date")),
+            lambda: self._source_list("stocks.ownership.shareholders.changes", handlers, ("derived_core",), ("code", "trade_date"), code=code),
         )
 
     def get_shareholder_top10(self, code: str, report_period: str, start_period: str, end_period: str) -> list[ShareholderTop10Item]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "report_period": report_period, "start_period": start_period, "end_period": end_period}
         handlers = {
             "get_shareholder_top10": lambda instance: lambda missing_report_period, missing_start_period, missing_end_period: _source_package_call(instance.package_id, "get_shareholder_top10", code, missing_report_period, missing_start_period, missing_end_period, False),
         }
-        items, _ = execute_capability_query(
+        items, _ = _execute_financial_query(
             CapabilityQuerySpec(
                 capability_id="stocks.ownership.shareholders.top10",
                 store_identity=store_identity,
@@ -2225,11 +2430,12 @@ class QuoteMuxStocks:
         return list(items)
 
     def get_shareholder_top10_float(self, code: str, report_period: str, start_period: str, end_period: str) -> list[ShareholderTop10Item]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "report_period": report_period, "start_period": start_period, "end_period": end_period}
         handlers = {
             "get_shareholder_top10": lambda instance: lambda missing_report_period, missing_start_period, missing_end_period: _source_package_call(instance.package_id, "get_shareholder_top10", code, missing_report_period, missing_start_period, missing_end_period, True),
         }
-        items, _ = execute_capability_query(
+        items, _ = _execute_financial_query(
             CapabilityQuerySpec(
                 capability_id="stocks.ownership.shareholders.top10_float",
                 store_identity=store_identity,
@@ -2244,6 +2450,7 @@ class QuoteMuxStocks:
         return list(items)
 
     def get_research_reports(self, code: str, report_date: str, start_date: str, end_date: str):
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "report_date": report_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_research_reports": lambda instance: lambda: _source_package_call(instance.package_id, "get_research_reports", code, report_date, start_date, end_date),
@@ -2254,10 +2461,11 @@ class QuoteMuxStocks:
             ResearchReportItem,
             ("code", "report_date", "institution", "title"),
             ("code", "report_date", "institution", "title"),
-            lambda: self._source_list("stocks.research.reports", handlers, ("akshare", "tushare"), ("code", "report_date", "institution", "title")),
+            lambda: self._source_list("stocks.research.reports", handlers, ("akshare", "tushare"), ("code", "report_date", "institution", "title"), code=code),
         )
 
     def get_surveys(self, code: str, survey_date: str, start_date: str, end_date: str) -> list[SurveyItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "survey_date": survey_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_surveys": lambda instance: lambda: _source_package_call(instance.package_id, "get_surveys", code, survey_date, start_date, end_date),
@@ -2268,7 +2476,7 @@ class QuoteMuxStocks:
             SurveyItem,
             ("code", "survey_date", "org_name", "announcement_date"),
             ("code", "survey_date", "announcement_date", "org_name"),
-            lambda: self._source_list("stocks.research.surveys", handlers, ("tushare", "akshare"), ("code", "survey_date", "org_name", "announcement_date")),
+            lambda: self._source_list("stocks.research.surveys", handlers, ("tushare", "akshare"), ("code", "survey_date", "org_name", "announcement_date"), code=code),
         )
 
     def get_bse_code_mappings(self, old_code: str, new_code: str, status: str) -> list[BSECodeMappingItem]:
@@ -2299,6 +2507,7 @@ class QuoteMuxStocks:
         )
 
     def get_auctions(self, code: str, session: str, trade_date: str, start_date: str, end_date: str) -> list[AuctionItem]:
+        code = scoped_stock_code(code) if code else ""
         store_identity = {"code": code, "session": session, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_auctions": lambda instance: lambda: _source_package_call(instance.package_id, "get_auctions", code, session, trade_date, start_date, end_date),
@@ -2309,5 +2518,5 @@ class QuoteMuxStocks:
             AuctionItem,
             ("code", "trade_date", "auction_time", "session"),
             ("trade_date", "code", "auction_time"),
-            lambda: self._source_list("stocks.quotes.auctions", handlers, ("akshare", "tushare"), ("code", "trade_date", "auction_time", "session")),
+            lambda: self._source_list("stocks.quotes.auctions", handlers, ("akshare", "tushare"), ("code", "trade_date", "auction_time", "session"), code=code),
         )
