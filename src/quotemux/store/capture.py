@@ -69,6 +69,7 @@ from quotemux.infra.db.reference_reads import (
 )
 from quotemux.member_source_approval import (
     MEMBER_SOURCE_MANIFEST_FORMAT,
+    MEMBER_SOURCE_MANIFEST_FORMAT_V2,
     ApprovedMemberSource,
     is_member_source_sha256,
     load_approved_member_source,
@@ -3288,7 +3289,9 @@ class QuoteMuxCaptureJob:
         if root_capability_id == "concepts.members":
             payload_data["write_receipt"] = CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION
             if "source_manifest_sha256" in canonical_scope:
-                payload_data["source_manifest_format"] = MEMBER_SOURCE_MANIFEST_FORMAT
+                payload_data["source_manifest_format"] = canonical_scope.get(
+                    "source_manifest_format", MEMBER_SOURCE_MANIFEST_FORMAT,
+                )
         if root_capability_id == "concepts.quotes.daily":
             payload_data["write_receipt"] = CONCEPT_QUOTE_REPAIR_RECEIPT_VERSION
         if root_capability_id == NEWS_CAPABILITY:
@@ -3337,6 +3340,7 @@ class QuoteMuxCaptureJob:
                 source_pin,
                 str(canonical_scope["concept_id"]),
                 str(canonical_scope["trade_date"]),
+                str(canonical_scope.get("source_manifest_format", MEMBER_SOURCE_MANIFEST_FORMAT)),
             )
         fingerprint = self.repair_fingerprint(root_capability_id, canonical_scope, actual_dataset_version)
         planned_time = self._now_provider().replace(tzinfo=None)
@@ -4773,7 +4777,9 @@ def _normalize_repair_scope_for_capability(capability_id: str, scope: dict[str, 
             raise CaptureCheckpointError("概念成分补数仅支持沪深范围")
         if capability_id == "concepts.members":
             concept_id = str(scope.get("concept_id", "")).strip().upper()
-            extra_fields = scope.keys() - {"concept_id", "trade_date", "market_scope", "source_manifest_sha256"}
+            extra_fields = scope.keys() - {
+                "concept_id", "trade_date", "market_scope", "source_manifest_sha256", "source_manifest_format",
+            }
             try:
                 trade_date = parse_date_text(str(scope.get("trade_date", "")).strip())
             except ValueError as exc:
@@ -4790,6 +4796,10 @@ def _normalize_repair_scope_for_capability(capability_id: str, scope: dict[str, 
                 if not is_member_source_sha256(digest):
                     raise CaptureCheckpointError("成分补数来源清单摘要必须是 SHA-256")
                 normalized_member_scope["source_manifest_sha256"] = digest
+            if "source_manifest_format" in scope:
+                if "source_manifest_sha256" not in scope or scope["source_manifest_format"] != MEMBER_SOURCE_MANIFEST_FORMAT_V2:
+                    raise CaptureCheckpointError("双编号成分补数必须指定 v2 清单格式和独立审核摘要")
+                normalized_member_scope["source_manifest_format"] = MEMBER_SOURCE_MANIFEST_FORMAT_V2
             return normalized_member_scope
         return {**scope, "market_scope": CONCEPT_MEMBERSHIP_CAPTURE_SCOPE}
     if capability_id == "indexes.quotes.daily":
