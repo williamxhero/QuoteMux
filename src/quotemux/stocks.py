@@ -1475,11 +1475,28 @@ class QuoteMuxStocks:
             raise ValueError("limit 超出允许范围")
         if request.offset < 0:
             raise ValueError("offset 不能小于 0")
-        local_items = _scoped_quotes(get_local_stock_daily_snapshot_full(actual_trade_date))
-        invalid_codes = {
-            item.code for item in local_items
-            if invalid_daily_volume(item) and format_date_value(item.trade_time) == actual_trade_date
-        }
+        invalid_codes: set[str] = set()
+
+        def snapshot_items(rows: list[StockQuoteItem]) -> list[StockQuoteItem]:
+            # Keep bad keys across local, cached and merged inputs even when
+            # the active catalog is unavailable. Never let their values merge.
+            usable = []
+            for item in _scoped_quotes(rows):
+                if invalid_daily_volume(item):
+                    if format_date_value(item.trade_time) == actual_trade_date:
+                        invalid_codes.add(item.code)
+                else:
+                    usable.append(item)
+            return usable
+
+        def snapshot_payload(rows: list[StockQuoteItem]) -> list[object]:
+            # Query cache writes precede fact writes. A failed repair must not
+            # replace the only evidence that these keys were missing.
+            if invalid_codes:
+                _assert_daily_snapshot_coverage(actual_trade_date, rows, request.limit, request.offset, invalid_codes)
+            return list(rows)
+
+        local_items = snapshot_items(get_local_stock_daily_snapshot_full(actual_trade_date))
         base_items = _drop_daily_snapshot_placeholders(actual_trade_date, local_items)
         fact_ref_writer = get_fact_ref_writer("stocks.quotes.daily_snapshot")
         items, report = execute_capability_query(
@@ -1487,7 +1504,8 @@ class QuoteMuxStocks:
                 capability_id="stocks.quotes.daily_snapshot",
                 store_identity={"trade_date": actual_trade_date},
                 model_type=StockQuoteItem,
-                filter_items=_usable_quotes,
+                filter_items=snapshot_items,
+                payload_builder=snapshot_payload,
                 key_fields=("code", "trade_time", "freq"),
                 sort_fields=("code", "trade_time"),
                 request_builder=lambda current_items: _build_snapshot_requests(actual_trade_date, current_items, request.limit, request.offset, invalid_codes),
@@ -1501,7 +1519,7 @@ class QuoteMuxStocks:
                 fact_ref_writer=None,
             )
         )
-        items = _usable_quotes(items)
+        items = snapshot_items(items)
         _assert_daily_snapshot_coverage(actual_trade_date, items, request.limit, request.offset, invalid_codes)
         if fact_ref_writer is not None:
             base_by_key = {
