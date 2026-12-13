@@ -865,6 +865,66 @@ def _has_terminal_checkpoint_result(run: CaptureRun) -> bool:
     )
 
 
+_SCHEDULED_CONCEPT_QUOTE_COVERAGE_VERSION = "concept-quote-scheduled-day-v1"
+
+
+def _scheduled_concept_quote_day(identity: object) -> str:
+    if isinstance(identity, dict) and set(identity) == {"trade_date", "market_scope"}:
+        day = identity["trade_date"]
+        if identity["market_scope"] == CONCEPT_VALUE_MARKET_SCOPE and isinstance(day, str):
+            try:
+                if date.fromisoformat(day).isoformat() == day:
+                    return day
+            except ValueError:
+                pass
+    raise CaptureCheckpointError("概念日线定时请求需要一个有效的沪深交易日")
+
+
+def _has_scheduled_concept_quote_coverage(run: CaptureRun) -> bool:
+    detail = run.detail_json
+    count = detail.get("request_total")
+    counts = (count, detail.get("request_start_index"), detail.get("request_next_index"),
+              detail.get("completed_request_count"), run.row_count, run.coverage_count)
+    if (
+        run.capability_id != "concepts.quotes.daily" or run.status != CAPTURE_SUCCESS
+        or detail.get("mode") != "scheduled" or detail.get("market_scope") != CONCEPT_VALUE_MARKET_SCOPE
+        or not _has_terminal_checkpoint_result(run) or run.error_message != ""
+        or not all(type(value) is int and value >= 0 for value in counts)
+        or detail["request_start_index"] != 0 or detail["request_next_index"] != count
+        or detail["completed_request_count"] != count
+        or detail.get("partial_batches") != [] or detail.get("failed_batches") != []
+    ):
+        raise CaptureCheckpointError("已完成概念日线任务缺少有效的沪深定时终态")
+    if "scheduled_concept_quote_coverage_version" not in detail and "snapshot_receipts" not in detail:
+        # Historical single-day success can prove one day from its totals. A
+        # historical multi-day run could have skipped a day with the same totals.
+        return count == 1 and run.row_count > 0 and run.coverage_count > 0
+
+    receipts = detail.get("snapshot_receipts")
+    if (detail.get("scheduled_concept_quote_coverage_version") != _SCHEDULED_CONCEPT_QUOTE_COVERAGE_VERSION
+            or not isinstance(receipts, list) or len(receipts) != count or not receipts):
+        raise CaptureCheckpointError("已完成概念日线任务缺少完整的逐日覆盖凭据")
+    days = set()
+    rows = writes = 0
+    for receipt in receipts:
+        if not isinstance(receipt, dict) or set(receipt) != {"request_identity", "scheduled_concept_quote_coverage"}:
+            raise CaptureCheckpointError("概念日线逐日覆盖凭据无效")
+        day = _scheduled_concept_quote_day(receipt["request_identity"])
+        proof = receipt["scheduled_concept_quote_coverage"]
+        if (
+            day in days or not isinstance(proof, dict) or set(proof) != {"version", "row_count", "coverage_count"}
+            or proof["version"] != _SCHEDULED_CONCEPT_QUOTE_COVERAGE_VERSION
+            or not all(type(proof[key]) is int and proof[key] > 0 for key in ("row_count", "coverage_count"))
+        ):
+            raise CaptureCheckpointError("概念日线逐日覆盖凭据无效")
+        days.add(day)
+        rows += proof["row_count"]
+        writes += proof["coverage_count"]
+    if (rows, writes) != (run.row_count, run.coverage_count):
+        raise CaptureCheckpointError("概念日线逐日覆盖凭据与终态计数不符")
+    return True
+
+
 def _require_concept_membership_run_scope(run: CaptureRun) -> None:
     if run.detail_json.get("market_scope") != CONCEPT_MEMBERSHIP_CAPTURE_SCOPE:
         raise CaptureCheckpointError("概念成分历史任务的范围与当前沪深请求不匹配")
@@ -2793,6 +2853,8 @@ def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datet
         if _needs_concept_money_capture_revalidation(previous):
             return True
         _require_concept_value_run_scope(previous)
+        if policy.capability_id == "concepts.quotes.daily" and previous.status == CAPTURE_SUCCESS:
+            return not _has_scheduled_concept_quote_coverage(previous)
     return previous is None or previous.status in {CAPTURE_PARTIAL, CAPTURE_FAILED, CAPTURE_SKIPPED}
 
 
@@ -2969,13 +3031,14 @@ class QuoteMuxCaptureJob:
         run = self._runs.get_by_id(run_id, initialize_schema=False)
         if (
             run is None or run.id != run_id or run.capability_id != "concepts.quotes.daily"
-            or run.status != CAPTURE_SUCCESS or not _has_terminal_checkpoint_result(run)
-            or run.detail_json.get("mode") != "scheduled"
-            or run.detail_json.get("market_scope") != CONCEPT_VALUE_MARKET_SCOPE
+            or run.status != CAPTURE_SUCCESS
             or run.detail_json.get("due_capture_owner") != due_owner
         ):
             return None
-        return self._run_to_dict(run)
+        try:
+            return self._run_to_dict(run) if _has_scheduled_concept_quote_coverage(run) else None
+        except CaptureCheckpointError:
+            return None
 
     def list_gaps(self, capability_id: str = "", status: str = "", limit: int = 500) -> tuple[dict[str, object], ...]:
         return self._gaps.list(capability_id, status, limit)
@@ -3464,6 +3527,7 @@ class QuoteMuxCaptureJob:
             run = self._create_finished_run(policy, actual_planned_time, CAPTURE_SKIPPED, 0, 0, "", {"reason": "advisory_lock_busy"})
             return self._run_to_dict(run)
         checkpoint_capture = policy.capability_id == "concepts.members" and run_detail.get("mode") == "scheduled"
+        scheduled_concept_quotes = policy.capability_id == "concepts.quotes.daily" and run_detail.get("mode") == "scheduled"
         scoped_membership_capture = policy.capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES
         scoped_value_capture = policy.capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES
         scheduled_membership_history = scoped_membership_capture and not checkpoint_capture and run_detail.get("mode") == "scheduled"
@@ -3471,6 +3535,8 @@ class QuoteMuxCaptureJob:
             run_detail = {**run_detail, "market_scope": CONCEPT_MEMBERSHIP_CAPTURE_SCOPE}
         if scoped_value_capture:
             run_detail = {**run_detail, "market_scope": CONCEPT_VALUE_MARKET_SCOPE}
+        if scheduled_concept_quotes:
+            run_detail = {**run_detail, "scheduled_concept_quote_coverage_version": _SCHEDULED_CONCEPT_QUOTE_COVERAGE_VERSION}
         if policy.capability_id in SCOPED_MARKET_EVENT_KEYS:
             run_detail = {**run_detail, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
         if policy.capability_id == HOT_MONEY_DETAILS_CAPABILITY:
@@ -3543,9 +3609,13 @@ class QuoteMuxCaptureJob:
                     ):
                         _require_concept_value_run_scope(previous_value)
                         if previous_value.status == CAPTURE_SUCCESS:
-                            if previous_value.detail_json.get("mode") != "scheduled" or not _has_terminal_checkpoint_result(previous_value):
+                            if scheduled_concept_quotes:
+                                if _has_scheduled_concept_quote_coverage(previous_value):
+                                    return self._run_to_dict(previous_value)
+                            elif previous_value.detail_json.get("mode") != "scheduled" or not _has_terminal_checkpoint_result(previous_value):
                                 raise CaptureCheckpointError("已完成概念指标任务缺少当前沪深范围的确认结果")
-                            return self._run_to_dict(previous_value)
+                            else:
+                                return self._run_to_dict(previous_value)
                 if scheduled_membership_history:
                     previous_history = self._runs.latest_for_planned_time(policy.capability_id, actual_planned_time)
                     if previous_history is not None:
@@ -3599,7 +3669,10 @@ class QuoteMuxCaptureJob:
                     },
                 )
 
-            result = self._execute_requests(policy, actual_requests, persist_progress)
+            if scheduled_concept_quotes:
+                result = self._execute_requests(policy, actual_requests, persist_progress, scheduled_concept_quotes=True)
+            else:
+                result = self._execute_requests(policy, actual_requests, persist_progress)
             if checkpoint.get("request_next_index", 0) < checkpoint.get("request_total", 0) and result.failed_batches == ():
                 next_index = int(checkpoint["request_next_index"])
                 result = CaptureExecutionResult(
@@ -3683,7 +3756,9 @@ class QuoteMuxCaptureJob:
 
     def _execute(self, policy: CapturePolicy) -> CaptureExecutionResult:
         policy_now = _policy_local_now(policy, self._now_provider())
-        return self._execute_requests(policy, build_capture_requests(policy, policy_now))
+        return self._execute_requests(
+            policy, build_capture_requests(policy, policy_now), scheduled_concept_quotes=policy.capability_id == "concepts.quotes.daily",
+        )
 
     def _request_checkpoint_window(
         self,
@@ -3762,6 +3837,7 @@ class QuoteMuxCaptureJob:
         policy: CapturePolicy,
         requests: Sequence[CaptureRequest],
         on_progress: Callable[[int, int, int, int, int], None] | None = None,
+        *, scheduled_concept_quotes: bool = False,
     ) -> CaptureExecutionResult:
         _validate_capture_requests(requests)
         if policy.capability_id == "markets.calendar.trading" and any(
@@ -3774,11 +3850,32 @@ class QuoteMuxCaptureJob:
         failed_batches: list[dict[str, object]] = []
         publication: dict[str, object] | None = None
         snapshot_receipts: list[dict[str, object]] = []
+        if scheduled_concept_quotes and not requests:
+            partial_batches.append({"request_identity": {}, "error": "概念日线定时任务没有已知沪深交易日"})
+        seen_concept_days = set()
         for completed, request in enumerate(requests, start=1):
             try:
+                if scheduled_concept_quotes:
+                    day = _scheduled_concept_quote_day(request.request_identity)
+                    if request.capability_id != "concepts.quotes.daily" or day in seen_concept_days:
+                        raise CaptureCheckpointError("概念日线定时任务包含重复日期或另一采集能力")
+                    seen_concept_days.add(day)
                 batch_result = self._run_capture_batch(request)
-                row_count += batch_result.row_count_override if batch_result.row_count_override is not None else len(batch_result.items)
+                batch_rows = batch_result.row_count_override if batch_result.row_count_override is not None else len(batch_result.items)
+                row_count += batch_rows
                 coverage_count += batch_result.store_write_count
+                if scheduled_concept_quotes:
+                    if batch_rows <= 0 or batch_result.store_write_count <= 0:
+                        partial_batches.append({"request_identity": request.request_identity, "error": "概念日线当日没有结果或未写入事实"})
+                    else:
+                        snapshot_receipts.append({
+                            "request_identity": request.request_identity,
+                            "scheduled_concept_quote_coverage": {
+                                "version": _SCHEDULED_CONCEPT_QUOTE_COVERAGE_VERSION,
+                                "row_count": batch_rows,
+                                "coverage_count": batch_result.store_write_count,
+                            },
+                        })
                 if batch_result.snapshot_receipt is not None:
                     snapshot_receipts.append({"request_identity": request.request_identity, **batch_result.snapshot_receipt})
                 if batch_result.publication is not None:
@@ -3811,7 +3908,7 @@ class QuoteMuxCaptureJob:
             failed_batches.append({"request_identity": {}, "error": "股票目录权威刷新未返回任何数据"})
         if policy.capability_id == "boards.quotes.daily" and requests != () and row_count == 0:
             failed_batches.append({"request_identity": {}, "error": f"{policy.capability_id} 本轮未获取到任何数据"})
-        if policy.capability_id in {"concepts.quotes.daily", "boards.quotes.daily"} and row_count > 0 and coverage_count == 0:
+        if not scheduled_concept_quotes and policy.capability_id in {"concepts.quotes.daily", "boards.quotes.daily"} and row_count > 0 and coverage_count == 0:
             failed_batches.append({"request_identity": {}, "error": f"{policy.capability_id} 本轮未写入事实表"})
         return CaptureExecutionResult(row_count, coverage_count, tuple(partial_batches), tuple(failed_batches), publication, tuple(snapshot_receipts))
 
@@ -4174,6 +4271,8 @@ class QuoteMuxCaptureJob:
                 ids, start, end = _concept_value_capture_request(identity)
                 report, items = self._runtime.concepts.scoped_daily_quote_report(ids, start, end)
                 require_complete_concept_report(report)
+                if start == end and any(format_date_value(item.trade_time) != start for item in items):
+                    raise CaptureCheckpointError("概念日线结果含有请求日期外的记录")
                 written = store_scoped_concept_quotes(items)
             else:
                 items = self._read_complete_scoped_concept_money_flow(request.capability_id, identity)
