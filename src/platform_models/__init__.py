@@ -1,9 +1,11 @@
 ﻿from __future__ import annotations
 
-from datetime import date, datetime
 import math
+from collections.abc import Mapping
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ModelWrapValidatorHandler, field_serializer, model_validator
 
 
 def _format_date_value(value: object) -> str:
@@ -118,6 +120,35 @@ class StockQuoteItem(ApiModel):
     adjust: str = "none"
     is_suspended: bool = False
     is_st: bool = False
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _preserve_daily_share_count(cls, data: object, handler: ModelWrapValidatorHandler[StockQuoteItem]) -> StockQuoteItem:
+        item = handler(data)
+        if item.freq != "1d" or item.is_suspended or item.amount is None or not item.amount > 0:
+            return item
+        # Pydantic normally coerces bool and bigint to float before our checks.
+        raw = data.get("volume") if isinstance(data, Mapping) else getattr(data, "volume", None)
+        if raw is None or type(raw) is float:
+            return item
+        if isinstance(raw, bool):
+            item.volume = None
+            return item
+        try:
+            shares = Decimal(str(raw))
+        except InvalidOperation:
+            item.volume = None
+            return item
+        if not shares.is_finite() or shares != shares.to_integral_value() or shares.copy_abs() >= 2**63:
+            item.volume = None
+        elif shares.copy_abs() >= 2**53:
+            item.volume = int(shares)
+        return item
+
+    # Keep the same exact integer when a JSON cache round-trips a large count.
+    @field_serializer("volume", when_used="json")
+    def _serialize_share_count(self, value: float | None):
+        return value
 
 
 class StockQuoteCodeSummary(ApiModel):

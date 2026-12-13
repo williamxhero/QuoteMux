@@ -23,7 +23,7 @@ def _quote_item_from_row(code: str, row: pd.Series, freq: str, adjust: str) -> S
         pre_close=pre_close,
         change=float(row["change"]) if "change" in row and pd.notna(row["change"]) else None,
         pct_chg=float(row["pct_chg"]) if "pct_chg" in row and pd.notna(row["pct_chg"]) else None,
-        volume=float(row["volume"]) if pd.notna(row["volume"]) else None,
+        volume=row["volume"] if pd.notna(row["volume"]) else None,
         amount=float(row["amount"]) if pd.notna(row["amount"]) else None,
         adjust=adjust,
         is_suspended=bool(row["is_suspended"]) if "is_suspended" in row and pd.notna(row["is_suspended"]) else False,

@@ -15,7 +15,7 @@ from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuote
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.concepts import is_concept_id
 from quotemux.index_scope import index_item_in_scope, is_bse_market, member_in_scope
-from quotemux.stock_scope import dated_concept_stock_condition, scoped_stock_code, scoped_stock_item_code, stock_in_scope, stock_market_condition
+from quotemux.stock_scope import dated_concept_stock_condition, invalid_daily_volume, scoped_stock_code, scoped_stock_item_code, stock_in_scope, stock_market_condition
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, stock_market_name
 from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
@@ -206,6 +206,8 @@ def _upsert_stock_daily(items: Sequence[StockQuoteItem]) -> bool:
     items = [item for item in items if item.freq == "1d" and stock_in_scope(item.code)]
     if not items:
         return True
+    if any(invalid_daily_volume(item) for item in items):
+        return False
     existing_columns = _existing_columns("fact", "stock_daily_1d")
     optional_columns = tuple(column_name for column_name in ("pre_close", "change", "pct_chg") if column_name in existing_columns)
     params: list[tuple[object, ...]] = []
