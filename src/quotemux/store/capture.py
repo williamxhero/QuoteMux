@@ -88,6 +88,7 @@ from quotemux.connect_scope import (
     CONNECT_CAPTURE_LIMIT, CONNECT_HANDLERS, CONNECT_MARKET_SCOPE, CONNECT_SAMPLE_SCOPE, CONNECT_TARGETS, CONNECT_TOP10,
     connect_request_identity,
 )
+from quotemux.news_scope import NEWS_CACHE_SCOPE, NEWS_CAPABILITY, news_request_identity, news_stock_code
 from quotemux.research_rankings import (
     BROKER_PICKS_CAPABILITY, RANKING_CAPTURE_LIMIT, RANKING_HANDLERS, RANKING_SAMPLE_SCOPE, RESEARCH_REPORTS_CAPABILITY,
     ranking_request_identity,
@@ -690,6 +691,14 @@ def _validate_capture_scope(capability_id: str, identity: dict[str, object]) -> 
     paused_reason = _PAUSED_CAPTURE_REASONS.get(capability_id)
     if paused_reason is not None:
         raise CaptureCheckpointError(paused_reason)
+    if capability_id == NEWS_CAPABILITY:
+        code = identity.get("stock_code", "")
+        if code != "":
+            try:
+                news_stock_code(code)
+            except ValueError as exc:
+                raise CaptureCheckpointError("新闻请求包含无效或范围外股票代码") from exc
+        return
     if capability_id == HOT_MONEY_DETAILS_CAPABILITY:
         hot_money_sample_name(identity.get("name", ""))
         if identity.get("sample_scope", HOT_MONEY_SAMPLE_SCOPE) != HOT_MONEY_SAMPLE_SCOPE:
@@ -732,7 +741,7 @@ def _validate_capture_scope(capability_id: str, identity: dict[str, object]) -> 
         if not isinstance(code, str) or (code.strip() and not stock_in_scope(code)):
             raise CaptureCheckpointError(f"{capability_id} 采集只接受一个沪深股票代码")
     if not capability_id.startswith(("stocks.", "indexes.", "markets.calendar.")) and capability_id not in {
-        "markets.events.news", "markets.trading.open_auctions", "markets.events.block_trades",
+        "markets.trading.open_auctions", "markets.events.block_trades",
         "markets.participants.dragon_tiger", "markets.participants.dragon_tiger.institutions",
     }:
         return
@@ -2646,43 +2655,15 @@ def _stock_reference_requests(policy: CapturePolicy, capability_id: str, now: da
 
 
 def _news_event_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
-    if capability_id != "markets.events.news":
+    if capability_id != NEWS_CAPABILITY:
         return ()
-    recent_days = _recent_calendar_days(policy.window_count, now)
+    store = get_postgres_cache_store()
+    candidates = (
+        news_request_identity({"trade_date": day, "limit": 10000, "include_sources": True})
+        for day in _recent_calendar_days(policy.window_count, now)
+    )
     return tuple(
-        CaptureRequest(
-            capability_id,
-            {
-                "trade_date": trade_date,
-                "announcement_date": "",
-                "crawl_date": "",
-                "stock_code": "",
-                "event_type": "",
-                "min_importance_score": None,
-                "sort_by": "announcement_time",
-                "limit": 10000,
-                "offset": 0,
-                "include_sources": True,
-                "include_content_text": False,
-            },
-        )
-        for trade_date in recent_days
-        if _single_point_missing(
-            capability_id,
-            {
-                "trade_date": trade_date,
-                "announcement_date": "",
-                "crawl_date": "",
-                "stock_code": "",
-                "event_type": "",
-                "min_importance_score": None,
-                "sort_by": "announcement_time",
-                "limit": 10000,
-                "offset": 0,
-                "include_sources": True,
-                "include_content_text": False,
-            },
-        )
+        CaptureRequest(capability_id, identity) for identity in candidates if not store.read(capability_id, identity).hit
     )
 
 
@@ -2802,6 +2783,9 @@ def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datet
             return True
     if policy.capability_id in CONNECT_HANDLERS and previous is not None:
         if previous.detail_json.get("connect_sample_scope") != CONNECT_SAMPLE_SCOPE:
+            return True
+    if policy.capability_id == NEWS_CAPABILITY and previous is not None:
+        if previous.detail_json.get("news_stock_binding_scope") != NEWS_CACHE_SCOPE:
             return True
     if previous is not None and policy.capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES:
         _require_concept_membership_run_scope(previous)
@@ -3244,6 +3228,8 @@ class QuoteMuxCaptureJob:
                 payload_data["source_manifest_format"] = MEMBER_SOURCE_MANIFEST_FORMAT
         if root_capability_id == "concepts.quotes.daily":
             payload_data["write_receipt"] = CONCEPT_QUOTE_REPAIR_RECEIPT_VERSION
+        if root_capability_id == NEWS_CAPABILITY:
+            payload_data["write_receipt"] = NEWS_CACHE_SCOPE
         if _requires_concept_money_review(root_capability_id, canonical_scope):
             payload_data["finance_review_revision"] = CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION
         payload = json.dumps(
@@ -3317,11 +3303,14 @@ class QuoteMuxCaptureJob:
             if locked_precondition is not None:
                 locked_precondition()
             existing = self._runs.latest_success_for_repair_fingerprint(root_capability_id, fingerprint)
+            if root_capability_id == NEWS_CAPABILITY and existing is not None:
+                if existing.detail_json.get("news_stock_binding_scope") != NEWS_CACHE_SCOPE:
+                    existing = None
             if (
                 existing is not None
                 and root_capability_id in {
                     HOT_MONEY_DETAILS_CAPABILITY, OPEN_AUCTIONS_CAPABILITY, TRADING_SESSIONS_CAPABILITY,
-                    MARKET_CAPITAL_FLOW_CAPABILITY, *RANKING_HANDLERS, *CONNECT_HANDLERS,
+                    MARKET_CAPITAL_FLOW_CAPABILITY, NEWS_CAPABILITY, *RANKING_HANDLERS, *CONNECT_HANDLERS,
                 }
                 and not self._cache_store.read(root_capability_id, canonical_scope).hit
             ):
@@ -3496,6 +3485,8 @@ class QuoteMuxCaptureJob:
             run_detail = {**run_detail, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE, "research_ranking_scope": RANKING_SAMPLE_SCOPE}
         if policy.capability_id in CONNECT_HANDLERS:
             run_detail = {**run_detail, "market_scope": CONNECT_MARKET_SCOPE, "connect_sample_scope": CONNECT_SAMPLE_SCOPE}
+        if policy.capability_id == NEWS_CAPABILITY:
+            run_detail = {**run_detail, "news_stock_binding_scope": NEWS_CACHE_SCOPE}
         if policy.capability_id in CONCEPT_MONEY_FLOW_CAPTURE_CAPABILITIES:
             run_detail = {
                 **run_detail,
@@ -3938,6 +3929,11 @@ class QuoteMuxCaptureJob:
             if not (report.store_hit or report.store_write_count):
                 return _CaptureBatchResult(tuple(items), 0, ("互联互通缺少有效的沪深港通样本凭据",))
             return _CaptureBatchResult(tuple(items), report.store_write_count)
+        if request.capability_id == NEWS_CAPABILITY:
+            items, report = self._run_news_update(request)
+            if not report.store_write_count:
+                return _CaptureBatchResult(tuple(items), 0, ("新闻缺少可核验的本地分页凭据",))
+            return _CaptureBatchResult(tuple(items), report.store_write_count)
         if request.capability_id in RANKING_HANDLERS:
             identity = ranking_request_identity(request.capability_id, request.request_identity)
             limit = int(identity["limit"])
@@ -4227,8 +4223,6 @@ class QuoteMuxCaptureJob:
             if not written:
                 raise RuntimeError("沪深概念成分未写入事实记录")
             return items, _CaptureRuntimeReport(request.capability_id, written)
-        if request.capability_id == "markets.events.news":
-            return self._run_news_update(request)
         method_spec = RUNTIME_METHODS.get(request.capability_id)
         if method_spec is not None:
             component_name, method_name = method_spec
@@ -4359,13 +4353,7 @@ class QuoteMuxCaptureJob:
         return items, _CaptureRuntimeReport(request.capability_id, write_result.coverage_count, receipt)
 
     def _run_news_update(self, request: CaptureRequest):
-        updater = getattr(self._runtime.news, "update_events_capture", None)
-        if updater is not None:
-            return updater(**request.request_identity)
-        result = self._runtime.news.get_events(**request.request_identity)
-        items = self._normalize_runtime_items(result)
-        write_result = store_result(request.capability_id, request.request_identity, items, ContractReport(contract_name=request.capability_id))
-        return items, _CaptureRuntimeReport(request.capability_id, write_result.coverage_count)
+        return self._runtime.news.update_events_capture(**news_request_identity(request.request_identity))
 
     def _normalize_runtime_items(self, value: object) -> list[object]:
         if value is None:
@@ -4629,6 +4617,11 @@ def _normalize_repair_scope_for_capability(capability_id: str, scope: dict[str, 
     _validate_capture_scope(capability_id, scope)
     if capability_id in CONNECT_HANDLERS:
         return connect_request_identity(capability_id, scope)
+    if capability_id == NEWS_CAPABILITY:
+        identity = news_request_identity(scope)
+        if not identity["trade_date"] or not identity["limit"]:
+            raise CaptureCheckpointError("新闻补数需要有效交易日和正的分页上限")
+        return identity
     if capability_id in RANKING_HANDLERS:
         return ranking_request_identity(capability_id, scope)
     if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
