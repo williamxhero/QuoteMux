@@ -6,7 +6,7 @@ import json
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from importlib import import_module
 from importlib.metadata import distribution
@@ -23,9 +23,11 @@ from quotemux.stock_scope import scoped_stock_code
 
 
 MEMBER_SOURCE_MANIFEST_FORMAT = "crawler_concept_members_v1"
+MEMBER_SOURCE_MANIFEST_FORMAT_V2 = "crawler_concept_members_v2"
 _PACKAGE_MODULE = "quotemux_packages.crawler_provider"
 _PACKAGE_WHEEL_PATH = "quotemux_packages/crawler_provider"
 _READER_NAME = "read_approved_concept_member_partition"
+_PAIR_READER_NAME = "read_approved_ths_member_pair"
 
 
 def is_member_source_sha256(value: object) -> bool:
@@ -45,6 +47,13 @@ class _Partition:
 
 
 @dataclass(frozen=True)
+class _ThsPair(_Partition):
+    url_id: str
+    catalog_sha256: str
+    catalog_row_count: int
+
+
+@dataclass(frozen=True)
 class ApprovedMemberSource:
     root: Path
     manifest_sha256: str
@@ -52,24 +61,19 @@ class ApprovedMemberSource:
     trade_date: str
     partitions: tuple[_Partition, ...]
     expected_members: tuple[tuple[str, str], ...]
+    manifest_format: str = MEMBER_SOURCE_MANIFEST_FORMAT
 
     @property
     def aliases(self) -> tuple[tuple[str, str], ...]:
-        return tuple(partition.alias for partition in self.partitions)
+        aliases = [part.alias for part in self.partitions]
+        aliases.extend(("ths", part.url_id) for part in self.partitions if isinstance(part, _ThsPair))
+        return tuple(sorted(aliases))
 
     def receipt(self) -> dict[str, object]:
         return {
-            "format": MEMBER_SOURCE_MANIFEST_FORMAT,
+            "format": self.manifest_format,
             "manifest_sha256": self.manifest_sha256,
-            "partitions": [
-                {
-                    "board_type": partition.board_type,
-                    "board_code": partition.board_code,
-                    "sha256": partition.sha256,
-                    "row_count": partition.row_count,
-                }
-                for partition in self.partitions
-            ],
+            "partitions": [asdict(part) for part in self.partitions],
         }
 
 
@@ -80,8 +84,10 @@ def _unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _partition(value: object) -> _Partition:
-    if not isinstance(value, dict) or set(value) != {"board_type", "board_code", "sha256", "row_count"}:
+def _partition(value: object, allow_pair: bool) -> _Partition:
+    fields = {"board_type", "board_code", "sha256", "row_count"}
+    pair_fields = fields | {"url_id", "catalog_sha256", "catalog_row_count"}
+    if not isinstance(value, dict) or (set(value) != fields and not (allow_pair and set(value) == pair_fields)):
         raise ValueError("概念成分分片清单字段有误")
     board_type, board_code = value["board_type"], value["board_code"]
     digest, count = value["sha256"], value["row_count"]
@@ -93,6 +99,17 @@ def _partition(value: object) -> _Partition:
         or type(count) is not int or count < 0
     ):
         raise ValueError("概念成分分片的别名、SHA-256 或行数无效")
+    if "url_id" in value:
+        url_id, catalog_digest, catalog_count = value["url_id"], value["catalog_sha256"], value["catalog_row_count"]
+        if (
+            board_type != "ths" or count == 0
+            or re.fullmatch(r"[0-9]{6}", board_code) is None
+            or not isinstance(url_id, str) or re.fullmatch(r"[0-9]{6}", url_id) is None or url_id == board_code
+            or not is_member_source_sha256(catalog_digest)
+            or type(catalog_count) is not int or catalog_count <= 0
+        ):
+            raise ValueError("同花顺双编号分片的编号、目录摘要或行数无效")
+        return _ThsPair(board_type, board_code, digest, count, url_id, catalog_digest, catalog_count)
     return _Partition(board_type, board_code, digest, count)
 
 
@@ -133,6 +150,7 @@ def load_approved_member_source(
     manifest_sha256: str,
     concept_id: str,
     trade_date: str,
+    manifest_format: str = MEMBER_SOURCE_MANIFEST_FORMAT,
 ) -> ApprovedMemberSource:
     """Read manifest.json from the bundle and check its exact independently pinned bytes."""
     if not is_member_source_sha256(manifest_sha256):
@@ -148,21 +166,32 @@ def load_approved_member_source(
     if (
         not isinstance(value, dict)
         or set(value) != {"format", "concept_id", "trade_date", "partitions", "expected_members"}
-        or value["format"] != MEMBER_SOURCE_MANIFEST_FORMAT
+        or manifest_format not in (MEMBER_SOURCE_MANIFEST_FORMAT, MEMBER_SOURCE_MANIFEST_FORMAT_V2)
+        or value["format"] != manifest_format
         or value["concept_id"] != concept_id or value["trade_date"] != trade_date
     ):
         raise ValueError("概念成分清单版本或观察范围不符")
     parts, members = value["partitions"], value["expected_members"]
     if not isinstance(parts, list) or not parts or not isinstance(members, list) or not members:
         raise ValueError("概念成分清单缺少原始分片或待核验沪深成分")
-    partitions = tuple(sorted((_partition(part) for part in parts), key=lambda part: part.alias))
+    allow_pair = manifest_format == MEMBER_SOURCE_MANIFEST_FORMAT_V2
+    partitions = tuple(sorted((_partition(part, allow_pair) for part in parts), key=lambda part: part.alias))
+    if allow_pair:
+        # All pairs in this bundle must share one exact-day catalog.
+        if any(part.board_type == "ths" and not isinstance(part, _ThsPair) for part in partitions):
+            raise ValueError("双编号清单的每个同花顺分片都必须固定当日双编号目录")
+        pins = {(part.catalog_sha256, part.catalog_row_count) for part in partitions if isinstance(part, _ThsPair)}
+        if len(pins) != 1:
+            raise ValueError("双编号清单必须包含使用同一份当日目录的同花顺双编号分片")
     expected_members = tuple(sorted(_member_key(member) for member in members))
-    if len({part.alias for part in partitions}) != len(partitions) or len(set(expected_members)) != len(members):
+    bundle = ApprovedMemberSource(root, manifest_sha256, concept_id, trade_date, partitions, expected_members, manifest_format)
+    aliases = bundle.aliases
+    if len(set(aliases)) != len(aliases) or len(set(expected_members)) != len(members):
         raise ValueError("概念成分清单含重复分片或成分键")
-    return ApprovedMemberSource(root, manifest_sha256, concept_id, trade_date, partitions, expected_members)
+    return bundle
 
 
-def _installed_partition_reader():
+def _installed_partition_reader(reader_name: str = _READER_NAME):
     package = distribution("quotemux-packages")
     _, manifest_content = _installed_wheel_file(package, f"{_PACKAGE_WHEEL_PATH}/quotemux_package.json")
     manifest = SourcePackageManifest.from_dict(json.loads(manifest_content))
@@ -170,7 +199,7 @@ def _installed_partition_reader():
     if (
         manifest.package_id != "crawler_provider" or manifest.origin != "builtin"
         or manifest.capability_support_level("concepts.members") != "native"
-        or manifest.get_handler_target(_READER_NAME) != f"{module_name}:{_READER_NAME}"
+        or manifest.get_handler_target(reader_name) != f"{module_name}:{reader_name}"
     ):
         raise ValueError("已安装的成分来源包缺少审核分片读取入口")
     for name, path in (
@@ -180,7 +209,7 @@ def _installed_partition_reader():
     ):
         _verify_installed_module(package, name, path)
         module = import_module(name)
-    reader = getattr(module, _READER_NAME, None)
+    reader = getattr(module, reader_name, None)
     if not callable(reader) or reader.__module__ != module_name:
         raise ValueError("已安装的成分原件读取入口无效")
     return reader
@@ -192,9 +221,18 @@ def read_approved_member_observations(
     if set(current_aliases) != set(bundle.aliases):
         raise ValueError("成分原始清单与目标日有效来源别名清单不符")
     reader = _installed_partition_reader()
+    pair_reader = None
     rows: list[BoardMemberItem] = []
     for part in bundle.partitions:
-        selected = reader(bundle.root, part.board_type, part.board_code, bundle.trade_date, part.sha256, part.row_count)
+        if isinstance(part, _ThsPair):
+            if pair_reader is None:
+                pair_reader = _installed_partition_reader(_PAIR_READER_NAME)
+            selected = pair_reader(
+                bundle.root, part.board_code, part.url_id, bundle.trade_date,
+                part.catalog_sha256, part.catalog_row_count, part.sha256, part.row_count,
+            )
+        else:
+            selected = reader(bundle.root, part.board_type, part.board_code, bundle.trade_date, part.sha256, part.row_count)
         if (
             not isinstance(selected, list) or len(selected) != part.row_count
             or any(
