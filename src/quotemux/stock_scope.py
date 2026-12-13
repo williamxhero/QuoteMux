@@ -5,6 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import date, datetime, time, timedelta
 from math import isfinite
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from platform_models import StockQuoteItem
 
 
 _SH = {"SH", "SHSE", "SSE", "XSHG"}
@@ -87,6 +91,18 @@ def scoped_stock_item_code(item: object) -> str:
         if scoped_stock_code(ts_code) != code:
             raise ValueError(f"conflicting stock identities: {raw_code}, {ts_code}")
     return code
+
+
+def invalid_daily_volume(item: StockQuoteItem) -> bool:
+    """A positive turnover on a trading day requires whole shares in bigint range."""
+    if item.freq != "1d" or item.is_suspended or item.amount is None or not item.amount > 0:
+        return False
+    volume = item.volume
+    return not (
+        type(volume) in (int, float)
+        and 0 < volume < 2**63
+        and int(volume) == volume
+    )
 
 
 def stock_event_in_scope(item: object, requested_code: str = "") -> bool:

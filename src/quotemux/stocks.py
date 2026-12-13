@@ -11,6 +11,7 @@ from platform_models import AdjFactorItem, AuditItem, AuctionItem, BSECodeMappin
 from quotemux.stock_scope import (
     STOCK_FINANCIAL_MARKET_SCOPE,
     STOCK_FINANCIAL_SCOPED_COVERAGE,
+    invalid_daily_volume,
     scoped_stock_code,
     scoped_stock_item_code,
     stock_in_scope,
@@ -469,7 +470,7 @@ def _missing_quote_time_keys(code: str, freq: str, expected_trade_times: list[st
 def _group_quote_items_by_code(items: list[StockQuoteItem], freq: str = "") -> dict[str, list[StockQuoteItem]]:
     grouped: dict[str, list[StockQuoteItem]] = {}
     for item in items:
-        if freq != "" and item.freq != freq:
+        if (freq != "" and item.freq != freq) or invalid_daily_volume(item):
             continue
         grouped.setdefault(item.code, []).append(item)
     return grouped
@@ -717,6 +718,7 @@ def _missing_daily_placeholder_keys(missing_requests: list[tuple[list[str], str,
 
 
 def _drop_missing_daily_placeholders(items: list[StockQuoteItem], missing_requests: list[tuple[list[str], str, str]]) -> list[StockQuoteItem]:
+    items = [item for item in items if not invalid_daily_volume(item)]
     placeholder_keys = _missing_daily_placeholder_keys(missing_requests)
     if placeholder_keys == set():
         return items
@@ -731,7 +733,7 @@ def _drop_missing_daily_placeholders(items: list[StockQuoteItem], missing_reques
 
 
 def _drop_daily_snapshot_placeholders(trade_date: str, items: list[StockQuoteItem]) -> list[StockQuoteItem]:
-    return [item for item in items if not _is_snapshot_placeholder(item, trade_date)]
+    return [item for item in items if not _is_snapshot_placeholder(item, trade_date) and not invalid_daily_volume(item)]
 
 
 def _filter_suspended_quote_items(items: list[StockQuoteItem], skip_suspended: bool, fill_missing: bool, freq: str) -> list[StockQuoteItem]:
@@ -797,6 +799,8 @@ def _build_missing_quote_requests(
     count: int | None,
     settings: QuoteMuxSettings,
 ) -> list[tuple[list[str], str, str]]:
+    if freq == "1d":
+        current_items = [item for item in current_items if not invalid_daily_volume(item)]
     current_items_by_code = _group_quote_items_by_code(current_items, freq)
     if trade_date == "" and start_date == "" and end_date == "" and start_time == "" and end_time == "" and count:
         if has_enough_stock_quote_rows(current_items, codes, count, "code"):
@@ -864,7 +868,7 @@ def _build_missing_quote_requests(
 
 
 def _has_complete_stock_snapshot_item(item: StockQuoteItem) -> bool:
-    return not _is_suspended_zero_amount_daily_item(item) and item.close is not None and item.pre_close is not None and item.pct_chg is not None and item.amount is not None
+    return not invalid_daily_volume(item) and not _is_suspended_zero_amount_daily_item(item) and item.close is not None and item.pre_close is not None and item.pct_chg is not None and item.amount is not None
 
 
 def _is_suspended_zero_amount_daily_item(item: StockQuoteItem) -> bool:
@@ -877,6 +881,19 @@ def _is_snapshot_placeholder(item: StockQuoteItem, trade_date: str) -> bool:
 
 def _scoped_quotes(items: list[StockQuoteItem]) -> list[StockQuoteItem]:
     return [item for item in items if stock_in_scope(item.code, getattr(item, "market", ""))]
+
+
+def _usable_quotes(items: list[StockQuoteItem]) -> list[StockQuoteItem]:
+    return [item for item in _scoped_quotes(items) if not invalid_daily_volume(item)]
+
+
+def _provider_quotes(items: list[StockQuoteItem]) -> list[StockQuoteItem]:
+    # A partial response must not seed the merge with invalid high-priority
+    # values or allow the rest of the same corrupt batch to be persisted.
+    scoped = _scoped_quotes(items)
+    if any(invalid_daily_volume(item) for item in scoped):
+        raise ValueError("正成交额股票日线缺少有效整数股数")
+    return scoped
 
 
 def _snapshot_complete_codes(active_frame, items: list[StockQuoteItem], trade_date: str) -> tuple[list[str], set[str]]:
@@ -929,7 +946,7 @@ def _missing_snapshot_codes(trade_date: str, items: list[StockQuoteItem], limit:
     return [code for code in dict.fromkeys(page_codes) if code != "" and code not in existing_codes]
 
 
-def _build_snapshot_requests(trade_date: str, items: list[StockQuoteItem], limit: int = MARKET_DAILY_SNAPSHOT_LIMIT, offset: int = 0) -> list[tuple[list[str], str]]:
+def _build_snapshot_requests(trade_date: str, items: list[StockQuoteItem], limit: int = MARKET_DAILY_SNAPSHOT_LIMIT, offset: int = 0, invalid_codes: set[str] | None = None) -> list[tuple[list[str], str]]:
     active_frame = load_stock_active_codes_frame(trade_date)
     items = _scoped_quotes(items)
     if not active_frame.empty:
@@ -942,6 +959,8 @@ def _build_snapshot_requests(trade_date: str, items: list[StockQuoteItem], limit
         if len(actual_codes & expected_codes) == expected_count:
             return []
     missing_codes = _missing_snapshot_codes(trade_date, items, limit, offset, active_frame)
+    if active_frame.empty and invalid_codes:
+        missing_codes = sorted(set(missing_codes) | _unrepaired_daily_codes(trade_date, items, invalid_codes))
     if missing_codes != []:
         if offset == 0 and len(missing_codes) >= SNAPSHOT_FULL_REFRESH_MISSING_THRESHOLD:
             return [([], trade_date)]
@@ -951,9 +970,18 @@ def _build_snapshot_requests(trade_date: str, items: list[StockQuoteItem], limit
     return [([], trade_date)] if items == [] else []
 
 
-def _assert_daily_snapshot_coverage(trade_date: str, items: list[StockQuoteItem], limit: int, offset: int) -> None:
+def _unrepaired_daily_codes(trade_date: str, items: list[StockQuoteItem], invalid_codes: set[str]) -> set[str]:
+    return invalid_codes - {
+        item.code for item in items
+        if item.freq == "1d" and format_date_value(item.trade_time) == trade_date and _has_complete_stock_snapshot_item(item)
+    }
+
+
+def _assert_daily_snapshot_coverage(trade_date: str, items: list[StockQuoteItem], limit: int, offset: int, invalid_codes: set[str] | None = None) -> None:
     active_frame = load_stock_active_codes_frame(trade_date)
     if active_frame.empty:
+        if invalid_codes and _unrepaired_daily_codes(trade_date, items, invalid_codes):
+            raise RuntimeError(f"股票日线快照缺少有效成交股数：trade_date={trade_date}")
         return
     items = _scoped_quotes(items)
     active_codes, actual_codes = _snapshot_complete_codes(active_frame, items, trade_date)
@@ -968,7 +996,7 @@ def _assert_daily_snapshot_coverage(trade_date: str, items: list[StockQuoteItem]
 
 def _build_steps(freq: str, request_freq: str, request_count: int | None, actual_adjust: str, settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
     handlers = {
-        "get_stock_quotes": lambda instance: lambda missing_codes, missing_start, missing_end: _scoped_quotes(_source_package_call(instance.package_id, "get_stock_quotes", missing_codes, request_freq, "", missing_start, missing_end, "", "", request_count, actual_adjust)),
+        "get_stock_quotes": lambda instance: lambda missing_codes, missing_start, missing_end: _provider_quotes(_source_package_call(instance.package_id, "get_stock_quotes", missing_codes, request_freq, "", missing_start, missing_end, "", "", request_count, actual_adjust)),
     }
     if freq in {"1d", "1w", "1mo"}:
         fallback_order = DAILY_QUOTE_SOURCE_ORDER
@@ -980,14 +1008,14 @@ def _build_steps(freq: str, request_freq: str, request_count: int | None, actual
 
 def _build_daily_snapshot_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
     def fetch_snapshot(package_id: str, missing_codes: list[str], request_trade_date: str) -> list[StockQuoteItem]:
-        snapshot_items = _scoped_quotes(_source_package_call(package_id, "get_stock_daily_snapshot_full", request_trade_date))
+        snapshot_items = _provider_quotes(_source_package_call(package_id, "get_stock_daily_snapshot_full", request_trade_date))
         if snapshot_items != [] or missing_codes == []:
             return snapshot_items
-        return _scoped_quotes(_source_package_call(package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none"))
+        return _provider_quotes(_source_package_call(package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none"))
 
     handlers = {
         "get_stock_daily_snapshot_full": lambda instance: lambda missing_codes, request_trade_date: fetch_snapshot(instance.package_id, missing_codes, request_trade_date),
-        "get_stock_quotes": lambda instance: lambda missing_codes, request_trade_date: _scoped_quotes(_source_package_call(instance.package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none")),
+        "get_stock_quotes": lambda instance: lambda missing_codes, request_trade_date: _provider_quotes(_source_package_call(instance.package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none")),
     }
     return SourceInstanceExecutor(settings).build_steps(
         "stocks.quotes.daily_snapshot",
@@ -1389,7 +1417,7 @@ class QuoteMuxStocks:
                     raise RuntimeError("QUOTEMUX_ADJUSTMENT_BASE_DATE 未配置，拒绝返回未冻结复权行情")
             else:
                 adjustment_base_date = ""
-            local_items = _scoped_quotes(get_local_stock_quotes(request.codes, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count, actual_adjust, adjustment_base_date))
+            local_items = _usable_quotes(get_local_stock_quotes(request.codes, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count, actual_adjust, adjustment_base_date))
             if request.data_version != "":
                 return _build_local_daily_query_result(contract_name, request, local_items, actual_freq, actual_limit, actual_adjust, request_freq, request_count, self._settings)
             local_missing_requests = _build_missing_quote_requests(request.codes, local_items, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count, self._settings)
@@ -1397,7 +1425,7 @@ class QuoteMuxStocks:
                 raw_request = request.model_copy(update={"adjust": "none"})
                 self.get_quotes_query_result_with_report(raw_request)
                 self._hydrate_missing_daily_adjustment_factors(local_missing_requests, adjustment_base_date)
-                local_items = _scoped_quotes(get_local_stock_quotes(request.codes, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count, actual_adjust, adjustment_base_date))
+                local_items = _usable_quotes(get_local_stock_quotes(request.codes, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count, actual_adjust, adjustment_base_date))
                 local_missing_requests = _build_missing_quote_requests(request.codes, local_items, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count, self._settings)
             if actual_adjust in {"qfq", "hfq"} or _should_return_local_daily(request, local_missing_requests):
                 return _build_local_daily_query_result(contract_name, request, local_items, actual_freq, actual_limit, actual_adjust, request_freq, request_count, self._settings)
@@ -1410,7 +1438,7 @@ class QuoteMuxStocks:
                 capability_id=contract_name,
                 store_identity=store_identity,
                 model_type=StockQuoteItem,
-                filter_items=_scoped_quotes,
+                filter_items=_usable_quotes,
                 key_fields=("code", "trade_time", "freq"),
                 sort_fields=("code", "trade_time"),
                 request_builder=lambda items: _build_missing_quote_requests(request.codes, items, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count, self._settings),
@@ -1425,7 +1453,7 @@ class QuoteMuxStocks:
                 fact_ref_writer=fact_ref_writer if write_fact_ref else None,
             )
         )
-        st_filtered_items, excluded_st_codes = _filter_st_quote_items(_scoped_quotes(merged_items), request.skip_st, actual_freq)
+        st_filtered_items, excluded_st_codes = _filter_st_quote_items(_usable_quotes(merged_items), request.skip_st, actual_freq)
         filtered_items = _filter_suspended_quote_items(st_filtered_items, request.skip_suspended, request.fill_missing, actual_freq)
         trimmed_items = trim_items_per_key(filtered_items, "code", "trade_time", request.count)
         sorted_items = sort_items(trimmed_items, ("code", "trade_time"))
@@ -1447,7 +1475,28 @@ class QuoteMuxStocks:
             raise ValueError("limit 超出允许范围")
         if request.offset < 0:
             raise ValueError("offset 不能小于 0")
-        local_items = _scoped_quotes(get_local_stock_daily_snapshot_full(actual_trade_date))
+        invalid_codes: set[str] = set()
+
+        def snapshot_items(rows: list[StockQuoteItem]) -> list[StockQuoteItem]:
+            # Keep bad keys across local, cached and merged inputs even when
+            # the active catalog is unavailable. Never let their values merge.
+            usable = []
+            for item in _scoped_quotes(rows):
+                if invalid_daily_volume(item):
+                    if format_date_value(item.trade_time) == actual_trade_date:
+                        invalid_codes.add(item.code)
+                else:
+                    usable.append(item)
+            return usable
+
+        def snapshot_payload(rows: list[StockQuoteItem]) -> list[object]:
+            # Query cache writes precede fact writes. A failed repair must not
+            # replace the only evidence that these keys were missing.
+            if invalid_codes:
+                _assert_daily_snapshot_coverage(actual_trade_date, rows, request.limit, request.offset, invalid_codes)
+            return list(rows)
+
+        local_items = snapshot_items(get_local_stock_daily_snapshot_full(actual_trade_date))
         base_items = _drop_daily_snapshot_placeholders(actual_trade_date, local_items)
         fact_ref_writer = get_fact_ref_writer("stocks.quotes.daily_snapshot")
         items, report = execute_capability_query(
@@ -1455,10 +1504,11 @@ class QuoteMuxStocks:
                 capability_id="stocks.quotes.daily_snapshot",
                 store_identity={"trade_date": actual_trade_date},
                 model_type=StockQuoteItem,
-                filter_items=_scoped_quotes,
+                filter_items=snapshot_items,
+                payload_builder=snapshot_payload,
                 key_fields=("code", "trade_time", "freq"),
                 sort_fields=("code", "trade_time"),
-                request_builder=lambda current_items: _build_snapshot_requests(actual_trade_date, current_items, request.limit, request.offset),
+                request_builder=lambda current_items: _build_snapshot_requests(actual_trade_date, current_items, request.limit, request.offset, invalid_codes),
                 provider_steps=lambda: _build_daily_snapshot_steps(self._settings),
                 source_order=self._settings.get_contract_source_order(
                     "stocks.quotes.daily_snapshot",
@@ -1469,8 +1519,8 @@ class QuoteMuxStocks:
                 fact_ref_writer=None,
             )
         )
-        items = _scoped_quotes(items)
-        _assert_daily_snapshot_coverage(actual_trade_date, items, request.limit, request.offset)
+        items = snapshot_items(items)
+        _assert_daily_snapshot_coverage(actual_trade_date, items, request.limit, request.offset, invalid_codes)
         if fact_ref_writer is not None:
             base_by_key = {
                 (item.code, item.trade_time, item.freq): item.model_dump()
@@ -1496,7 +1546,7 @@ class QuoteMuxStocks:
             raise ValueError("limit ???? 0")
         if request.offset < 0:
             raise ValueError("offset ???? 0")
-        items = _scoped_quotes(get_local_stock_daily_local_window(actual_start_date, actual_end_date, None, 0))
+        items = _usable_quotes(get_local_stock_daily_local_window(actual_start_date, actual_end_date, None, 0))
         filtered_items = _apply_snapshot_filters(items, request.skip_suspended, request.skip_st)
         return filtered_items[request.offset: request.offset + request.limit]
 
