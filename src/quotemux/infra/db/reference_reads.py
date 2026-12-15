@@ -330,7 +330,7 @@ def load_concept_members_frame(concept_id: str, trade_date: str) -> pd.DataFrame
               and d.code ~ '^[0-9]{{6}}$' and {stock_market_condition('d')}
             limit 1
         )
-        select
+        select distinct on (m.stock_code, m.stock_market, m.concept_id)
             m.concept_id,
             m.stock_code as code,
             coalesce(s.name, '') as name,
@@ -349,7 +349,7 @@ def load_concept_members_frame(concept_id: str, trade_date: str) -> pd.DataFrame
                 and d.code = m.stock_code
                  and d.trade_date = target.day
           ))
-        order by m.stock_code, m.valid_from
+        order by m.stock_code, m.stock_market, m.concept_id, m.valid_from
     """
     return query_dataframe(query, (trade_date, concept_id))
 
