@@ -85,7 +85,7 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     _policy("stocks.finance.pit.raw.period", False, "daily", 365),
     _policy("stocks.finance.main_business", False, "daily", 365),
     _policy("stocks.finance.statements", False, "daily", 365),
-    _policy("stocks.indicators.ah_comparisons", True, "daily", 180),
+    _policy("stocks.indicators.ah_comparisons", False, "daily", 180),
     _policy("stocks.indicators.chip_distribution", True, "daily", 180),
     _policy("stocks.indicators.chip_performance", True, "daily", 180),
     _policy("stocks.indicators.daily_basic", True, "daily", 180),

@@ -2,7 +2,7 @@
 
 from pydantic import BaseModel, Field, field_validator
 
-from quotemux.index_scope import require_index_scope
+from quotemux.index_scope import require_index_scope, require_member_index
 from quotemux.infra.common import normalize_index_code
 
 
@@ -46,6 +46,6 @@ class IndexMembersRequest(IndexMemberIdentity):
     @field_validator("index_code", mode="before")
     @classmethod
     def _require_scope(cls, value: object) -> object:
-        require_index_scope(value)
+        require_member_index(value)
         return value
 

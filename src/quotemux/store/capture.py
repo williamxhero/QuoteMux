@@ -83,7 +83,7 @@ from quotemux.source_packages.installed_derived_core import (
     CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION,
 )
 from quotemux.source_packages.registry import get_default_source_package_registry
-from quotemux.index_scope import index_in_scope, index_item_in_scope, is_bse_market
+from quotemux.index_scope import index_in_scope, index_item_in_scope, index_members_allowed, is_bse_market
 from quotemux.market_capital_flow import MARKET_CAPITAL_FLOW_CAPABILITY, MARKET_CAPITAL_FLOW_SCOPE, market_capital_flow_window
 from quotemux.connect_scope import (
     CONNECT_CAPTURE_LIMIT, CONNECT_HANDLERS, CONNECT_MARKET_SCOPE, CONNECT_SAMPLE_SCOPE, CONNECT_TARGETS, CONNECT_TOP10,
@@ -96,6 +96,7 @@ from quotemux.research_rankings import (
 )
 from quotemux.stock_reference_authority import LEGACY_CATALOG_REFRESH_PAUSED
 from quotemux.stock_scope import (
+    AH_COMPARISONS_CAPABILITY, AH_COMPARISONS_PAUSED, SINGLE_STOCK_HOLDINGS_CAPABILITIES,
     BLOCK_TRADES_CAPABILITY,
     CONCEPT_VALUE_MARKET_SCOPE,
     DRAGON_TIGER_CAPABILITY,
@@ -168,7 +169,7 @@ PROFILE_INDEXES_RECENT_TRADING_DAYS = "indexes_recent_trading_days"
 PROFILE_DAILY_SNAPSHOT_RECENT_TRADING_DAYS = "daily_snapshot_recent_trading_days"
 PROFILE_TRADING_CALENDAR_YEAR_WINDOW = "trading_calendar_year_window"
 PROFILE_CONCEPTS_RECENT_TRADING_DAYS = "concepts_recent_trading_days"
-CONCEPT_MEMBERSHIP_CAPTURE_SCOPE = "shsz-v1"
+CONCEPT_MEMBERSHIP_CAPTURE_SCOPE = "shsz-a-share-v2"
 CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES = frozenset({"concepts.members", "concepts.members.history"})
 CONCEPT_MONEY_FLOW_CAPTURE_CAPABILITIES = frozenset({
     "concepts.indicators.money_flow", "concepts.indicators.money_flow.snapshot",
@@ -494,6 +495,7 @@ _CAPTURE_SCHEMA_LOCK = Lock()
 
 _ARCHIVED_MAPPING = "stocks.reference.bse_code_mappings"
 _PAUSED_CAPTURE_REASONS = {
+    AH_COMPARISONS_CAPABILITY: AH_COMPARISONS_PAUSED,
     _ARCHIVED_MAPPING: "北交所代码映射仅供历史查阅",
     "stocks.catalog": LEGACY_CATALOG_REFRESH_PAUSED,
 }
@@ -689,6 +691,8 @@ def _serialize_value(value: object) -> object:
 
 def _validate_capture_scope(capability_id: str, identity: dict[str, object]) -> None:
     """Check the original identity before normalization or a successful repair lookup."""
+    if capability_id in SINGLE_STOCK_HOLDINGS_CAPABILITIES and "code" in identity and not stock_in_scope(identity["code"]):
+        raise CaptureCheckpointError("持股查询仅支持单个沪深 A 股代码")
     paused_reason = _PAUSED_CAPTURE_REASONS.get(capability_id)
     if paused_reason is not None:
         raise CaptureCheckpointError(paused_reason)
@@ -733,7 +737,7 @@ def _validate_capture_scope(capability_id: str, identity: dict[str, object]) -> 
         if identity.keys() - (selection | {"market_scope"}):
             raise CaptureCheckpointError(f"{capability_id} 请求包含不支持的范围字段")
         if identity.get("market_scope", CONNECT_MARKET_SCOPE) != CONNECT_MARKET_SCOPE:
-            raise CaptureCheckpointError(f"{capability_id} 只支持沪深北向和香港南向范围")
+            raise CaptureCheckpointError(f"{capability_id} 只支持沪深 A 股北向范围")
         connect_request_identity(capability_id, identity)
     if capability_id in SCOPED_MARKET_EVENT_KEYS:
         if identity.get("market_scope", STOCK_FINANCIAL_MARKET_SCOPE) != STOCK_FINANCIAL_MARKET_SCOPE:
@@ -755,6 +759,10 @@ def _validate_capture_scope(capability_id: str, identity: dict[str, object]) -> 
         values = value if isinstance(value, (list, tuple)) else (value,)
         for item in values:
             for code in str(item or "").split(","):
+                if capability_id == "indexes.members" and code.strip() and not index_members_allowed(
+                    code, identity.get("market", ""), identity.get("publisher", "")
+                ):
+                    raise CaptureCheckpointError("该指数不展开成分股")
                 if code.strip() and not (index_in_scope(code) if is_index else stock_in_scope(code)):
                     raise CaptureCheckpointError("采集清单含范围外代码")
 
@@ -769,7 +777,7 @@ def _require_market_event_scope(capability_id: str, identity: dict[str, object])
     if capability_id in RANKING_HANDLERS and identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
         raise CaptureCheckpointError(f"{capability_id} 请求清单缺少沪深范围")
     if capability_id in CONNECT_HANDLERS and identity.get("market_scope") != CONNECT_MARKET_SCOPE:
-        raise CaptureCheckpointError(f"{capability_id} 请求清单缺少沪深港通范围")
+        raise CaptureCheckpointError(f"{capability_id} 请求清单缺少沪深 A 股北向范围")
     if capability_id == HOT_MONEY_DETAILS_CAPABILITY and identity.get("sample_scope") != HOT_MONEY_SAMPLE_SCOPE:
         raise CaptureCheckpointError("游资明细请求清单缺少来源采样范围")
     if capability_id == OPEN_AUCTIONS_CAPABILITY:
@@ -1880,13 +1888,15 @@ def _intraday_gap_requests(policy: CapturePolicy, gaps: Sequence[CaptureGap]) ->
     return tuple(requests)
 
 
-def _index_codes() -> tuple[str, ...]:
+def _index_codes(*, members: bool = False) -> tuple[str, ...]:
     frame = load_index_catalog_frame([])
     if _is_empty_dataframe(frame):
         return ()
     return tuple(dict.fromkeys(
         str(row["index_code"]) for row in frame.to_dict("records")
-        if str(row["index_code"]).strip() and index_in_scope(row["index_code"], row.get("market", ""), row.get("publisher", ""))
+        if str(row["index_code"]).strip() and (index_members_allowed if members else index_in_scope)(
+            row["index_code"], row.get("market", ""), row.get("publisher", "")
+        )
     ))
 
 
@@ -2312,12 +2322,14 @@ def _index_member_requests(policy: CapturePolicy, capability_id: str, now: datet
     trading_days = _recent_trading_days(policy.window_count, now)
     if trading_days == ():
         return ()
-    index_codes = _index_codes()
+    from quotemux.index_member_capture import AUDIT_NAMESPACE
+
+    index_codes = _index_codes(members=True)
     return tuple(
         CaptureRequest(capability_id, {"index_code": index_code, "trade_date": trade_date})
         for trade_date in trading_days
         for index_code in index_codes
-        if _single_date_missing(capability_id, {"index_code": index_code, "trade_date": trade_date})
+        if _single_date_missing(capability_id, {"audit_namespace": AUDIT_NAMESPACE, "index_code": index_code, "trade_date": trade_date})
     )
 
 
@@ -2829,6 +2841,14 @@ def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datet
     if planned_time is None:
         return False
     previous = runs.latest_for_planned_time(policy.capability_id, planned_time)
+    if previous is not None and previous.detail_json.get("mode") == "scheduled":
+        # A planned time owns an immutable manifest. Leave legacy slots untouched.
+        # Start A-only scheduling at the next occurrence, never by relabeling a run.
+        prior_scope = previous.detail_json.get("market_scope")
+        if policy.capability_id in CONCEPT_MEMBERSHIP_CAPTURE_CAPABILITIES and prior_scope == "shsz-v1":
+            return False
+        if policy.capability_id in CONCEPT_VALUE_CAPTURE_CAPABILITIES and prior_scope == "SHSE,SZSE/derived_core-daily-v1":
+            return False
     if policy.capability_id in SCOPED_MARKET_EVENT_KEYS and previous is not None:
         if previous.detail_json.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
             return True
@@ -4028,7 +4048,7 @@ class QuoteMuxCaptureJob:
                     refresh=request.refresh_market_event,
                 )
             if not (report.store_hit or report.store_write_count):
-                return _CaptureBatchResult(tuple(items), 0, ("互联互通缺少有效的沪深港通样本凭据",))
+                return _CaptureBatchResult(tuple(items), 0, ("互联互通缺少有效的沪深 A 股北向样本凭据",))
             return _CaptureBatchResult(tuple(items), report.store_write_count)
         if request.capability_id == NEWS_CAPABILITY:
             items, report = self._run_news_update(request)

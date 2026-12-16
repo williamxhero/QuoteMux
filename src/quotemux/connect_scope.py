@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from math import isfinite
 
@@ -12,27 +12,20 @@ from quotemux.stock_scope import scoped_stock_code, scoped_stock_item_code
 CONNECT_TOP10 = "markets.connect.active_top10"
 CONNECT_TARGETS = "stocks.reference.hk_connect_targets"
 CONNECT_HANDLERS = {CONNECT_TOP10: "get_connect_active_top10", CONNECT_TARGETS: "get_hk_connect_targets"}
-CONNECT_MARKET_SCOPE = "SHSE,SZSE,HKEX"
-CONNECT_SAMPLE_SCOPE = f"market_scope={CONNECT_MARKET_SCOPE}|connect_sample=v1"
+CONNECT_MARKET_SCOPE = "SHSE,SZSE/A-share"
+CONNECT_SAMPLE_SCOPE = f"market_scope={CONNECT_MARKET_SCOPE}|connect_sample=v2"
 CONNECT_CAPTURE_LIMIT = 10000
 CONNECT_TOP10_LOOKBACK_DAYS = 30
 CONNECT_TARGET_LOOKBACK_DAYS = 9
 
 _TOP10_GROUPS = {
-    "": ("northbound_sh", "northbound_sz", "southbound_sh", "southbound_sz"),
     "northbound": ("northbound_sh", "northbound_sz"),
-    "southbound": ("southbound_sh", "southbound_sz"),
     "sh_connect": ("northbound_sh",),
     "sz_connect": ("northbound_sz",),
-    "sh_hk": ("southbound_sh",),
-    "sz_hk": ("southbound_sz",),
 }
-_TOP10_ALIASES = {"沪股通": "sh_connect", "深股通": "sz_connect", "港股通": "southbound",
-                  "north": "northbound", "south": "southbound", "northbound_sh": "sh_connect", "northbound_sz": "sz_connect",
-                  "southbound_sh": "sh_hk", "southbound_sz": "sz_hk"}
-_DIRECTIONS = {"": ("northbound", "southbound"), "northbound": ("northbound",), "southbound": ("southbound",)}
-_DIRECTION_ALIASES = {"north": "northbound", "south": "southbound"}
-_HK_VENUES = {"HK", "HKEX", "SEHK", "XHKG", "香港", "港股", "香港交易所", "香港聯合交易所", "香港联合交易所"}
+_TOP10_ALIASES = {"沪股通": "sh_connect", "深股通": "sz_connect", "north": "northbound",
+                  "northbound_sh": "sh_connect", "northbound_sz": "sz_connect"}
+_TOP10_VENUES = {"northbound_sh": "SH", "northbound_sz": "SZ"}
 _STOCK_ALIASES = {"ts_code", "exchange", "stock_market"}
 
 
@@ -45,9 +38,9 @@ def _day(value: object) -> date:
     raise ValueError("互联互通需要有效日期")
 
 
-def _selector(value: object, aliases: Mapping[str, str], choices: Mapping[str, tuple[str, ...]]) -> str:
+def _selector(value: object, aliases: Mapping[str, str], choices: Collection[str]) -> str:
     if isinstance(value, str):
-        raw = value.strip().lower()
+        raw = value.strip().lower() or "northbound"
         name = aliases.get(raw, raw)
         if name in choices:
             return name
@@ -55,9 +48,11 @@ def _selector(value: object, aliases: Mapping[str, str], choices: Mapping[str, t
 
 
 def connect_request_identity(capability: str, request: Mapping[str, object], today: date | None = None) -> dict[str, object]:
+    if request.get("market_scope", CONNECT_MARKET_SCOPE) != CONNECT_MARKET_SCOPE:
+        raise ValueError("互联互通个股仅支持沪深 A 股北向范围")
     market_scope = {"market_scope": CONNECT_MARKET_SCOPE}
     if capability == CONNECT_TARGETS:
-        direction = _selector(request.get("direction", ""), _DIRECTION_ALIASES, _DIRECTIONS)
+        direction = _selector(request.get("direction", ""), {"north": "northbound"}, {"northbound"})
         day, status = request.get("effective_date", ""), request.get("status", "")
         if not isinstance(status, str):
             raise ValueError("互联互通标的状态无效")
@@ -102,38 +97,15 @@ def connect_source_handler(registry: SourcePackageRegistry, package: str, capabi
     return registry.get_handler(package, name)
 
 
-def _hk_code(value: object) -> str:
-    first, dot, last = str(value).strip().upper().partition(".")
-    if dot and first in _HK_VENUES:
-        first, last = last, first
-    if len(first) != 5 or not first.isascii() or not first.isdecimal() or (dot and last not in _HK_VENUES):
-        raise ValueError(f"互联互通香港证券身份无效: {value}")
-    return first
-
-
-def _row_code(row: Mapping[str, object], venue: str) -> str:
-    if venue != "HK":
-        return scoped_stock_code(scoped_stock_item_code(row), venue)
-    code = _hk_code(row["code"])
-    for key in ("exchange", "stock_market"):
-        value = row.get(key) or ""
-        if value and str(value).strip().upper() not in _HK_VENUES:
-            raise ValueError(f"互联互通香港证券市场冲突: {value}")
-    raw_alias = row.get("ts_code")
-    if raw_alias and _hk_code(raw_alias) != code:
-        raise ValueError(f"互联互通香港证券代码冲突: {raw_alias}")
-    return code
-
-
 def _finite_amounts(payload: Mapping[str, object]) -> bool:
     return all(value is None or (type(value) in {int, float} and isfinite(value))
                for value in (payload.get("buy_amount"), payload.get("sell_amount"), payload.get("net_amount")))
 
 
 def connect_top10_payloads(identity: Mapping[str, object], items: Sequence[object]) -> tuple[dict[str, object], ...]:
-    if len(items) > int(identity["limit"]):
+    permitted_lanes = _TOP10_GROUPS.get(str(identity.get("market_type")))
+    if identity.get("market_scope") != CONNECT_MARKET_SCOPE or not permitted_lanes or len(items) > int(identity["limit"]):
         return ()
-    permitted_lanes = _TOP10_GROUPS[str(identity["market_type"])]
     allowed = ConnectActiveTop10Item.model_fields.keys() | _STOCK_ALIASES
     payloads = {}
     for item in items:
@@ -145,8 +117,8 @@ def connect_top10_payloads(identity: Mapping[str, object], items: Sequence[objec
             day = _day(row.get("trade_date"))
             if market not in permitted_lanes or not str(identity["start_date"]) <= day.isoformat() <= str(identity["end_date"]):
                 return ()
-            venue = {"northbound_sh": "SH", "northbound_sz": "SZ", "southbound_sh": "HK", "southbound_sz": "HK"}[market]
-            code = _row_code({key: value for key, value in row.items() if key != "market"}, venue)
+            stock = {key: value for key, value in row.items() if key != "market"}
+            code = scoped_stock_code(scoped_stock_item_code(stock), _TOP10_VENUES[market])
             if not _finite_amounts(row):
                 return ()
             normalized = ConnectActiveTop10Item.model_validate({**row, "trade_date": day.isoformat().replace("-", ""), "code": code}, strict=True)
@@ -176,9 +148,9 @@ def observed_target_identity(identity: dict[str, object], items: Sequence[object
 
 
 def connect_target_payloads(identity: Mapping[str, object], items: Sequence[object]) -> tuple[dict[str, object], ...]:
-    if identity["status"] != "active":
+    if (identity.get("market_scope") != CONNECT_MARKET_SCOPE
+            or identity.get("direction") != "northbound" or identity.get("status") != "active"):
         return ()
-    expected = _DIRECTIONS[str(identity["direction"])]
     allowed = HKConnectTargetItem.model_fields.keys() | _STOCK_ALIASES
     payloads = {}
     for item in items:
@@ -188,9 +160,9 @@ def connect_target_payloads(identity: Mapping[str, object], items: Sequence[obje
         try:
             direction = row.get("direction")
             day = _day(row.get("effective_date"))
-            if direction not in expected or day.isoformat() != identity["effective_date"] or row.get("status") != identity["status"]:
+            if direction != "northbound" or day.isoformat() != identity["effective_date"] or row.get("status") != identity["status"]:
                 return ()
-            code = _row_code(row, "HK" if direction == "southbound" else "")
+            code = scoped_stock_item_code(row)
             normalized = HKConnectTargetItem.model_validate({**row, "effective_date": day.isoformat().replace("-", ""), "code": code}, strict=True)
         except (KeyError, TypeError, ValueError):
             return ()
@@ -198,6 +170,4 @@ def connect_target_payloads(identity: Mapping[str, object], items: Sequence[obje
         if key in payloads and normalized != payloads[key]:
             return ()
         payloads[key] = normalized
-    if {key[0] for key in payloads} != set(expected):
-        return ()
     return tuple(payloads[key].model_dump() for key in sorted(payloads))

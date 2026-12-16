@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptMoneyFlowItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.concepts import is_concept_id
-from quotemux.index_scope import index_item_in_scope, is_bse_market, member_in_scope
+from quotemux.index_scope import index_item_in_scope, is_bse_market, concept_member_in_scope
 from quotemux.stock_scope import dated_concept_stock_condition, invalid_daily_volume, scoped_stock_code, scoped_stock_item_code, stock_in_scope, stock_market_condition
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, stock_market_name
 from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
@@ -814,83 +814,104 @@ def _upsert_board_catalog(items: Sequence[BoardCatalogItem]) -> bool:
     )
 
 
+def _board_membership_changes(
+    existing: dict[date, date | None], events: set[tuple[date, str]],
+) -> list[tuple[date, date | None]] | None:
+    intervals = existing.copy()
+    for day, action in sorted(events):
+        if action == "add":
+            # A history window can start within a membership that already exists.
+            if not any(start <= day and (end is None or day <= end) for start, end in intervals.items()):
+                intervals[day] = None
+        elif day not in intervals.values():
+            open_starts = [start for start, end in intervals.items() if start <= day and end is None]
+            if len(open_starts) != 1:
+                return None
+            intervals[open_starts[0]] = day
+
+    ordered = sorted(intervals.items())
+    if any(end is not None and end < start for start, end in ordered):
+        return None
+    if any(end is None or end >= next_start for (_, end), (next_start, _) in zip(ordered, ordered[1:])):
+        return None
+    return [(start, end) for start, end in ordered if start not in existing or existing[start] != end]
+
+
 def _upsert_board_member_history(items: Sequence[BoardMemberHistoryItem]) -> bool:
-    grouped: dict[tuple[str, str, str], list[BoardMemberHistoryItem]] = {}
+    grouped: dict[tuple[str, str, str], set[tuple[date, str]]] = {}
+    actions = {"add": "add", "in": "add", "remove": "remove", "out": "remove"}
     for item in items:
-        code = normalize_stock_code(item.code).zfill(6)
-        if item.board_code == "" or code == "" or format_date_value(item.effective_date) == "":
-            continue
-        key = (item.board_code, _stock_market(code), code)
-        grouped.setdefault(key, []).append(item)
-    params: list[tuple[object, ...]] = []
-    for (board_code, market, code), events in grouped.items():
-        open_from = ""
-        for event in sorted(events, key=lambda value: (format_date_value(value.effective_date), value.action)):
-            effective_date = format_date_value(event.effective_date)
-            if event.action in {"remove", "out"}:
-                if open_from != "":
-                    params.append((board_code, market, code, open_from, effective_date))
-                    open_from = ""
+        try:
+            if not concept_member_in_scope(item.code):
                 continue
-            if open_from == "":
-                open_from = effective_date
-        if open_from != "":
-            params.append((board_code, market, code, open_from, ""))
-    if params == []:
+            code = scoped_stock_item_code(item)
+            effective_date = date.fromisoformat(format_date_value(item.effective_date))
+        except ValueError:
+            return False
+        if not item.board_code.strip() or item.action not in actions:
+            return False
+        key = (item.board_code, _stock_market(code), code)
+        grouped.setdefault(key, set()).add((effective_date, actions[item.action]))
+    if not grouped:
         return True
-    board_codes = [str(item[0]) for item in params]
-    markets = [str(item[1]) for item in params]
-    codes = [str(item[2]) for item in params]
-    valid_froms = [str(item[3]) for item in params]
-    valid_tos = [str(item[4]) for item in params]
-    valid_frame = query_dataframe(
-        """
-        with incoming as (
-            select * from unnest(%s::text[], %s::text[], %s::text[], %s::date[], %s::text[])
-              as rows(board_code, stock_market, stock_code, valid_from, valid_to)
-        )
-        select incoming.board_code, incoming.stock_market, incoming.stock_code,
-               incoming.valid_from::text as valid_from, incoming.valid_to
-        from incoming
-        where exists (
-            select 1 from ref.stock stock_ref
-            where stock_ref.market = incoming.stock_market and stock_ref.code = incoming.stock_code
-        )
-        """,
-        (board_codes, markets, codes, valid_froms, valid_tos),
-    )
-    valid_params = [
-        (row["board_code"], row["stock_market"], row["stock_code"], row["valid_from"], row["valid_to"])
-        for row in valid_frame.to_dict("records")
-    ]
-    if valid_params == []:
-        return False
-    valid_board_codes = [str(item[0]) for item in valid_params]
-    valid_markets = [str(item[1]) for item in valid_params]
-    valid_codes = [str(item[2]) for item in valid_params]
-    valid_froms = [str(item[3]) for item in valid_params]
-    valid_tos = [str(item[4]) for item in valid_params]
-    return execute_sql(
-        """
-        with incoming as (
-            select * from unnest(%s::text[], %s::text[], %s::text[], %s::date[], %s::text[])
-              as rows(board_code, stock_market, stock_code, valid_from, valid_to)
-        ),
-        deleted as (
-            delete from ref.board_stock_membership existing
-            where existing.board_code in (select distinct board_code from incoming)
-            returning existing.board_code
-        )
-        insert into ref.board_stock_membership (board_code, stock_market, stock_code, valid_from, valid_to)
-        select incoming.board_code, incoming.stock_market, incoming.stock_code, incoming.valid_from, nullif(incoming.valid_to, '')::date
-        from incoming
-        left join (select count(*) as deleted_count from deleted) deletion_barrier on true
-        on conflict (board_code, stock_market, stock_code, valid_from) do update set
-            valid_to = excluded.valid_to,
-            updated_at = now()
-        """,
-        (valid_board_codes, valid_markets, valid_codes, valid_froms, valid_tos),
-    )
+
+    connection = _acquire_connection()
+    try:
+        with connection.transaction(), connection.cursor() as cursor:
+            # Serialize membership writers across the read and the conditional upsert.
+            cursor.execute("lock table ref.board_stock_membership in share row exclusive mode")
+            cursor.execute(
+                """
+                select requested.board_code, requested.stock_market, requested.stock_code,
+                       stock_ref.listed_date, stock_ref.delisted_date,
+                       membership.valid_from, membership.valid_to
+                from unnest(%s::text[], %s::text[], %s::text[]) requested(board_code, stock_market, stock_code)
+                join ref.stock stock_ref
+                  on stock_ref.market = requested.stock_market and stock_ref.code = requested.stock_code
+                 and stock_ref.identity_status = 'authoritative' and stock_ref.listed_date is not null
+                left join ref.board_stock_membership membership
+                  on membership.board_code = requested.board_code
+                 and membership.stock_market = requested.stock_market
+                 and membership.stock_code = requested.stock_code
+                for share of stock_ref
+                """,
+                tuple(list(column) for column in zip(*grouped)),
+            )
+            existing: dict[tuple[str, str, str], dict[date, date | None]] = {}
+            for row in cursor.fetchall():
+                key = (row["board_code"], row["stock_market"], row["stock_code"])
+                if key not in existing:
+                    listed, delisted = row["listed_date"], row["delisted_date"]
+                    if any(day < listed or (delisted is not None and day > delisted) for day, _ in grouped[key]):
+                        return False
+                intervals = existing.setdefault(key, {})
+                if row["valid_from"] is not None:
+                    intervals[row["valid_from"]] = row["valid_to"]
+            if existing.keys() != grouped.keys():
+                return False
+
+            params = []
+            for key, events in grouped.items():
+                changes = _board_membership_changes(existing[key], events)
+                if changes is None:
+                    return False
+                params.extend((*key, start, end) for start, end in changes)
+            if params:
+                cursor.executemany(
+                    """
+                    insert into ref.board_stock_membership as membership
+                        (board_code, stock_market, stock_code, valid_from, valid_to)
+                    values (%s, %s, %s, %s, %s)
+                    on conflict (board_code, stock_market, stock_code, valid_from) do update set
+                        valid_to = excluded.valid_to,
+                        updated_at = now()
+                    where membership.valid_to is null and excluded.valid_to is not null
+                    """,
+                    params,
+                )
+    finally:
+        _release_connection(connection)
+    return True
 
 
 def _upsert_trading_calendar(items: Sequence[TradingCalendarItem]) -> bool:
@@ -1408,7 +1429,7 @@ def write_verified_concept_member_observations(
     _validate_concept_member_repair_scope(concept_id, trade_date)
     unique: dict[tuple[str, str], tuple[ConceptMemberItem, float | None]] = {}
     for item in items:
-        if not member_in_scope(item.code):
+        if not concept_member_in_scope(item.code):
             continue
         if item.concept_id != concept_id or format_date_value(item.join_date) != trade_date:
             raise ValueError("concept member observation is outside the repair concept and day")

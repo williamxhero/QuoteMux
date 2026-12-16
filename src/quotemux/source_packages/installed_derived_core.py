@@ -81,6 +81,8 @@ def load_installed_derived_core_handler(
         _verify_installed_module(package, module_name, relative_path)
         import_module(module_name)
 
+    if leaf == "concept_reports" or capability == OPEN_AUCTIONS_CAPABILITY:
+        _verify_installed_module(package, "quotemux_packages._stock_scope", "quotemux_packages/_stock_scope.py")
     if capability == _CONCEPT_MONEY_FLOW_CAPABILITY:
         # Authenticate the proof helper before the report module can import it.
         _verify_installed_module(

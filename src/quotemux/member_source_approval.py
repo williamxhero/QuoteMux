@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Sequence, cast
 
 from platform_models import BoardMemberItem, ConceptMemberItem
-from quotemux.index_scope import member_in_scope
+from quotemux.index_scope import concept_member_in_scope
 from quotemux.infra.common import stock_market_name
 from quotemux.infra.db.reference_reads import load_dated_concept_stock_codes
 from quotemux.source_packages.installed_derived_core import _installed_wheel_file, _verify_installed_module
@@ -204,6 +204,7 @@ def _installed_partition_reader(reader_name: str = _READER_NAME):
         raise ValueError("已安装的成分来源包缺少审核分片读取入口")
     for name, path in (
         ("quotemux_packages", "quotemux_packages/__init__.py"),
+        ("quotemux_packages._stock_scope", "quotemux_packages/_stock_scope.py"),
         (_PACKAGE_MODULE, f"{_PACKAGE_WHEEL_PATH}/__init__.py"),
         (module_name, f"{_PACKAGE_WHEEL_PATH}/approved_members.py"),
     ):
@@ -245,7 +246,7 @@ def read_approved_member_observations(
         rows.extend(cast(list[BoardMemberItem], selected))
 
     # The independent manifest pins the venue. Recheck its dated authority in the approved markets.
-    source_codes = {item.code for item in rows if member_in_scope(item.code)}
+    source_codes = {item.code for item in rows if concept_member_in_scope(item.code)}
     bare = sorted(code for code in source_codes if "." not in code)
     dated = load_dated_concept_stock_codes(bare, bundle.trade_date, exclude_bse_competitors=True)
     if not set(bare).issubset(dated):

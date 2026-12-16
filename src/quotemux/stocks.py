@@ -9,6 +9,7 @@ import os
 
 from platform_models import AdjFactorItem, AuditItem, AuctionItem, BSECodeMappingItem, CcassHoldingDetailItem, CcassHoldingItem, ChipDistributionItem, ChipPerformanceItem, CorporateActionCoverage, DisclosureDateItem, DividendItem, DividendPage, ExpressItem, ForecastItem, HKConnectHoldingItem, HKConnectTargetItem, HLSignalItem, LimitOrderAmountItem, MainBusinessItem, ManagementRewardItem, NameHistoryItem, NineTurnItem, PledgeDetailItem, PledgeStatItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, RightsIssuePage, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockAHComparisonItem, StockArchiveItem, StockBasicInfo, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinanceIndicatorItem, StockFinancialPitRawItem, StockFinancialStatementItem, StockManagerItem, StockMarginItem, StockMoneyFlowItem, StockPremarketItem, StockProfileItem, StockQuoteCodeSummary, StockQuoteItem, StockQuotesMeta, StockQuotesQueryResult, StockRiskFlagItem, StockStrategyFactorItem, SurveyItem, TechnicalFactorItem, UnlockScheduleItem
 from quotemux.stock_scope import (
+    AH_COMPARISONS_PAUSED,
     STOCK_FINANCIAL_MARKET_SCOPE,
     STOCK_FINANCIAL_SCOPED_COVERAGE,
     invalid_daily_volume,
@@ -1035,56 +1036,23 @@ def _indicator_codes_from_params(code: str, codes: str) -> list[str]:
     return list(dict.fromkeys(explicit + _financial_codes(codes)))
 
 
-_CCASS_CAPABILITIES = {"stocks.ownership.ccass_holdings", "stocks.ownership.ccass_holding_details"}
-_HK_MARKETS = {"HK", "HKEX", "XHKG", "SEHK", "香港", "港股"}
-
-
-def _hong_kong_stock_code(value: object) -> str:
-    code, dot, exchange = str(value).strip().upper().partition(".")
-    if dot and code in _HK_MARKETS:
-        code, exchange = exchange, code
-    if 1 <= len(code) <= 5 and code.isascii() and code.isdigit() and (not dot or exchange in _HK_MARKETS):
-        return code
-    return ""
-
-
-def _financial_item_code(item: object, capability_id: str) -> str:
-    def field(name: str) -> object:
-        return item.get(name, "") if isinstance(item, Mapping) else getattr(item, name, "")
-
-    if capability_id in _CCASS_CAPABILITIES or (
-        capability_id == "stocks.reference.hk_connect_targets" and field("direction") == "southbound"
-    ):
-        code = _hong_kong_stock_code(field("code"))
-        if code:
-            for name in ("market", "exchange", "stock_market"):
-                value = field(name)
-                if value is not None and str(value).strip().upper() not in _HK_MARKETS | {"", "NAN", "<NA>"}:
-                    raise ValueError(f"conflicting Hong Kong stock market: {value}")
-            ts_code = field("ts_code")
-            if ts_code and _hong_kong_stock_code(ts_code) != code:
-                raise ValueError(f"conflicting Hong Kong stock identities: {code}, {ts_code}")
-            return code
-    return scoped_stock_item_code(item)
-
-
 def _financial_item_in_scope(
-    item: object, requested_codes: frozenset[str] = frozenset(), capability_id: str = "",
+    item: object, requested_codes: frozenset[str] = frozenset(),
 ) -> bool:
     try:
-        code = _financial_item_code(item, capability_id)
+        code = scoped_stock_item_code(item)
     except ValueError:
         return False
     return not requested_codes or code in requested_codes
 
 
 def _scoped_financial_items(
-    items: list, requested_codes: frozenset[str] = frozenset(), capability_id: str = "",
+    items: list, requested_codes: frozenset[str] = frozenset(),
 ) -> list:
     scoped_items = []
     for item in items:
         try:
-            code = _financial_item_code(item, capability_id)
+            code = scoped_stock_item_code(item)
         except ValueError:
             continue
         if requested_codes and code not in requested_codes:
@@ -1104,23 +1072,16 @@ def _financial_request_codes(identity: dict[str, object]) -> frozenset[str]:
     return frozenset(requested)
 
 
-def _ccass_request_codes(code: str) -> frozenset[str]:
-    return frozenset({_hong_kong_stock_code(code) or scoped_stock_code(code)}) if code else frozenset()
-
-
 def _execute_financial_query(spec: CapabilityQuerySpec):
-    if spec.capability_id in _CCASS_CAPABILITIES:
-        requested_codes = _ccass_request_codes(str(spec.store_identity.get("code", "")))
-    else:
-        requested_codes = _financial_request_codes(spec.store_identity)
+    requested_codes = _financial_request_codes(spec.store_identity)
     store_identity = spec.store_identity
     if spec.capability_id in STOCK_FINANCIAL_SCOPED_COVERAGE:
         store_identity = {**store_identity, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
     return execute_capability_query(replace(
         spec,
         store_identity=store_identity,
-        filter_items=lambda items: _scoped_financial_items(items, requested_codes, spec.capability_id),
-        filter_store_payload=lambda payload: _financial_item_in_scope(payload, requested_codes, spec.capability_id),
+        filter_items=lambda items: _scoped_financial_items(items, requested_codes),
+        filter_store_payload=lambda payload: _financial_item_in_scope(payload, requested_codes),
     ))
 
 
@@ -1326,10 +1287,7 @@ class QuoteMuxStocks:
         self, capability_id: str, handlers: dict[str, object], source_order: tuple[str, ...],
         key_fields: tuple[str, ...], *, code: str = "", codes: str | list[str] = "",
     ) -> list[object]:
-        requested_codes = (
-            _ccass_request_codes(code) if capability_id in _CCASS_CAPABILITIES
-            else _financial_request_codes({"code": code, "codes": codes})
-        )
+        requested_codes = _financial_request_codes({"code": code, "codes": codes})
         steps = SourceInstanceExecutor(self._settings).build_steps(capability_id, handlers, source_order)
 
         items, _ = run_fallback_chain_with_report(
@@ -1337,7 +1295,7 @@ class QuoteMuxStocks:
             [],
             key_fields,
             lambda current_items: [] if current_items else [()],
-            filter_provider_steps(steps, lambda items: _scoped_financial_items(items, requested_codes, capability_id)),
+            filter_provider_steps(steps, lambda items: _scoped_financial_items(items, requested_codes)),
             self._settings.get_contract_source_order(capability_id, source_order),
         )
         return items
@@ -2117,25 +2075,7 @@ class QuoteMuxStocks:
         )
 
     def get_ah_comparisons(self, code: str, trade_date: str, start_date: str, end_date: str, limit: int, offset: int) -> list[StockAHComparisonItem]:
-        code = scoped_stock_code(code) if code else ""
-        actual_limit = ensure_limit(limit)
-        store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date, "limit": ensure_limit(limit), "offset": offset}
-        handlers = {
-            "get_stock_ah_comparisons": lambda instance: lambda: _fetch_financial_rows(
-                lambda raw_limit, raw_offset: _source_package_call(
-                    instance.package_id, "get_stock_ah_comparisons", code, trade_date, start_date, end_date, raw_limit, raw_offset,
-                )
-            ),
-        }
-        items = self._store_list(
-            "stocks.indicators.ah_comparisons",
-            store_identity,
-            StockAHComparisonItem,
-            ("code", "trade_date"),
-            ("trade_date", "code"),
-            lambda: self._source_list("stocks.indicators.ah_comparisons", handlers, ("tushare",), ("code", "trade_date"), code=code),
-        )
-        return items[offset:offset + actual_limit]
+        raise ValueError(AH_COMPARISONS_PAUSED)
 
     def _resolve_indicator_request(self, code: str, codes: str, trade_date: str, start_date: str, end_date: str) -> tuple[list[str], str, str, str]:
         actual_codes = _indicator_codes_from_params(code, codes)
@@ -2552,7 +2492,7 @@ class QuoteMuxStocks:
         )
 
     def get_ccass_holdings(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[CcassHoldingItem]:
-        code = (_hong_kong_stock_code(code) or scoped_stock_code(code)) if code else ""
+        code = scoped_stock_code(code)
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_ccass_holdings": lambda instance: lambda: _source_package_call(instance.package_id, "get_ccass_holdings", code, trade_date, start_date, end_date),
@@ -2567,7 +2507,7 @@ class QuoteMuxStocks:
         )
 
     def get_ccass_holding_details(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[CcassHoldingDetailItem]:
-        code = (_hong_kong_stock_code(code) or scoped_stock_code(code)) if code else ""
+        code = scoped_stock_code(code)
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_ccass_holding_details": lambda instance: lambda: _source_package_call(instance.package_id, "get_ccass_holding_details", code, trade_date, start_date, end_date),
@@ -2582,7 +2522,7 @@ class QuoteMuxStocks:
         )
 
     def get_hk_connect_holdings(self, code: str, trade_date: str, start_date: str, end_date: str) -> list[HKConnectHoldingItem]:
-        code = scoped_stock_code(code) if code else ""
+        code = scoped_stock_code(code)
         store_identity = {"code": code, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_hk_connect_holdings": lambda instance: lambda: _source_package_call(instance.package_id, "get_hk_connect_holdings", code, trade_date, start_date, end_date),
