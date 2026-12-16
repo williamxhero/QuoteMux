@@ -1789,6 +1789,11 @@ class UnifiedPostgresCacheStore:
         self.status = CacheStatusRepository()
 
     def read(self, capability_id: str, request_identity: dict[str, object]) -> CacheReadResult:
+        if capability_id == "indexes.members":
+            from quotemux.index_scope import index_members_allowed
+
+            if not index_members_allowed(request_identity.get("index_code")):
+                return CacheReadResult(CACHE_SKIP, (), "", None, None, {"reason": "index_members_out_of_scope"})
         if capability_id == AH_COMPARISONS_CAPABILITY:
             return CacheReadResult(CACHE_SKIP, (), "", None, None, {"reason": AH_COMPARISONS_PAUSED})
         if capability_id in CONNECT_HANDLERS:
