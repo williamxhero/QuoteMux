@@ -29,7 +29,7 @@ from quotemux.connect_scope import (
 )
 from quotemux.fact_ref_writes import get_fact_ref_writer
 from quotemux.local_daily import get_local_stock_adj_factors, get_stock_codes_missing_adj_factors, get_stock_daily_local_window as get_local_stock_daily_local_window, get_stock_daily_snapshot_full as get_local_stock_daily_snapshot_full, get_stock_quotes as get_local_stock_quotes
-from quotemux.local_stock_finance import FORMAL_FINANCE_DAY, read_stock_finance
+from quotemux.local_stock_finance import FORMAL_FINANCE_DAY, eligible_finance_history_keys, read_stock_finance
 from quotemux.local_store import get_local_stock_catalog, get_local_stock_hl_signal, get_local_stock_intraday_quotes, get_local_stock_name_history, get_local_trading_calendar
 from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query, filter_provider_steps
 from quotemux.reports import ContractReport
@@ -63,6 +63,19 @@ HL_SIGNAL_RECENT_WINDOW_DAYS = 20
 LIMIT_PRICE_TOLERANCE = 0.001
 LIMIT_ORDER_AMOUNT_CAPABILITY = "stocks.signals.limit_order_amount"
 STRATEGY_WINDOW_CAPABILITY = "stocks.factors.strategy_window"
+_DATED_FINANCIAL_CAPABILITIES = frozenset({
+    "stocks.indicators.money_flow",
+    "stocks.indicators.money_flow.batch",
+    "stocks.indicators.money_flow.snapshot",
+    "stocks.indicators.daily_basic",
+    "stocks.indicators.daily_valuation",
+    "stocks.indicators.daily_market_value",
+    "stocks.indicators.premarket",
+})
+_STRATEGY_FORMAL_FINANCE_FIELDS = (
+    "dividend_yield_pct", "dividend_yield_ttm_pct", "float_market_cap", "circulating_shares", "free_float_shares",
+    "active_buy_amount", "active_buy_amount_proportion_all", "mean_volume_5d_to_free_float_shares",
+)
 BSE_CODE_MAPPING_CACHE_REVISION = 1
 DAILY_QUOTE_SOURCE_ORDER = ("tushare", "efinance", "mootdx", "akshare", "opentdx")
 INTRADAY_QUOTE_SOURCE_ORDER = ("opentdx", "mootdx", "efinance", "akshare", "tushare")
@@ -1072,15 +1085,49 @@ def _financial_request_codes(identity: dict[str, object]) -> frozenset[str]:
     return frozenset(requested)
 
 
+def _dated_financial_items(
+    items: list, requested_codes: frozenset[str], window: tuple[date, date],
+    *, excluded_day: date | None = None,
+) -> list:
+    first, last = window
+    candidates = []
+    for item in _scoped_financial_items(items, requested_codes):
+        day = _item_financial_date(item)
+        if day is not None and first <= day <= last and day != excluded_day:
+            candidates.append(((item.code, day.isoformat()), item))
+    eligible = eligible_finance_history_keys({key for key, _ in candidates})
+    return [item for key, item in candidates if key in eligible]
+
+
+def _item_financial_date(item: object) -> date | None:
+    raw_day = item.get("trade_date") if isinstance(item, Mapping) else getattr(item, "trade_date", None)
+    try:
+        return date.fromisoformat(format_date_value(raw_day))
+    except (TypeError, ValueError):
+        return None
+
+
 def _execute_financial_query(spec: CapabilityQuerySpec):
     requested_codes = _financial_request_codes(spec.store_identity)
     store_identity = spec.store_identity
     if spec.capability_id in STOCK_FINANCIAL_SCOPED_COVERAGE:
         store_identity = {**store_identity, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
+    window = None
+    if spec.capability_id in _DATED_FINANCIAL_CAPABILITIES:
+        window = _stock_finance_window(*(str(store_identity.get(key, "")) for key in (
+            "trade_date", "start_date", "end_date",
+        )))
+
+    def scoped_items(items: list) -> list:
+        if window is not None:
+            excluded_day = None if spec.capability_id == "stocks.indicators.premarket" else FORMAL_FINANCE_DAY
+            return _dated_financial_items(items, requested_codes, window, excluded_day=excluded_day)
+        return _scoped_financial_items(items, requested_codes)
+
     return execute_capability_query(replace(
         spec,
         store_identity=store_identity,
-        filter_items=lambda items: _scoped_financial_items(items, requested_codes),
+        filter_items=scoped_items,
         filter_store_payload=lambda payload: _financial_item_in_scope(payload, requested_codes),
     ))
 
@@ -1135,6 +1182,17 @@ def _stock_finance_window(trade_date: str, start_date: str = "", end_date: str =
     return start, end
 
 
+def _strategy_factor_dates(start_date: str, end_date: str) -> tuple[date, date]:
+    invalid_span = "start_date 和 end_date 必须是有效日期，且 start_date 不得晚于 end_date"
+    try:
+        start, end = parse_date_text(start_date), parse_date_text(end_date)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(invalid_span) from exc
+    if start is None or end is None or start > end:
+        raise ValueError(invalid_span)
+    return start, end
+
+
 def _use_local_stock_finance(window: tuple[date, date]) -> bool:
     return is_strict_public_read() or window[0] <= FORMAL_FINANCE_DAY <= window[1]
 
@@ -1155,12 +1213,12 @@ def _stock_finance_history_matches(
 ) -> bool:
     try:
         code = scoped_stock_item_code(item)
-        raw_day = item.get("trade_date") if isinstance(item, Mapping) else item.trade_date
-        day = date.fromisoformat(format_date_value(raw_day))
     except (AttributeError, TypeError, ValueError):
         return False
+    day = _item_financial_date(item)
     return (
         (not codes or code in codes)
+        and day is not None
         and window[0] <= day <= window[1]
         and day != FORMAL_FINANCE_DAY
         and (not view or (item.get("view") if isinstance(item, Mapping) else item.view) == view)
@@ -1221,15 +1279,23 @@ def _read_stock_finance_with_history(
         if cache_ready is None or cache_ready.empty or not bool(cache_ready.iloc[0]["readable"]):
             return facts
         result = {(item.code, item.trade_date): item for item in facts}
+        historical_items = []
+        requested_codes = frozenset(codes)
         for history_window in history_windows:
             for item in _load_stock_finance_history(capability_id, model_type, codes, history_window, view):
-                code, day = scoped_stock_item_code(item), format_date_value(item.trade_date)
-                local = result.get((code, day))
-                updates = {"code": code, "trade_date": day}
-                for field, value in item.model_dump(exclude={"code", "trade_date", "view"}).items():
-                    if value is None or not isfinite(value):
-                        updates[field] = getattr(local, field, None)
-                result[(code, day)] = item.model_copy(update=updates)
+                if _stock_finance_history_matches(item, history_window, requested_codes, view):
+                    key = scoped_stock_item_code(item), format_date_value(item.trade_date)
+                    historical_items.append((key, item))
+        eligible = eligible_finance_history_keys({key for key, _ in historical_items})
+        for (code, day), item in historical_items:
+            if (code, day) not in eligible:
+                continue
+            local = result.get((code, day))
+            updates = {"code": code, "trade_date": day}
+            for field, value in item.model_dump(exclude={"code", "trade_date", "view"}).items():
+                if value is None or not isfinite(value):
+                    updates[field] = getattr(local, field, None)
+            result[(code, day)] = item.model_copy(update=updates)
         return [result[key] for key in sorted(result)]
 
 
@@ -1988,14 +2054,20 @@ class QuoteMuxStocks:
         codes = ",".join(requested_codes)
         if is_strict_public_read():
             return self._read_strict_strategy_factor_window(start_date, end_date, codes, requested_codes)
+
+        def fetch_strategy(package_id: str) -> list[StockStrategyFactorItem]:
+            items = _source_package_call(package_id, "get_strategy_factor_window", start_date, end_date, codes)
+            if package_id == "derived_core":
+                return items
+            scoped = _dated_financial_items(items, frozenset(requested_codes), _strategy_factor_dates(start_date, end_date))
+            return [
+                item.model_copy(update=dict.fromkeys(_STRATEGY_FORMAL_FINANCE_FIELDS))
+                if _item_financial_date(item) == FORMAL_FINANCE_DAY else item
+                for item in scoped
+            ]
+
         handlers = {
-            "get_strategy_factor_window": lambda instance: lambda: _source_package_call(
-                instance.package_id,
-                "get_strategy_factor_window",
-                start_date,
-                end_date,
-                codes,
-            ),
+            "get_strategy_factor_window": lambda instance: lambda: fetch_strategy(instance.package_id),
         }
         items, report = run_fallback_chain_with_report(
             STRATEGY_WINDOW_CAPABILITY,
@@ -2019,13 +2091,7 @@ class QuoteMuxStocks:
     def _read_strict_strategy_factor_window(
         self, start_date: str, end_date: str, codes: str, requested_codes: list[str]
     ) -> list[StockStrategyFactorItem]:
-        invalid_span = "start_date 和 end_date 必须是有效日期，且 start_date 不得晚于 end_date"
-        try:
-            start, end = parse_date_text(start_date), parse_date_text(end_date)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(invalid_span) from exc
-        if start is None or end is None or start > end:
-            raise ValueError(invalid_span)
+        start, end = _strategy_factor_dates(start_date, end_date)
 
         try:
             enabled = self._settings.is_published_source_enabled(
