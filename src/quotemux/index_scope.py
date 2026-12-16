@@ -45,7 +45,8 @@ def member_index_code(value: object) -> str:
     if not match:
         return ""
     code = match[1] or match[2]
-    if code.startswith("899"):
+    # Pure B-share indexes may be quoted, but must never trigger a constituent fetch.
+    if code.startswith("899") or code in {"000003", "399003", "399108"}:
         return ""
     parts = str(value).strip().upper().split(".")
     if len(parts) == 2:
