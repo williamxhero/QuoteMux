@@ -213,6 +213,32 @@ def concept_membership_market_condition(alias: str) -> str:
     return stock_market_condition(alias, market_column="stock_market", code_column="stock_code")
 
 
+def dated_bar_stock_condition(alias: str, day_sql: str) -> str:
+    """Match a canonical A share with one authoritative identity active on the bar date."""
+    return f"""
+        {stock_market_condition(alias)}
+        and not pg_catalog.row_security_active('ref.stock'::regclass)
+        and (
+            select count(*) = 1 and bool_and(
+                identity.identity_status = 'authoritative'
+                and pg_catalog.isfinite(identity.listed_date)
+                and identity.listed_date <= ({day_sql})
+                and (identity.delisted_date is null
+                     or (pg_catalog.isfinite(identity.delisted_date) and identity.delisted_date > ({day_sql})))
+            )
+            from ref.stock identity
+            where identity.market = {alias}.market and identity.code = {alias}.code
+        )
+        and not exists (
+            select 1 from ref.stock competing
+            where competing.code = {alias}.code and competing.market in ('SHSE', 'SZSE')
+              and competing.market <> {alias}.market
+              and (competing.listed_date is null or competing.listed_date <= ({day_sql}))
+              and (competing.delisted_date is null or competing.delisted_date > ({day_sql}))
+        )
+    """
+
+
 def dated_concept_stock_condition(alias: str, day: str, *, exclude_bse_competitors: bool = False) -> str:
     competitor_scope = ""
     if exclude_bse_competitors:
