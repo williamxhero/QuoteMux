@@ -5,15 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
+from psycopg.pq import PipelineStatus, TransactionStatus
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 
-from quotemux.infra.db.client import _acquire_connection, _release_connection
+from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.strict_read import reject_in_strict_public_read
 
@@ -56,9 +58,18 @@ _RECEIPT_TABLE = """
 
 _UPSERT = """
     insert into ref.trade_calendar as stored (exchange, trade_date, is_open)
-    values (%s, %s, %s)
+    select facts.exchange, facts.trade_date, facts.is_open
+    from unnest(%s::text[], %s::date[], %s::boolean[]) as facts(exchange, trade_date, is_open)
+    order by facts.exchange, facts.trade_date
     on conflict (exchange, trade_date) do update set is_open = excluded.is_open
     where stored.is_open is distinct from excluded.is_open
+    returning exchange
+"""
+
+_READ_YEAR = """
+    select exchange, trade_date, is_open from only ref.trade_calendar
+    where exchange in ('SHSE', 'SZSE') and trade_date between %s and %s
+    order by exchange, trade_date
 """
 
 
@@ -199,8 +210,18 @@ def _write_year(
 ) -> tuple[dict[str, object], ...]:
     reject_in_strict_public_read("sql_write:official_trading_calendar")
     connection = connection_factory()
+    if (
+        connection.info.transaction_status != TransactionStatus.IDLE
+        or connection.info.pipeline_status != PipelineStatus.OFF
+    ):
+        # This transaction belongs to the factory's caller. Leave custom connections intact.
+        if connection_factory is _acquire_connection:
+            _drop_connection(connection)
+        raise ValueError("official calendar capture requires an idle connection outside a pipeline")
     try:
         with connection.transaction(), connection.cursor(row_factory=tuple_row) as cursor:
+            # Read the committed calendar after competing writers release the table lock.
+            cursor.execute("set transaction isolation level read committed")
             cursor.execute(
                 "select pg_advisory_xact_lock(hashtext('quotemux:official-trading-calendar'))"
             )
@@ -289,23 +310,25 @@ def _write_year(
                         "row_count": len(report["rows"]),
                     }
                 )
-            for report, receipt in zip(reports, receipts, strict=True):
-                facts = [
-                    (row["exchange"], _day(row["trade_date"]), row["is_open"])
-                    for row in report["rows"]
-                ]
-                cursor.executemany(_UPSERT, facts)
-                receipt["changed_rows"] = cursor.rowcount
-                cursor.execute(
-                    """
-                    select exchange, trade_date, is_open from only ref.trade_calendar
-                    where exchange = %s and trade_date between %s and %s
-                    order by trade_date
-                    """,
-                    (report["exchange"], facts[0][1], facts[-1][1]),
-                )
-                if cursor.fetchall() != facts:
-                    raise ValueError("stored rows differ from the official calendar report")
+            facts = [
+                (row["exchange"], _day(row["trade_date"]), row["is_open"])
+                for report in reports
+                for row in report["rows"]
+            ]
+            bounds = (facts[0][1], facts[-1][1])
+            # Keep other calendar writers out between the comparison and the final readback.
+            cursor.execute("lock table only ref.trade_calendar in share row exclusive mode")
+            stored_facts = set(cursor.execute(_READ_YEAR, bounds).fetchall())
+            changed_facts = [row for row in facts if row not in stored_facts]
+            changed_rows: Counter[str] = Counter()
+            if changed_facts:
+                exchanges, days, values = map(list, zip(*changed_facts, strict=True))
+                cursor.execute(_UPSERT, (exchanges, days, values))
+                changed_rows.update(market for (market,) in cursor.fetchall())
+            for receipt in receipts:
+                receipt["changed_rows"] = changed_rows[receipt["exchange"]]
+            if cursor.execute(_READ_YEAR, bounds).fetchall() != facts:
+                raise ValueError("stored rows differ from the official calendar report")
         return tuple(receipts)
     finally:
         if connection_factory is _acquire_connection:
