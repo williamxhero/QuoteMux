@@ -13,11 +13,13 @@ from psycopg.rows import dict_row
 
 from platform_models import BoardCatalogItem, BoardMemberItem, ConceptAliasGroupItem, ConceptAliasGroupMemberItem, ConceptAliasResolveItem
 from quotemux.config_runtime import SourceInstanceConfig, get_config_runtime
+from quotemux.index_scope import concept_member_in_scope
 from quotemux.infra.db.client import execute_sql, query_dataframe
 from quotemux.infra.db.config import DB_CONNECT_TIMEOUT, DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER
 from quotemux.settings import QuoteMuxSettings
 from quotemux.source_packages.instance_context import use_source_instance
 from quotemux.source_packages.registry import get_default_source_package_registry
+from quotemux.stock_scope import scoped_stock_item_code
 
 
 CONCEPT_CATEGORY = "concept"
@@ -405,7 +407,10 @@ def _build_snapshot(source: ConceptProviderSource, catalog: ConceptBoardCatalog,
         members = source.fetch_members(catalog.board_code, trade_date)
     except Exception:
         return None
-    member_codes = frozenset(_member_code(item) for item in members if _member_code(item) != "")
+    try:
+        member_codes = frozenset(scoped_stock_item_code(item) for item in members if concept_member_in_scope(item.code))
+    except ValueError:
+        return None
     if member_codes == frozenset():
         return None
     return ConceptBoardSnapshot(
@@ -539,13 +544,6 @@ def _normalize_board_name(value: str) -> str:
         if normalized.endswith(suffix):
             normalized = normalized[: -len(suffix)]
     return normalized
-
-
-def _member_code(item: BoardMemberItem) -> str:
-    code = item.code.strip()
-    if code == "":
-        return ""
-    return code.zfill(6)
 
 
 def _canonical_name(snapshots: Sequence[ConceptBoardSnapshot]) -> str:

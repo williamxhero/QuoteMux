@@ -12,7 +12,7 @@ from platform_models.migration_contracts import (
 )
 from platform_models.provider_contracts import canonical_json_sha256
 from quotemux.config_runtime.runtime import get_config_runtime
-from quotemux.index_scope import member_in_scope, require_index_scope
+from quotemux.index_scope import audited_member_matches, require_member_index
 from quotemux.infra.provider_runtime import call_provider_api
 from quotemux.migration_contracts.cache import BoundedMigrationCache
 from quotemux.migration_contracts.policy import MIGRATION_SOURCE_BY_CAPABILITY
@@ -36,7 +36,7 @@ _PAGE_ADAPTERS = {
 
 def query(request: MigrationRequest) -> MigrationPage[MigrationData]:
     if request.capability_id == "indexes.members":
-        require_index_scope(request.index_code)
+        require_member_index(request.index_code)
     adapter = _PAGE_ADAPTERS[request.capability_id]
     cached = _read_cache(request, adapter)
     if cached is not None:
@@ -139,7 +139,7 @@ def _validate_page(
             raise P0QueryError("contract_error", "audited record raw_hash 不匹配")
         data = record.data
         if request.capability_id == "indexes.members":
-            if not member_in_scope(data.code):
+            if not audited_member_matches(data.index_code, data.code, record.raw_projection):
                 raise P0QueryError("contract_error", "指数成分超出采集范围")
             if data.index_code != request.index_code:
                 raise P0QueryError("contract_error", "指数身份与请求不一致")

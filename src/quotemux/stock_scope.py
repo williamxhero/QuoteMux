@@ -13,6 +13,9 @@ if TYPE_CHECKING:
 
 _SH = {"SH", "SHSE", "SSE", "XSHG"}
 _SZ = {"SZ", "SZSE", "XSHE"}
+_SH_A_SHARE_PREFIXES = ("600", "601", "603", "605", "688")
+_SZ_A_SHARE_PREFIXES = ("000", "001", "002", "003", "300", "301", "302")
+_MISSING_IDENTITY = {"", "NAN", "<NA>"}
 STOCK_FINANCIAL_MARKET_SCOPE = "SHSE,SZSE"
 BLOCK_TRADES_CAPABILITY = "markets.events.block_trades"
 DRAGON_TIGER_CAPABILITY = "markets.participants.dragon_tiger"
@@ -32,11 +35,17 @@ SCOPED_MARKET_EVENT_KEYS = {
     OPEN_AUCTIONS_CAPABILITY: ("code", "trade_date", "auction_time", "session"),
 }
 MARKET_EVENT_CACHE_SCOPE = f"market_scope={STOCK_FINANCIAL_MARKET_SCOPE}"
-CONCEPT_VALUE_MARKET_SCOPE = "SHSE,SZSE/derived_core-daily-v1"
+CONCEPT_VALUE_MARKET_SCOPE = "SHSE,SZSE/derived_core-a-share-daily-v2"
+SINGLE_STOCK_HOLDINGS_CAPABILITIES = frozenset({
+    "stocks.ownership.ccass_holdings",
+    "stocks.ownership.ccass_holding_details",
+    "stocks.ownership.hk_connect_holdings",
+})
+AH_COMPARISONS_CAPABILITY = "stocks.indicators.ah_comparisons"
+AH_COMPARISONS_PAUSED = "A/H 股比较已暂停更新和查询"
 STOCK_FINANCIAL_SCOPED_COVERAGE = frozenset({
     *SCOPED_MARKET_EVENT_KEYS,
     "stocks.catalog.archive",
-    "stocks.indicators.ah_comparisons",
     "stocks.indicators.risk_flags",
     "stocks.corporate_actions.dividends",
     "stocks.corporate_actions.rights_issues",
@@ -44,19 +53,22 @@ STOCK_FINANCIAL_SCOPED_COVERAGE = frozenset({
 
 
 def scoped_stock_code(value: object, market: object = "") -> str:
-    """Validate the exchange before discarding a prefix or suffix."""
+    """Validate an ordinary A-share code and its original venue."""
     text = str(value).strip().upper()
     code, dot, exchange = text.partition(".")
     if dot and code in _SH | _SZ:
         code, exchange = exchange, code
     if len(code) != 6 or not code.isascii() or not code.isdigit():
         raise ValueError(f"invalid stock code: {value}")
-    if code.startswith(("4", "8", "9")) and not code.startswith("900"):
+    if code.startswith(_SH_A_SHARE_PREFIXES):
+        allowed = _SH
+    elif code.startswith(_SZ_A_SHARE_PREFIXES):
+        allowed = _SZ
+    else:
         raise ValueError(f"invalid stock code: {value}")
-    allowed = _SH if code.startswith(("5", "6", "900")) else _SZ
     # Older frames can omit the exchange, including on individual rows.
     market_name = str(market).strip().upper() if market is not None else ""
-    if (dot and exchange not in allowed) or (market_name not in ("", "NAN", "<NA>") and market_name not in allowed):
+    if (dot and exchange not in allowed) or (market_name not in _MISSING_IDENTITY and market_name not in allowed):
         raise ValueError(f"invalid stock code: {value} market={market}")
     return code
 
@@ -69,10 +81,9 @@ def stock_in_scope(value: object, market: object = "") -> bool:
     return True
 
 
-
 # Some catalog records use "market" for listing board, while "exchange"
 # carries the venue. Do not mistake a listing board for an exchange tag.
-_LISTING_BOARDS = {"MAIN", "主板", "科创板", "创业板", "中小板", "CDR", "STAR", "CHINEXT", "SME", "B股", "B股板", "A股"}
+_A_SHARE_LISTING_BOARDS = {"MAIN", "主板", "科创板", "创业板", "中小板", "STAR", "CHINEXT", "SME", "A股"}
 
 
 def scoped_stock_item_code(item: object) -> str:
@@ -84,10 +95,10 @@ def scoped_stock_item_code(item: object) -> str:
     code = scoped_stock_code(raw_code, field("exchange"))
     scoped_stock_code(code, field("stock_market"))
     market = field("market")
-    if str(market).strip().upper() not in _LISTING_BOARDS:
+    if str(market).strip().upper() not in _A_SHARE_LISTING_BOARDS:
         scoped_stock_code(code, market)
     ts_code = field("ts_code")
-    if ts_code is not None and str(ts_code).strip().upper() not in {"", "NAN", "<NA>"}:
+    if ts_code is not None and str(ts_code).strip().upper() not in _MISSING_IDENTITY:
         if scoped_stock_code(ts_code) != code:
             raise ValueError(f"conflicting stock identities: {raw_code}, {ts_code}")
     return code
@@ -183,22 +194,23 @@ def hot_money_name_matches(candidate: object, requested_name: str) -> bool:
 def stock_market_condition(
     alias: str, *, allow_blank_market: bool = False, market_column: str = "market", code_column: str = "code"
 ) -> str:
-    """Canonical daily and minute identities. Alias is a fixed SQL identifier."""
+    """Canonical cached A-share identities. Alias is a fixed SQL identifier."""
     sh = "in ('SHSE', '')" if allow_blank_market else "= 'SHSE'"
     sz = "in ('SZSE', '')" if allow_blank_market else "= 'SZSE'"
     market = f"{alias}.{market_column}"
     code = f"{alias}.{code_column}"
+    sh_prefixes = "|".join(_SH_A_SHARE_PREFIXES)
+    sz_prefixes = "|".join(_SZ_A_SHARE_PREFIXES)
     return f"""
         (
-            ({market} {sh} and (left({code}, 1) in ('5', '6') or left({code}, 3) = '900'))
-            or ({market} {sz} and left({code}, 1) not in ('4', '5', '6', '8', '9'))
+            ({market} {sh} and {code} ~ '^({sh_prefixes})[0-9]{{3}}$')
+            or ({market} {sz} and {code} ~ '^({sz_prefixes})[0-9]{{3}}$')
         )
     """
 
 
 def concept_membership_market_condition(alias: str) -> str:
-    identity = stock_market_condition(alias, market_column="stock_market", code_column="stock_code")
-    return f"({alias}.stock_code ~ '^[0-9]{{6}}$' and {identity})"
+    return stock_market_condition(alias, market_column="stock_market", code_column="stock_code")
 
 
 def dated_concept_stock_condition(alias: str, day: str, *, exclude_bse_competitors: bool = False) -> str:
@@ -209,8 +221,7 @@ def dated_concept_stock_condition(alias: str, day: str, *, exclude_bse_competito
                   ('BJ', 'BSE', 'BJSE', 'XBEI', 'XBSE', 'BEIJING', '北交所', '北京证券交易所')
         """
     return f"""
-        {alias}.code ~ '^[0-9]{{6}}$'
-        and {stock_market_condition(alias)}
+        {stock_market_condition(alias)}
         and {alias}.identity_status = 'authoritative'
         and {alias}.listed_date <= {day}
         and ({alias}.delisted_date is null or {alias}.delisted_date >= {day})

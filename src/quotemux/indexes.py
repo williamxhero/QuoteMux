@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 from platform_models import IndexCatalogItem, IndexMemberItem, IndexQuoteItem
-from quotemux.index_scope import index_item_in_scope, member_in_scope, require_index_scope
+from quotemux.index_scope import index_item_in_scope, member_in_scope, require_index_scope, require_member_index
 from quotemux.infra.common import build_time_bounds, normalize_index_code, parse_date_text
 from quotemux.runtime_core.executor import ProviderStep, SourceInstanceExecutor, run_fallback_chain_with_report
 from quotemux.common import build_missing_expected_date_ranges, ensure_limit, has_enough_stock_quote_rows, merge_model_lists, sort_items, trim_items_per_key
@@ -362,7 +362,7 @@ class QuoteMuxIndexes:
     def get_members_with_report(self, request: IndexMembersRequest) -> tuple[list[IndexMemberItem], ContractReport]:
         from quotemux.index_member_capture import cache_identity, capture_members
 
-        require_index_scope(request.index_code)
+        require_member_index(request.index_code)
         cache = get_postgres_cache_store()
         cached = cache.read("indexes.members", cache_identity(request))
         if cached.hit:
