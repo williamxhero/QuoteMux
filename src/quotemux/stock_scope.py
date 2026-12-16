@@ -58,7 +58,7 @@ def scoped_stock_code(value: object, market: object = "") -> str:
     code, dot, exchange = text.partition(".")
     if dot and code in _SH | _SZ:
         code, exchange = exchange, code
-    if len(code) != 6 or not code.isascii() or not code.isdigit():
+    if len(code) != 6 or not code.isascii() or not code.isdigit() or code == "000000":
         raise ValueError(f"invalid stock code: {value}")
     if code.startswith(_SH_A_SHARE_PREFIXES):
         allowed = _SH
@@ -202,10 +202,10 @@ def stock_market_condition(
     sh_prefixes = "|".join(_SH_A_SHARE_PREFIXES)
     sz_prefixes = "|".join(_SZ_A_SHARE_PREFIXES)
     return f"""
-        (
+        ({code} <> '000000' and (
             ({market} {sh} and {code} ~ '^({sh_prefixes})[0-9]{{3}}$')
             or ({market} {sz} and {code} ~ '^({sz_prefixes})[0-9]{{3}}$')
-        )
+        ))
     """
 
 

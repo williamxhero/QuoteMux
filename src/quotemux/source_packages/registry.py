@@ -11,6 +11,10 @@ from quotemux.strict_read import reject_in_strict_public_read
 
 from quotemux.config_runtime.store import read_import_roots
 from quotemux.source_packages.environment import package_uses_isolated_environment
+from quotemux.source_packages.installed_derived_core import (
+    require_derived_core_handler_revision,
+    reviewed_derived_core_target,
+)
 from quotemux.source_packages.isolated import IsolatedPackageHandler
 from quotemux.source_packages.loader import load_builtin_manifests, load_external_manifests
 from quotemux.source_packages.manifest import SourcePackageManifest
@@ -71,6 +75,13 @@ class SourcePackageRegistry:
         handler = manifest_handlers.get(handler_name)
         if handler is None:
             raise KeyError(f"source package {package_id} 未注册 handler: {handler_name}")
+        expected = reviewed_derived_core_target(handler_name) if package_id == "derived_core" else None
+        if expected is not None:
+            target = self.get_manifest(package_id).get_handler_target(handler_name)
+            if target != expected:
+                raise ValueError("unexpected target for the reviewed derived handler")
+            if not isinstance(handler, IsolatedPackageHandler):
+                require_derived_core_handler_revision(target, import_module(target.partition(":")[0]))
         return handler
 
     def has_handler(self, package_id: str, handler_name: str) -> bool:

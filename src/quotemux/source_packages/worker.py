@@ -13,6 +13,7 @@ import traceback
 from quotemux.config_runtime.models import SourceInstanceConfig
 from quotemux.infra.provider_config import _env_source_instance
 from quotemux.source_packages.instance_context import use_source_instance
+from quotemux.source_packages.installed_derived_core import require_derived_core_handler_revision
 
 
 WORKER_RESPONSE_PREFIX = b"__QUOTEMUX_WORKER_RESPONSE__"
@@ -107,6 +108,7 @@ def _call_handler(target: str, args: tuple[object, ...], kwargs: dict[str, objec
     if module_name == "" or attr_name == "":
         raise ValueError(f"闈炴硶 handler 鐩爣: {target}")
     module = import_module(module_name)
+    require_derived_core_handler_revision(target, module)
     handler = getattr(module, attr_name)
     if not callable(handler):
         raise TypeError(f"{target} 涓嶆槸鍙皟鐢ㄥ璞?")

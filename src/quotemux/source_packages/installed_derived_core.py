@@ -10,6 +10,7 @@ from importlib import import_module
 from importlib.metadata import Distribution, distribution
 from importlib.util import find_spec
 from pathlib import Path
+from types import ModuleType
 
 from quotemux.source_packages.manifest import SourcePackageManifest
 from quotemux.stock_scope import OPEN_AUCTIONS_CAPABILITY, OPEN_AUCTION_SAMPLE_HANDLER, OPEN_AUCTION_SAMPLE_SCOPE
@@ -17,7 +18,8 @@ from quotemux.stock_scope import OPEN_AUCTIONS_CAPABILITY, OPEN_AUCTION_SAMPLE_H
 _STRATEGY_CAPABILITY = "stocks.factors.strategy_window"
 _CONCEPT_MONEY_FLOW_CAPABILITY = "concepts.indicators.money_flow"
 CONCEPT_MONEY_FLOW_FINANCE_REVIEW_DAY = "2026-11-19"
-CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION = 1
+_STRATEGY_WINDOW_FINANCE_REVIEW_REVISION = 2
+CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION = 2
 _HOST_MODULES = {
     ("concepts.quotes.daily", "get_shsz_concept_daily_report"): "concept_reports",
     ("concepts.quotes.daily", "get_shsz_concept_daily_repair_report"): "concept_reports",
@@ -27,6 +29,33 @@ _HOST_MODULES = {
 }
 _DERIVED_PACKAGE = "quotemux_packages.derived_core"
 _DERIVED_PATH = "quotemux_packages/derived_core"
+_REVIEWED_HANDLER_TARGETS = {
+    "get_strategy_factor_window": f"{_DERIVED_PACKAGE}.source:get_strategy_factor_window",
+    "get_shsz_concept_money_flow_report": (
+        f"{_DERIVED_PACKAGE}.concept_reports:get_shsz_concept_money_flow_report"
+    ),
+}
+_HANDLER_REVISIONS = {
+    _REVIEWED_HANDLER_TARGETS["get_strategy_factor_window"]: (
+        "STRATEGY_WINDOW_FINANCE_REVIEW_REVISION", _STRATEGY_WINDOW_FINANCE_REVIEW_REVISION,
+    ),
+    _REVIEWED_HANDLER_TARGETS["get_shsz_concept_money_flow_report"]: (
+        "CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION", CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION,
+    ),
+}
+
+
+def reviewed_derived_core_target(handler_name: str) -> str | None:
+    return _REVIEWED_HANDLER_TARGETS.get(handler_name)
+
+
+def require_derived_core_handler_revision(target: str, module: ModuleType) -> None:
+    required = _HANDLER_REVISIONS.get(target)
+    if required is not None:
+        field, expected = required
+        revision = getattr(module, field, None)
+        if type(revision) is not int or revision != expected:
+            raise ValueError(f"local {target.rsplit(':', 1)[1]} does not implement finance review revision {expected}")
 
 
 def _installed_wheel_file(package: Distribution, relative_path: str) -> tuple[Path, bytes]:
@@ -52,8 +81,9 @@ def _verify_installed_module(
 
 
 def load_installed_derived_core_handler(
-    capability: str, handler_name: str, *, require_money_flow_finance_review: bool = False
+    capability: str, handler_name: str, *, require_money_flow_finance_review: bool = False,
 ) -> Callable[..., object]:
+    # Keep the legacy keyword accepted. Financial revision checks now apply to every window.
     # Only these local handlers run in the caller's strict context. Do not go
     # through the package registry, worker provisioning or provider fallback.
     leaf = _HOST_MODULES[(capability, handler_name)]
@@ -81,8 +111,12 @@ def load_installed_derived_core_handler(
         _verify_installed_module(package, module_name, relative_path)
         import_module(module_name)
 
-    if leaf == "concept_reports" or capability == OPEN_AUCTIONS_CAPABILITY:
+    if leaf in {"concept_reports", "source"} or capability == OPEN_AUCTIONS_CAPABILITY:
         _verify_installed_module(package, "quotemux_packages._stock_scope", "quotemux_packages/_stock_scope.py")
+    if capability in {_STRATEGY_CAPABILITY, _CONCEPT_MONEY_FLOW_CAPABILITY}:
+        _verify_installed_module(
+            package, f"{_DERIVED_PACKAGE}.dated_stock_identity", f"{_DERIVED_PATH}/dated_stock_identity.py"
+        )
     if capability == _CONCEPT_MONEY_FLOW_CAPABILITY:
         # Authenticate the proof helper before the report module can import it.
         _verify_installed_module(
@@ -93,19 +127,8 @@ def load_installed_derived_core_handler(
     _verify_installed_module(package, handler_module, f"{_DERIVED_PATH}/{leaf}.py")
     module = import_module(handler_module)
 
-    if capability == _STRATEGY_CAPABILITY:
-        revision = getattr(module, "STRATEGY_WINDOW_FINANCE_REVIEW_REVISION", None)
-        if type(revision) is not int or revision != 1:
-            raise ValueError("local strategy handler does not implement finance review revision 1")
-    elif capability == _CONCEPT_MONEY_FLOW_CAPABILITY:
-        revision = getattr(module, "CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION", None)
-        if require_money_flow_finance_review and (
-            type(revision) is not int or revision != CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION
-        ):
-            raise ValueError(
-                "local concept money flow does not implement finance review revision 1"
-            )
-    elif capability == OPEN_AUCTIONS_CAPABILITY:
+    require_derived_core_handler_revision(f"{handler_module}:{handler_name}", module)
+    if capability == OPEN_AUCTIONS_CAPABILITY:
         if getattr(module, "OPEN_AUCTION_SAMPLE_SCOPE", None) != OPEN_AUCTION_SAMPLE_SCOPE:
             raise ValueError("local opening auction sample revision does not match")
 
