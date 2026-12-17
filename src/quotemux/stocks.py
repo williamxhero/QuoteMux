@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
+import inspect
 from math import isfinite
 import os
 
@@ -897,6 +898,47 @@ def _scoped_quotes(items: list[StockQuoteItem]) -> list[StockQuoteItem]:
     return [item for item in items if stock_in_scope(item.code, getattr(item, "market", ""))]
 
 
+def _ordinary_a_snapshot_code(value: object, market: object = "") -> str | None:
+    try:
+        code = scoped_stock_code(value, market)
+    except ValueError:
+        return None
+    if code.startswith(("600", "601", "603", "605", "688")):
+        return code
+    if code.startswith(("000", "001", "002", "003", "300", "301", "302")):
+        return code
+    return None
+
+
+def _validate_daily_snapshot_codes(codes: list[str]) -> list[str]:
+    if not codes:
+        return []
+    validated: list[str] = []
+    for raw_code in codes:
+        code = _ordinary_a_snapshot_code(raw_code)
+        if code is None:
+            raise ValueError(f"日线快照目标必须是沪深普通 A 股: {raw_code!r}")
+        validated.append(code)
+    return list(dict.fromkeys(validated))
+
+
+def _validate_snapshot_response(items: list[StockQuoteItem] | None, requested_codes: list[str]) -> list[StockQuoteItem]:
+    if items is None:
+        raise RuntimeError("日线快照 provider 返回 None")
+    if not isinstance(items, list):
+        raise TypeError("日线快照 provider 必须返回 StockQuoteItem 列表")
+    requested = set(requested_codes)
+    validated: list[StockQuoteItem] = []
+    for item in items:
+        if not isinstance(item, StockQuoteItem):
+            raise TypeError("日线快照 provider 返回了非 StockQuoteItem")
+        code = _ordinary_a_snapshot_code(item.code, getattr(item, "market", ""))
+        if code is None or code not in requested:
+            raise ValueError(f"日线快照 provider 返回目标范围外证券: {item.code!r}")
+        validated.append(item)
+    return _provider_quotes(validated)
+
+
 def _usable_quotes(items: list[StockQuoteItem]) -> list[StockQuoteItem]:
     return [item for item in _scoped_quotes(items) if not invalid_daily_volume(item)]
 
@@ -914,9 +956,9 @@ def _snapshot_complete_codes(active_frame, items: list[StockQuoteItem], trade_da
     active_codes: list[str] = []
     suspended_codes: set[str] = set()
     for row in active_frame.to_dict("records"):
-        if not stock_in_scope(row["code"], row.get("market", "")):
+        code = _ordinary_a_snapshot_code(row["code"], row.get("market", ""))
+        if code is None:
             continue
-        code = scoped_stock_code(row["code"])
         if bool(row.get("has_authoritative_suspension", False)):
             continue
         active_codes.append(code)
@@ -965,8 +1007,6 @@ def _build_snapshot_requests(trade_date: str, items: list[StockQuoteItem], limit
     items = _scoped_quotes(items)
     if not active_frame.empty:
         active_codes, complete_codes = _snapshot_complete_codes(active_frame, items, trade_date)
-        if _has_market_wide_snapshot_placeholders(trade_date, items, len(active_codes)):
-            return [([], trade_date)]
         expected_codes = set(active_codes[: offset + limit])
         expected_count = len(expected_codes)
         actual_codes = complete_codes
@@ -976,12 +1016,15 @@ def _build_snapshot_requests(trade_date: str, items: list[StockQuoteItem], limit
     if active_frame.empty and invalid_codes:
         missing_codes = sorted(set(missing_codes) | _unrepaired_daily_codes(trade_date, items, invalid_codes))
     if missing_codes != []:
-        if offset == 0 and len(missing_codes) >= SNAPSHOT_FULL_REFRESH_MISSING_THRESHOLD:
-            return [([], trade_date)]
-        return [(code_batch, trade_date) for code_batch in _chunk_quote_codes(missing_codes)]
+        # Keep the provider timeout and package checkpoint at one security per
+        # request.  The Tushare rate limiter can legitimately wait almost one
+        # minute for a slot.  A multi-code call would hide successes behind a
+        # later timeout, while per-code calls let the package persist each
+        # completed identity and safely skip it on a retry.
+        return [([code], trade_date) for code in dict.fromkeys(missing_codes)]
     if any(not _has_complete_stock_snapshot_item(item) for item in items):
-        return [([], trade_date)]
-    return [([], trade_date)] if items == [] else []
+        return []
+    return []
 
 
 def _unrepaired_daily_codes(trade_date: str, items: list[StockQuoteItem], invalid_codes: set[str]) -> set[str]:
@@ -996,7 +1039,7 @@ def _assert_daily_snapshot_coverage(trade_date: str, items: list[StockQuoteItem]
     if active_frame.empty:
         if invalid_codes and _unrepaired_daily_codes(trade_date, items, invalid_codes):
             raise RuntimeError(f"股票日线快照缺少有效成交股数：trade_date={trade_date}")
-        return
+        raise RuntimeError(f"股票日线快照无法验证覆盖率：沪深 A 股目录为空，trade_date={trade_date}")
     items = _scoped_quotes(items)
     active_codes, actual_codes = _snapshot_complete_codes(active_frame, items, trade_date)
     if _has_market_wide_snapshot_placeholders(trade_date, items, len(active_codes)):
@@ -1021,15 +1064,95 @@ def _build_steps(freq: str, request_freq: str, request_count: int | None, actual
 
 
 def _build_daily_snapshot_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
+    def supports_targeted_snapshot(package_id: str, handler: object) -> bool:
+        try:
+            signature = inspect.signature(handler)
+        except (TypeError, ValueError):
+            signature = None
+        if signature is not None:
+            explicit = any(
+                parameter.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                for parameter in signature.parameters.values()
+            )
+            if explicit:
+                try:
+                    signature.bind("2026-12-16", ["600000"])
+                except TypeError:
+                    return False
+                return True
+        # Isolated handlers expose a generic (*args, **kwargs) wrapper. The
+        # Tushare package advertises the target-list contract through its
+        # manifest version so older installed wheels safely use get_stock_quotes.
+        if package_id != "tushare":
+            return False
+        try:
+            version = tuple(int(part) for part in get_default_source_package_registry().get_manifest(package_id).version.split("."))
+        except (AttributeError, TypeError, ValueError):
+            return False
+        return version >= (2026, 4, 31)
+
     def fetch_snapshot(package_id: str, missing_codes: list[str], request_trade_date: str) -> list[StockQuoteItem]:
-        snapshot_items = _provider_quotes(_source_package_call(package_id, "get_stock_daily_snapshot_full", request_trade_date))
-        if snapshot_items != [] or missing_codes == []:
-            return snapshot_items
-        return _provider_quotes(_source_package_call(package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none"))
+        target_codes = _validate_daily_snapshot_codes(missing_codes)
+        if target_codes == []:
+            return []
+        registry = get_default_source_package_registry()
+        snapshot_handler = registry.get_handler(package_id, "get_stock_daily_snapshot_full")
+        if not supports_targeted_snapshot(package_id, snapshot_handler):
+            if package_id == "tushare":
+                raise RuntimeError(
+                    "Tushare package does not advertise the targeted daily snapshot contract; upgrade the package before use"
+                )
+            # An older installed handler can only be used through bounded,
+            # per-code quote requests. Each response is checked before merge.
+            quote_items: list[StockQuoteItem] = []
+            for code in target_codes:
+                response = _provider_quotes(
+                    _source_package_call(
+                        package_id,
+                        "get_stock_quotes",
+                        [code],
+                        "1d",
+                        request_trade_date,
+                        "",
+                        "",
+                        "",
+                        "",
+                        None,
+                        "none",
+                    )
+                )
+                quote_items.extend(_validate_snapshot_response(response, [code]))
+            return quote_items
+        snapshot_items = _provider_quotes(_source_package_call(package_id, "get_stock_daily_snapshot_full", request_trade_date, target_codes))
+        return _validate_snapshot_response(snapshot_items, target_codes)
+
+    def fetch_quotes(package_id: str, missing_codes: list[str], request_trade_date: str) -> list[StockQuoteItem]:
+        target_codes = _validate_daily_snapshot_codes(missing_codes)
+        if target_codes == []:
+            return []
+        quote_items: list[StockQuoteItem] = []
+        for code in target_codes:
+            response = _provider_quotes(
+                _source_package_call(
+                    package_id,
+                    "get_stock_quotes",
+                    [code],
+                    "1d",
+                    request_trade_date,
+                    "",
+                    "",
+                    "",
+                    "",
+                    None,
+                    "none",
+                )
+            )
+            quote_items.extend(_validate_snapshot_response(response, [code]))
+        return quote_items
 
     handlers = {
         "get_stock_daily_snapshot_full": lambda instance: lambda missing_codes, request_trade_date: fetch_snapshot(instance.package_id, missing_codes, request_trade_date),
-        "get_stock_quotes": lambda instance: lambda missing_codes, request_trade_date: _provider_quotes(_source_package_call(instance.package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none")),
+        "get_stock_quotes": lambda instance: lambda missing_codes, request_trade_date: fetch_quotes(instance.package_id, missing_codes, request_trade_date),
     }
     return SourceInstanceExecutor(settings).build_steps(
         "stocks.quotes.daily_snapshot",
@@ -1505,7 +1628,9 @@ class QuoteMuxStocks:
             # Keep bad keys across local, cached and merged inputs even when
             # the active catalog is unavailable. Never let their values merge.
             usable = []
-            for item in _scoped_quotes(rows):
+            for item in rows:
+                if _ordinary_a_snapshot_code(item.code) is None:
+                    continue
                 if invalid_daily_volume(item):
                     if format_date_value(item.trade_time) == actual_trade_date:
                         invalid_codes.add(item.code)
@@ -1516,8 +1641,7 @@ class QuoteMuxStocks:
         def snapshot_payload(rows: list[StockQuoteItem]) -> list[object]:
             # Query cache writes precede fact writes. A failed repair must not
             # replace the only evidence that these keys were missing.
-            if invalid_codes:
-                _assert_daily_snapshot_coverage(actual_trade_date, rows, request.limit, request.offset, invalid_codes)
+            _assert_daily_snapshot_coverage(actual_trade_date, rows, request.limit, request.offset, invalid_codes)
             return list(rows)
 
         local_items = snapshot_items(get_local_stock_daily_snapshot_full(actual_trade_date))
