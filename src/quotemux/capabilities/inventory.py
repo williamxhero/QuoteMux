@@ -190,6 +190,7 @@ INTERNAL_CAPABILITY_IDS = (
     "boards.quotes.daily",
     "funds.etf.profile",
     "stocks.factors.adj.snapshot",
+    "stocks.indicators.price_band_snapshot",
     "stocks.finance.report_disclosures",
     "stocks.indicators.price_band_snapshot",
 )
