@@ -191,6 +191,7 @@ INTERNAL_CAPABILITY_IDS = (
     "funds.etf.profile",
     "stocks.factors.adj.snapshot",
     "stocks.indicators.price_band_snapshot",
+    "stocks.indicators.money_flow.source_native",
     "stocks.finance.report_disclosures",
     "stocks.trades.transactions",
     "stocks.quotes.daily_no_trade",
@@ -372,7 +373,9 @@ def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
         return ("tushare", "efinance", "mootdx", "akshare")
     if capability_id.startswith("markets.calendar."):
         return ("tushare", "akshare")
-    if capability_id in {"stocks.indicators.money_flow", "stocks.indicators.money_flow.batch", "stocks.indicators.money_flow.snapshot", "stocks.indicators.margin.snapshot"}:
+    if capability_id in {"stocks.indicators.money_flow", "stocks.indicators.money_flow.batch", "stocks.indicators.money_flow.snapshot", "stocks.indicators.money_flow.source_native", "stocks.indicators.margin.snapshot"}:
+        if capability_id == "stocks.indicators.money_flow.source_native":
+            return ("historical_candidate",)
         return ("tushare", "akshare")
     if capability_id in {"stocks.finance.express.snapshot", "stocks.finance.forecasts.snapshot"}:
         return ("tushare",)
@@ -456,6 +459,10 @@ def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
 
 
 def _infer_source_order(capability_id: str) -> tuple[str, ...]:
+    if capability_id == "stocks.indicators.money_flow.source_native":
+        # Explicitly requested candidate research capability. It must never
+        # participate in the default formal source order.
+        return ()
     if capability_id in DERIVED_CAPABILITY_BASE_IDS or capability_id in {"stocks.factors.strategy_window", "stocks.factors.technical", "stocks.ownership.shareholders.changes", "stocks.signals.hl"}:
         return ("derived_core",)
     if capability_id.startswith("concepts.alias."):

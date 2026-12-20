@@ -95,6 +95,8 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     _policy("stocks.indicators.money_flow", False, "daily", 180),
     _policy("stocks.indicators.money_flow.batch", True, "daily", 180),
     _policy("stocks.indicators.money_flow.snapshot", False, "daily", 180),
+    # Source-native candidate research is explicit-only and never scheduled.
+    _policy("stocks.indicators.money_flow.source_native", False, "daily", 30),
     _policy("stocks.indicators.margin.snapshot", False, "daily", 365),
     _policy("stocks.indicators.premarket", True, "daily", 30),
     _policy("stocks.indicators.risk_flags", True, "daily", 180),

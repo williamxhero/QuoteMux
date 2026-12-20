@@ -280,6 +280,16 @@ class StockMoneyFlowItem(ApiModel):
     active_buy_amount: float | None = None
 
 
+class StockMoneyFlowSourceNativeItem(ApiModel):
+    """Provider-native money-flow fields preserved for candidate research."""
+
+    code: str
+    trade_date: str
+    source: str
+    active_buy_xl_l_m_amount: float | None = None
+    active_sell_xl_l_m_amount: float | None = None
+
+
 class StockMarginItem(ApiModel):
     code: str
     trade_date: str
