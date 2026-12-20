@@ -5,14 +5,20 @@ from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
 import pytest
-
-from quotemux.reports import ContractReport
-from quotemux.models import ConceptAliasGroupItem
-from quotemux.infra.db import reference_reads
-from platform_models import ConceptQuoteItem, FutureContractCatalogItem, StockQuoteCodeSummary, StockQuoteItem, StockQuotesMeta, StockQuotesQueryResult
-from quotemux.store import capture
+from platform_models import (
+    ConceptQuoteItem,
+    FutureContractCatalogItem,
+    StockQuoteCodeSummary,
+    StockQuoteItem,
+    StockQuotesMeta,
+    StockQuotesQueryResult,
+)
 from quotemux.capabilities import is_independently_configurable_capability_id, list_capability_ids
 from quotemux.capabilities.inventory import _infer_source_order
+from quotemux.infra.db import reference_reads
+from quotemux.models import ConceptAliasGroupItem
+from quotemux.reports import ContractReport
+from quotemux.store import capture
 from quotemux.store.capture import (
     CADENCE_DAILY,
     CADENCE_MONTHLY,
@@ -22,13 +28,13 @@ from quotemux.store.capture import (
     CAPTURE_PARTIAL,
     CAPTURE_SKIPPED,
     CAPTURE_SUCCESS,
-    PROFILE_CATALOG_SNAPSHOT,
+    DEFAULT_CAPTURE_POLICY_SPECS,
     PROFILE_ACTIVE_STOCKS_RECENT_TRADING_DAYS,
+    PROFILE_CATALOG_SNAPSHOT,
     PROFILE_CONCEPTS_RECENT_TRADING_DAYS,
     PROFILE_DAILY_SNAPSHOT_RECENT_TRADING_DAYS,
     PROFILE_INDEXES_RECENT_TRADING_DAYS,
     PROFILE_TRADING_CALENDAR_YEAR_WINDOW,
-    DEFAULT_CAPTURE_POLICY_SPECS,
     RUNTIME_METHODS,
     CapturePolicy,
     CapturePolicyUpdate,
@@ -91,6 +97,9 @@ class MemoryCaptureRuns:
         matches = [item for item in self.items if item.capability_id == capability_id and item.planned_time == planned_time]
         return matches[-1] if matches else None
 
+    def get_by_id(self, run_id: int) -> CaptureRun | None:
+        return next((item for item in self.items if item.id == run_id), None)
+
     def latest_success_for_repair_fingerprint(self, _capability_id: str, _fingerprint: str) -> CaptureRun | None:
         return None
 
@@ -130,6 +139,29 @@ class MemoryCaptureRuns:
             self.items[index] = updated
             return updated
         raise ValueError("unknown run")
+
+
+class MemoryCaptureRequestPlans:
+    def __init__(self) -> None:
+        self.items: dict[tuple[str, datetime], dict[str, object]] = {}
+
+    def get(self, capability_id: str, planned_time: datetime) -> capture.CaptureRequestPlan | None:
+        stored = self.items.get((capability_id, planned_time))
+        if stored is None:
+            return None
+        return capture.CaptureRequestPlan(capability_id, planned_time, stored["manifest"], stored["manifest_sha256"])
+
+    def create_if_absent(
+        self,
+        plan: capture.CaptureRequestPlan,
+    ) -> capture.CaptureRequestPlan:
+        key = (plan.capability_id, plan.planned_time)
+        self.items.setdefault(
+            key,
+            {"manifest": plan.manifest, "manifest_sha256": plan.manifest_sha256},
+        )
+        stored = self.items[key]
+        return capture.CaptureRequestPlan(plan.capability_id, plan.planned_time, stored["manifest"], stored["manifest_sha256"])
 
 
 class FakeLock:
@@ -311,11 +343,18 @@ class FakeRuntime:
         self.stocks = FakeStocks(broken)
 
 
-def _job(policy: CapturePolicy, runtime: FakeRuntime | None = None, locks: FakeLocks | None = None, runs: MemoryCaptureRuns | None = None) -> QuoteMuxCaptureJob:
+def _job(
+    policy: CapturePolicy,
+    runtime: FakeRuntime | None = None,
+    locks: FakeLocks | None = None,
+    runs: MemoryCaptureRuns | None = None,
+    request_plans: MemoryCaptureRequestPlans | None = None,
+) -> QuoteMuxCaptureJob:
     return QuoteMuxCaptureJob(
         runtime=runtime or FakeRuntime(),
         policies=MemoryCapturePolicies((policy,)),
         runs=runs or MemoryCaptureRuns(),
+        request_plans=request_plans or MemoryCaptureRequestPlans(),
         locks=locks or FakeLocks(),
         now_provider=lambda: datetime(2026, 4, 27, 18, 30),
         cache_store=FakeCacheStore(),
@@ -546,6 +585,230 @@ def test_concept_member_capture_is_bounded_and_resumes_from_checkpoint(monkeypat
     assert [item["detail_json"]["request_start_index"] for item in (first, second, third)] == [0, 2, 4]
     assert first["detail_json"]["request_next_index"] == 2
     assert runs.items[0].detail_json["completed_request_count"] == 2
+
+
+def test_resume_capture_checkpoint_uses_immutable_plan_and_exact_next_window(monkeypatch) -> None:
+    policy = _policy(capability_id="concepts.members", scope_profile=PROFILE_CONCEPTS_RECENT_TRADING_DAYS, batch_size=2)
+    requests = tuple(
+        capture.CaptureRequest("concepts.members", {"concept_id": f"C{index}", "trade_date": "2026-04-27"})
+        for index in range(5)
+    )
+    monkeypatch.setattr(capture, "build_capture_requests", lambda *_args: requests)
+    runtime = FakeRuntime()
+    runs = MemoryCaptureRuns()
+    plans = MemoryCaptureRequestPlans()
+    job = _job(policy, runtime=runtime, runs=runs, request_plans=plans)
+    executed: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        job,
+        "_run_capture_batch",
+        lambda request: executed.append(request.request_identity) or capture._CaptureBatchResult((), 1, row_count_override=1),
+    )
+
+    first = job.run_capture("concepts.members")
+    job._policies.items["concepts.members"] = replace(policy, batch_size=1)
+    resumed = job.resume_capture_checkpoint("concepts.members", first["id"])
+    completed = job.resume_capture_checkpoint("concepts.members", resumed["id"])
+
+    assert first["status"] == CAPTURE_PARTIAL
+    assert resumed["status"] == CAPTURE_PARTIAL
+    assert completed["status"] == CAPTURE_SUCCESS
+    assert first["detail_json"]["request_manifest_sha256"] == resumed["detail_json"]["request_manifest_sha256"]
+    assert resumed["detail_json"]["source_run_id"] == first["id"]
+    assert resumed["detail_json"]["request_start_index"] == 2
+    assert resumed["detail_json"]["request_next_index"] == 4
+    assert completed["detail_json"]["request_start_index"] == 4
+    assert completed["detail_json"]["checkpoint_source_run_id"] == resumed["id"]
+    assert [item["concept_id"] for item in executed] == ["C0", "C1", "C2", "C3", "C4"]
+
+
+def test_resume_capture_checkpoint_rejects_legacy_partial_without_manifest_before_dispatch(monkeypatch) -> None:
+    policy = _policy(capability_id="concepts.members", scope_profile=PROFILE_CONCEPTS_RECENT_TRADING_DAYS, batch_size=2)
+    runs = MemoryCaptureRuns()
+    planned_time = datetime(2026, 4, 27, 18, 0)
+    legacy = runs.create(
+        "concepts.members",
+        CAPTURE_PARTIAL,
+        planned_time,
+        {
+            "mode": "scheduled",
+            "request_total": 5,
+            "request_start_index": 0,
+            "request_next_index": 2,
+            "request_limit": 2,
+            "completed_request_count": 2,
+            "partial_batches": [{"checkpoint": "pending", "next_request_index": 2, "request_total": 5}],
+            "failed_batches": [],
+        },
+    )
+    job = _job(policy, runs=runs)
+    dispatched: list[object] = []
+    monkeypatch.setattr(job, "_run_capture_batch", lambda request: dispatched.append(request))
+
+    with pytest.raises(ValueError, match="manifest"):
+        job.resume_capture_checkpoint("concepts.members", legacy.id)
+
+    assert dispatched == []
+    assert len(runs.items) == 1
+
+
+def test_scheduled_capture_refuses_legacy_partial_without_manifest(monkeypatch) -> None:
+    policy = _policy(capability_id="concepts.members", scope_profile=PROFILE_CONCEPTS_RECENT_TRADING_DAYS, batch_size=2)
+    runs = MemoryCaptureRuns()
+    planned_time = datetime(2026, 4, 27, 18, 0)
+    runs.create(
+        "concepts.members",
+        CAPTURE_PARTIAL,
+        planned_time,
+        {"mode": "scheduled", "request_total": 5, "request_start_index": 0, "request_next_index": 2},
+    )
+    job = _job(policy, runs=runs)
+    dispatched: list[object] = []
+    monkeypatch.setattr(job, "_run_capture_batch", lambda request: dispatched.append(request))
+
+    with pytest.raises(ValueError, match="no immutable request manifest"):
+        job.run_capture("concepts.members", planned_time)
+
+    assert dispatched == []
+    assert len(runs.items) == 1
+
+
+def test_partial_batch_without_pending_checkpoint_restarts_same_window(monkeypatch) -> None:
+    policy = _policy(capability_id="concepts.members", scope_profile=PROFILE_CONCEPTS_RECENT_TRADING_DAYS, batch_size=2)
+    requests = tuple(
+        capture.CaptureRequest("concepts.members", {"concept_id": f"C{index}", "trade_date": "2026-04-27"})
+        for index in range(5)
+    )
+    monkeypatch.setattr(capture, "build_capture_requests", lambda *_args: requests)
+    runs = MemoryCaptureRuns()
+    job = _job(policy, runs=runs)
+    job._request_plans = MemoryCaptureRequestPlans()
+    outputs = iter((
+        capture._CaptureBatchResult((), 1, partial_issues=("coverage incomplete",), row_count_override=1),
+        capture._CaptureBatchResult((), 1, row_count_override=1),
+    ))
+    executed: list[str] = []
+
+    def execute(request):
+        executed.append(str(request.request_identity["concept_id"]))
+        return next(outputs)
+
+    monkeypatch.setattr(job, "_run_capture_batch", execute)
+
+    first = job.run_capture("concepts.members")
+    second = job.run_capture("concepts.members")
+
+    assert first["status"] == CAPTURE_PARTIAL
+    assert second["detail_json"]["request_start_index"] == 0
+    assert executed == ["C0", "C1", "C0", "C1"]
+
+
+def test_nonzero_partial_checkpoint_retries_only_the_incomplete_window(monkeypatch) -> None:
+    policy = _policy(capability_id="concepts.members", scope_profile=PROFILE_CONCEPTS_RECENT_TRADING_DAYS, batch_size=2)
+    requests = tuple(
+        capture.CaptureRequest("concepts.members", {"concept_id": f"C{index}", "trade_date": "2026-04-27"})
+        for index in range(5)
+    )
+    monkeypatch.setattr(capture, "build_capture_requests", lambda *_args: requests)
+    job = _job(policy)
+    outputs = iter((
+        capture._CaptureBatchResult((), 1, row_count_override=1),
+        capture._CaptureBatchResult((), 1, row_count_override=1),
+        capture._CaptureBatchResult((), 1, partial_issues=("coverage incomplete",), row_count_override=1),
+        capture._CaptureBatchResult((), 1, row_count_override=1),
+        capture._CaptureBatchResult((), 1, row_count_override=1),
+        capture._CaptureBatchResult((), 1, row_count_override=1),
+        capture._CaptureBatchResult((), 1, row_count_override=1),
+    ))
+    executed: list[str] = []
+
+    def execute(request):
+        executed.append(str(request.request_identity["concept_id"]))
+        return next(outputs)
+
+    monkeypatch.setattr(job, "_run_capture_batch", execute)
+    first = job.run_capture("concepts.members")
+    resumed = job.resume_capture_checkpoint("concepts.members", first["id"])
+    retried = job.run_capture("concepts.members", job._now_provider().replace(tzinfo=None))
+    completed = job.run_capture("concepts.members", job._now_provider().replace(tzinfo=None))
+
+    assert resumed["status"] == CAPTURE_PARTIAL
+    assert retried["status"] == CAPTURE_PARTIAL
+    assert retried["detail_json"]["request_start_index"] == 2
+    assert completed["status"] == CAPTURE_SUCCESS
+    assert executed == ["C0", "C1", "C2", "C3", "C2", "C3", "C4"]
+
+
+def test_resume_capture_checkpoint_rejects_non_latest_partial_run(monkeypatch) -> None:
+    policy = _policy(capability_id="concepts.members", scope_profile=PROFILE_CONCEPTS_RECENT_TRADING_DAYS, batch_size=2)
+    requests = tuple(
+        capture.CaptureRequest("concepts.members", {"concept_id": f"C{index}", "trade_date": "2026-04-27"})
+        for index in range(5)
+    )
+    monkeypatch.setattr(capture, "build_capture_requests", lambda *_args: requests)
+    runs = MemoryCaptureRuns()
+    job = _job(policy, runs=runs)
+    monkeypatch.setattr(job, "_run_capture_batch", lambda _request: capture._CaptureBatchResult((), 1, row_count_override=1))
+    first = job.run_capture("concepts.members")
+    second = job.run_capture("concepts.members")
+    dispatched: list[object] = []
+    monkeypatch.setattr(job, "_run_capture_batch", lambda request: dispatched.append(request))
+
+    with pytest.raises(ValueError, match="latest"):
+        job.resume_capture_checkpoint("concepts.members", first["id"])
+
+    assert dispatched == []
+    assert second["id"] != first["id"]
+
+
+def test_resume_capture_checkpoint_rejects_manifest_drift_before_dispatch(monkeypatch) -> None:
+    policy = _policy(capability_id="concepts.members", scope_profile=PROFILE_CONCEPTS_RECENT_TRADING_DAYS, batch_size=2)
+    requests = tuple(
+        capture.CaptureRequest("concepts.members", {"concept_id": f"C{index}", "trade_date": "2026-04-27"})
+        for index in range(5)
+    )
+    monkeypatch.setattr(capture, "build_capture_requests", lambda *_args: requests)
+    runs = MemoryCaptureRuns()
+    plans = MemoryCaptureRequestPlans()
+    job = _job(policy, runs=runs, request_plans=plans)
+    monkeypatch.setattr(job, "_run_capture_batch", lambda _request: capture._CaptureBatchResult((), 1, row_count_override=1))
+    first = job.run_capture("concepts.members")
+    key = ("concepts.members", runs.items[0].planned_time)
+    plans.items[key]["manifest"]["requests"][0]["request_identity"]["concept_id"] = "tampered"
+    dispatched: list[object] = []
+    monkeypatch.setattr(job, "_run_capture_batch", lambda request: dispatched.append(request))
+
+    with pytest.raises(ValueError, match="hash mismatch"):
+        job.resume_capture_checkpoint("concepts.members", first["id"])
+
+    assert dispatched == []
+
+
+def test_scheduled_capture_rejects_duplicate_request_identity_before_dispatch(monkeypatch) -> None:
+    policy = _policy(capability_id="concepts.members", scope_profile=PROFILE_CONCEPTS_RECENT_TRADING_DAYS, batch_size=2)
+    duplicate = capture.CaptureRequest("concepts.members", {"concept_id": "C1", "trade_date": "2026-04-27"})
+    monkeypatch.setattr(capture, "build_capture_requests", lambda *_args: (duplicate, duplicate))
+    job = _job(policy)
+    dispatched: list[object] = []
+    monkeypatch.setattr(job, "_run_capture_batch", lambda request: dispatched.append(request))
+
+    result = job.run_capture("concepts.members")
+
+    assert result["status"] == CAPTURE_FAILED
+    assert "duplicate request identities" in result["detail_json"]["error"]
+    assert dispatched == []
+
+
+def test_resume_capture_checkpoint_rejects_lock_conflict_before_source_lookup() -> None:
+    policy = _policy(capability_id="concepts.members", scope_profile=PROFILE_CONCEPTS_RECENT_TRADING_DAYS)
+    job = _job(policy, locks=FakeLocks(locked=False))
+    calls: list[str] = []
+    job._runs.get_by_id = lambda _run_id: calls.append("run")  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError, match="lock is busy"):
+        job.resume_capture_checkpoint("concepts.members", 6018)
+
+    assert calls == []
 
 
 def test_intraday_capture_bounds_requests_without_skipping_unresolved_gaps() -> None:

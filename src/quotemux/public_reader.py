@@ -12,15 +12,10 @@ from zoneinfo import ZoneInfo
 
 from quotemux.infra.db.read_client import QueryBatch, ReadOnlyClient, StageCallback
 from quotemux.futures_partial_contract import DATASET_ID as _CONTRACT_PARTIAL_DATASET_ID, admitted_rows_cte
+from quotemux.stock_scope import stock_market_condition
 
 
-_CANONICAL_MARKET = """
-(
-    (day_rows.market = 'SHSE' and (left(day_rows.code, 1) in ('5', '6') or left(day_rows.code, 3) = '900'))
-    or (day_rows.market = 'BJSE' and (left(day_rows.code, 1) in ('4', '8') or left(day_rows.code, 3) = '920'))
-    or (day_rows.market = 'SZSE' and left(day_rows.code, 1) not in ('4', '5', '6', '8', '9'))
-)
-"""
+_CANONICAL_MARKET = stock_market_condition("day_rows")
 
 
 def _daily_metric_selects() -> str:

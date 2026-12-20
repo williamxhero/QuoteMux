@@ -123,6 +123,7 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     _policy("stocks.signals.hl", True, "daily", 1),
     _policy("stocks.signals.limit_order_amount", False, "daily", 30),
     _policy("stocks.signals.nine_turn", True, "daily", 30),
+    _policy("stocks.trades.transactions", False, "daily", 0),
 )
 
 _CAPABILITY_UPDATE_POLICY_DEFAULT_BY_ID = {item.capability_id: item for item in CAPABILITY_UPDATE_POLICY_DEFAULTS}

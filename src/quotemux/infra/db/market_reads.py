@@ -4,6 +4,7 @@ import pandas as pd
 
 from quotemux.infra.common import stock_market_name
 from quotemux.infra.db.client import execute_many_with_migration_journal, query_dataframe
+from quotemux.stock_scope import stock_market_condition
 
 
 def _existing_columns(table_schema: str, table_name: str) -> set[str]:
@@ -56,13 +57,7 @@ def _daily_metric_selects(existing_columns: set[str], row_alias: str, previous_c
 
 
 def _canonical_stock_market_condition(row_alias: str) -> str:
-    return f"""
-                (
-                    ({row_alias}.market = 'SHSE' and (left({row_alias}.code, 1) in ('5', '6') or left({row_alias}.code, 3) = '900'))
-                    or ({row_alias}.market = 'BJSE' and (left({row_alias}.code, 1) in ('4', '8') or left({row_alias}.code, 3) = '920'))
-                    or ({row_alias}.market = 'SZSE' and left({row_alias}.code, 1) not in ('4', '5', '6', '8', '9'))
-                )
-    """
+    return stock_market_condition(row_alias)
 
 
 def load_stock_daily_frame(codes: list[str], start_date: str, end_date: str) -> pd.DataFrame:

@@ -3,6 +3,7 @@
 import pandas as pd
 
 from quotemux.infra.db.client import query_dataframe
+from quotemux.stock_scope import stock_market_condition
 
 
 def _normalize_exchange(value: str) -> str:
@@ -17,33 +18,33 @@ def _normalize_exchange(value: str) -> str:
 
 
 def load_stock_catalog_frame(codes: list[str], name: str, market: str, listed_filter: str) -> pd.DataFrame:
-    where_clauses = ["code <> '000000'", "identity_status = 'authoritative'"]
+    where_clauses = ["s.identity_status = 'authoritative'", stock_market_condition("s")]
     params: list[object] = []
     if codes:
-        where_clauses.append("code = any(%s)")
+        where_clauses.append("s.code = any(%s)")
         params.append(codes)
     if name:
-        where_clauses.append("name ilike %s")
+        where_clauses.append("s.name ilike %s")
         params.append(f"%{name}%")
     if market:
-        where_clauses.append("market = %s")
+        where_clauses.append("s.market = %s")
         params.append(market)
     if listed_filter == "listed":
-        where_clauses.append("(delisted_date is null or delisted_date >= current_date)")
+        where_clauses.append("(s.delisted_date is null or s.delisted_date >= current_date)")
     elif listed_filter == "delisted":
-        where_clauses.append("delisted_date < current_date")
+        where_clauses.append("s.delisted_date < current_date")
     query = f"""
-        select distinct on (code)
-            market,
-            code,
-            name,
-            industry,
-            listing_board,
-            listed_date::text as listed_date,
-            delisted_date::text as delisted_date
-        from ref.stock
+        select distinct on (s.code)
+            s.market,
+            s.code,
+            s.name,
+            s.industry,
+            s.listing_board,
+            s.listed_date::text as listed_date,
+            s.delisted_date::text as delisted_date
+        from ref.stock s
         where {' and '.join(where_clauses)}
-        order by code, (delisted_date is null) desc, listed_date desc, market
+        order by s.code, (s.delisted_date is null) desc, s.listed_date desc, s.market
     """
     return query_dataframe(query, tuple(params))
 
@@ -90,7 +91,7 @@ def load_etf_catalog_frame(ts_codes: list[str], name: str, include_delisted: boo
 def load_stock_active_codes_frame(trade_date: str) -> pd.DataFrame:
     if not trade_date:
         return pd.DataFrame()
-    query = """
+    query = f"""
         select
             s.code,
             coalesce(d.is_suspended, false) as is_suspended,
@@ -112,10 +113,7 @@ def load_stock_active_codes_frame(trade_date: str) -> pd.DataFrame:
           and s.listed_date <= %s
           and (s.delisted_date is null or s.delisted_date > %s)
           and s.identity_status = 'authoritative'
-          -- B-share history is not covered by the configured stock-daily
-          -- providers with the required amount/pre-close contract.
-          and not (s.market = 'SHSE' and left(s.code, 3) = '900')
-          and not (s.market = 'SZSE' and left(s.code, 3) = '200')
+          and {stock_market_condition('s')}
         order by s.code
     """
     return query_dataframe(query, (trade_date, trade_date, trade_date, trade_date, trade_date))

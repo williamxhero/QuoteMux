@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 import os
 
-from platform_models import AdjFactorItem, AuditItem, AuctionItem, BSECodeMappingItem, CcassHoldingDetailItem, CcassHoldingItem, ChipDistributionItem, ChipPerformanceItem, CorporateActionCoverage, DisclosureDateItem, DividendItem, DividendPage, ExpressItem, ForecastItem, HKConnectHoldingItem, HKConnectTargetItem, HLSignalItem, LimitOrderAmountItem, MainBusinessItem, ManagementRewardItem, NameHistoryItem, NineTurnItem, PledgeDetailItem, PledgeStatItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, RightsIssuePage, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockAHComparisonItem, StockArchiveItem, StockBasicInfo, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinanceIndicatorItem, StockFinancialPitRawItem, StockFinancialStatementItem, StockManagerItem, StockMarginItem, StockMoneyFlowItem, StockPremarketItem, StockProfileItem, StockQuoteCodeSummary, StockQuoteItem, StockQuotesMeta, StockQuotesQueryResult, StockRiskFlagItem, StockStrategyFactorItem, SurveyItem, TechnicalFactorItem, UnlockScheduleItem
+from platform_models import AdjFactorItem, AuditItem, AuctionItem, BSECodeMappingItem, CcassHoldingDetailItem, CcassHoldingItem, ChipDistributionItem, ChipPerformanceItem, CorporateActionCoverage, DisclosureDateItem, DividendItem, DividendPage, ExpressItem, ForecastItem, HKConnectHoldingItem, HKConnectTargetItem, HLSignalItem, LimitOrderAmountItem, MainBusinessItem, ManagementRewardItem, NameHistoryItem, NineTurnItem, PledgeDetailItem, PledgeStatItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, RightsIssuePage, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockAHComparisonItem, StockArchiveItem, StockBasicInfo, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinancialPitRawItem, StockFinanceIndicatorItem, StockFinancialStatementItem, StockManagerItem, StockMarginItem, StockMoneyFlowItem, StockPremarketItem, StockProfileItem, StockQuoteCodeSummary, StockQuoteItem, StockQuotesMeta, StockQuotesQueryResult, StockRiskFlagItem, StockStrategyFactorItem, StockTransactionItem, SurveyItem, TechnicalFactorItem, UnlockScheduleItem
 from quotemux.infra.common import build_time_bounds, format_date_value, format_datetime_value, normalize_stock_code, parse_date_text
 from quotemux.infra.db.reference_reads import load_stock_active_codes_frame, load_stock_catalog_frame
 from quotemux.infra.db.market_reads import load_stock_suspension_history_frame
@@ -27,6 +27,7 @@ from quotemux.stock_reference_authority import (
     reconcile_stock_authority_input,
     record_rejected_stock_authority_input,
 )
+from quotemux.stock_scope import scoped_stock_code
 from quotemux.store import load_store_result, store_result
 from quotemux.store.postgres import get_postgres_cache_store
 from quotemux.settings import QuoteMuxSettings
@@ -1044,6 +1045,33 @@ class QuoteMuxStocks:
     def get_quotes(self, request: StockQuotesRequest) -> list[StockQuoteItem]:
         items, _ = self.get_quotes_with_report(request)
         return items
+
+    def get_transactions(self, code: str, trade_date: str, start: int = 0, count: int = 800) -> list[StockTransactionItem]:
+        """Read one page of source-native historical transactions for an A share."""
+        normalized_code = scoped_stock_code(code)
+        actual_trade_date = format_date_value(trade_date)
+        if not actual_trade_date:
+            raise ValueError("trade_date 不能为空")
+        if start < 0:
+            raise ValueError("start must be non-negative")
+        if count < 1 or count > 1000:
+            raise ValueError("count must be between 1 and 1000")
+        handlers = {
+            "get_stock_transactions": lambda instance: lambda: _source_package_call(
+                instance.package_id,
+                "get_stock_transactions",
+                normalized_code,
+                actual_trade_date,
+                start,
+                count,
+            ),
+        }
+        return self._source_list(
+            "stocks.trades.transactions",
+            handlers,
+            ("mootdx",),
+            ("code", "trade_date", "sequence"),
+        )
 
     def get_quotes_with_report(self, request: StockQuotesRequest) -> tuple[list[StockQuoteItem], ContractReport]:
         result, report = self.get_quotes_query_result_with_report(request)

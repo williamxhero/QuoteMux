@@ -199,6 +199,10 @@ class CaptureCheckpointError(ValueError):
     """A persisted capture checkpoint cannot be resumed without ambiguity."""
 
 
+class CapturePolicyUnavailable(ConnectionError):
+    """Capture policy storage could not answer a lookup."""
+
+
 @dataclass(frozen=True)
 class CaptureExecutionResult:
     row_count: int

@@ -247,6 +247,19 @@ class IndexQuoteItem(ApiModel):
     amount: float | None = None
 
 
+class StockTransactionItem(ApiModel):
+    """Raw historical TDX transaction observation. buyorsell is source-native."""
+
+    code: str
+    trade_date: str
+    trade_time: str
+    sequence: int
+    price: float | None = None
+    volume_lots: int | None = None
+    buyorsell: int | None = None
+    source: str = "mootdx/tdxpy"
+
+
 class StockMoneyFlowItem(ApiModel):
     code: str
     trade_date: str

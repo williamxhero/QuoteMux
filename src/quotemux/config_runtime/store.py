@@ -124,6 +124,22 @@ class RuntimeConfigStore:
         payload = self._read_json(self._profiles_path, [])
         return tuple(RuntimeProfile.from_dict(item) for item in payload if isinstance(item, dict))
 
+    def resolve_profile_for_runtime(
+        self,
+        profile: RuntimeProfile,
+        default_policies: tuple[ContractPolicyOverride, ...],
+    ) -> RuntimeProfile:
+        """Resolve a stored profile for execution without rewriting its history."""
+        instances = self.read_instances()
+        if profile.profile_id == "profile-default":
+            policies = self._resolve_policy_source_orders(instances, default_policies)
+            return replace(profile, source_instances=instances, contract_policy_overrides=policies)
+        # Resolve legacy package names against the profile's own instances for
+        # execution. Draft-only instances are added only by an explicit publish.
+        policies = self._resolve_policy_source_orders(profile.source_instances, profile.contract_policy_overrides)
+        policies = self._merge_missing_default_policies(policies, default_policies)
+        return replace(profile, contract_policy_overrides=policies)
+
     def write_profiles(self, profiles: tuple[RuntimeProfile, ...]) -> None:
         self._write_json(self._profiles_path, [item.to_dict() for item in profiles])
 
@@ -229,9 +245,11 @@ class RuntimeConfigStore:
     ) -> RuntimeProfile:
         if profile.profile_id == "profile-default":
             return replace(profile, source_instances=instances, contract_policy_overrides=default_policies)
-        policies = self._resolve_policy_source_orders(profile.source_instances, profile.contract_policy_overrides)
-        policies = self._merge_missing_default_policies(policies, default_policies)
-        return replace(profile, contract_policy_overrides=policies)
+        # Published profiles are immutable historical snapshots. Keep their
+        # source identities and policy order even when the current install no
+        # longer has one of the referenced instances. Draft/default state is
+        # reconciled separately above, and a new publish validates additions.
+        return profile
 
     def _resolve_policy_source_orders(
         self,

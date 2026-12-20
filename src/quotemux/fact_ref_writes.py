@@ -10,6 +10,7 @@ from quotemux.infra.common import format_date_value, format_datetime_value, norm
 from quotemux.infra.db.client import _acquire_connection, _release_connection, execute_many, execute_many_with_migration_journal, execute_sql, query_dataframe
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 from quotemux.stock_reference_authority import ensure_stock_reference_authority_schema
+from quotemux.stock_scope import stock_in_scope
 from quotemux.strict_read import reject_in_strict_public_read
 
 
@@ -197,7 +198,7 @@ def _upsert_stock_daily(items: Sequence[StockQuoteItem]) -> bool:
             continue
         code = normalize_stock_code(item.code).zfill(6)
         trade_date = format_date_value(item.trade_time)
-        if code == "" or trade_date == "":
+        if code == "" or trade_date == "" or not stock_in_scope(code):
             continue
         daily_codes.append(code)
         optional_values = tuple(getattr(item, column_name) for column_name in optional_columns)
@@ -299,7 +300,7 @@ def _upsert_stock_adj_factors(items: Sequence[object]) -> bool:
         code = normalize_stock_code(str(getattr(item, "code", ""))).zfill(6)
         trade_date = format_date_value(str(getattr(item, "trade_date", "")))
         factor = getattr(item, "adj_factor", None)
-        if code == "" or trade_date == "" or factor is None:
+        if code == "" or trade_date == "" or factor is None or not stock_in_scope(code):
             continue
         try:
             factor_value = float(factor)
@@ -333,7 +334,7 @@ def _upsert_stock_money_flow_snapshot(items: Sequence[object]) -> bool:
     for item in items:
         code = normalize_stock_code(str(getattr(item, "code", ""))).zfill(6)
         trade_date = format_date_value(str(getattr(item, "trade_date", "")))
-        if code == "" or trade_date == "":
+        if code == "" or trade_date == "" or not stock_in_scope(code):
             continue
         params.append(
             (
@@ -444,7 +445,7 @@ def _complete_stock_1m_items(items: Sequence[StockQuoteItem]) -> list[StockQuote
             continue
         code = normalize_stock_code(item.code).zfill(6)
         trade_time = format_datetime_value(item.trade_time, "1m")
-        if code == "" or len(trade_time) < 19:
+        if code == "" or len(trade_time) < 19 or not stock_in_scope(code):
             continue
         bar_time = trade_time[11:19]
         if bar_time not in expected_times:
@@ -470,7 +471,7 @@ def _upsert_stock_intraday(items: Sequence[StockQuoteItem]) -> bool:
             continue
         code = normalize_stock_code(item.code).zfill(6)
         trade_time = format_datetime_value(item.trade_time, item.freq)
-        if code == "" or trade_time == "":
+        if code == "" or trade_time == "" or not stock_in_scope(code):
             continue
         open_price, high_price, low_price, close_price = item.open, item.high, item.low, item.close
         if open_price is not None and high_price is not None and low_price is not None and close_price is not None:

@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from quotemux.infra.common import normalize_stock_code, stock_market_name
 from quotemux.infra.db import client as db_client
 from quotemux.source_packages.registry import get_default_source_package_registry
+from quotemux.stock_scope import stock_in_scope
 from quotemux.strict_read import reject_in_strict_public_read
 
 
@@ -638,7 +639,14 @@ class LiveBarIngestor:
             raise ValueError(f"current Bar frequency is unsupported: {request.freq}")
         current_minute = effective_now.replace(second=0, microsecond=0)
         target_interval = current_minute.replace(minute=(current_minute.minute // 30) * 30) if request.freq == "30m" else current_minute
-        codes = tuple(dict.fromkeys(normalize_stock_code(code).zfill(6) for code in request.codes if normalize_stock_code(code)))
+        codes = tuple(
+            dict.fromkeys(
+                normalized
+                for code in request.codes
+                for normalized in (normalize_stock_code(code).zfill(6),)
+                if normalized and stock_in_scope(normalized)
+            )
+        )
         provider_result = self._provider.fetch(codes, effective_now, request.freq) if request.freq != "1m" else self._provider.fetch(codes, effective_now)
         observed_at = _as_shanghai(self._clock())
         bars_by_code = {bar.code: bar for bar in provider_result.bars if bar.freq == request.freq and _as_shanghai(bar.interval_start) == target_interval}

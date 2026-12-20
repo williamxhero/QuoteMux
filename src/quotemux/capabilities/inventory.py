@@ -192,6 +192,7 @@ INTERNAL_CAPABILITY_IDS = (
     "stocks.factors.adj.snapshot",
     "stocks.indicators.price_band_snapshot",
     "stocks.finance.report_disclosures",
+    "stocks.trades.transactions",
 )
 
 _API_PATHS_BY_CAPABILITY: dict[str, list[str]] = {}
@@ -222,6 +223,8 @@ def _infer_result_shape(capability_id: str) -> str:
     if capability_id == "markets.events.news":
         return RESULT_SHAPE_EVENT_STREAM
     if capability_id == "stocks.factors.strategy_window":
+        return RESULT_SHAPE_TIME_SERIES
+    if capability_id == "stocks.trades.transactions":
         return RESULT_SHAPE_TIME_SERIES
     if capability_id == "concepts.alias.resolve":
         return RESULT_SHAPE_SINGLE_RECORD
@@ -272,6 +275,8 @@ def _infer_key_fields(capability_id: str) -> tuple[str, ...]:
         return ("code",)
     if capability_id.startswith("stocks.quotes."):
         return ("code", "trade_time", "freq")
+    if capability_id == "stocks.trades.transactions":
+        return ("code", "trade_date", "sequence")
     if capability_id in {"stocks.indicators.money_flow", "stocks.indicators.money_flow.snapshot"}:
         return ("code", "trade_date", "view")
     if capability_id.startswith("stocks.profile."):
@@ -322,6 +327,8 @@ def _infer_key_fields(capability_id: str) -> tuple[str, ...]:
 
 
 def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
+    if capability_id == "stocks.trades.transactions":
+        return ("mootdx",)
     if capability_id in {
         "futures.contracts.catalog",
         "futures.contracts.main_mapping",
