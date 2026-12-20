@@ -290,6 +290,17 @@ class StockMoneyFlowSourceNativeItem(ApiModel):
     active_sell_xl_l_m_amount: float | None = None
 
 
+class StockDividendSourceNativeItem(ApiModel):
+    """Provider-native dividend candidate observation."""
+
+    code: str
+    trade_date: str
+    source: str
+    candidate_field: str
+    candidate_value: float | None = None
+    status: str = ""
+
+
 class StockMarginItem(ApiModel):
     code: str
     trade_date: str
