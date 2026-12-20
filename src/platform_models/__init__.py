@@ -120,6 +120,16 @@ class StockQuoteItem(ApiModel):
     is_st: bool = False
 
 
+class StockDailyNoTradeItem(ApiModel):
+    code: str
+    trade_time: str
+    freq: str = "1d"
+    volume: float = 0.0
+    amount: float = 0.0
+    trade_status: str = "no_trade"
+    source: str = ""
+
+
 class StockQuoteCodeSummary(ApiModel):
     code: str
     row_count: int
