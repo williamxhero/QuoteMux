@@ -98,6 +98,8 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     # Source-native candidate research is explicit-only and never scheduled.
     _policy("stocks.indicators.money_flow.source_native", False, "daily", 30),
     _policy("stocks.indicators.dividend_source_native", False, "daily", 30),
+    _policy("stocks.finance.pytdx_finance_info_source_native", False, "daily", 30),
+    _policy("stocks.corporate_actions.pytdx_xdxr_source_native", False, "daily", 30),
     _policy("stocks.indicators.margin.snapshot", False, "daily", 365),
     _policy("stocks.indicators.premarket", True, "daily", 30),
     _policy("stocks.indicators.risk_flags", True, "daily", 180),

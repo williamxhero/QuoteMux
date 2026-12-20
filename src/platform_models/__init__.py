@@ -301,6 +301,37 @@ class StockDividendSourceNativeItem(ApiModel):
     status: str = ""
 
 
+class StockPytdxFinanceInfoItem(ApiModel):
+    """Raw PyTDX finance-info candidate for one SH/SZ A-share security."""
+
+    code: str
+    market: str
+    target_date: str
+    source: str
+    updated_date: str
+    updated_on_or_before_target: bool
+    raw_finance_info: dict[str, float | int | str | None]
+    candidate_status: str = "candidate"
+
+
+class StockPytdxXdxrItem(ApiModel):
+    """As-of PyTDX XDXR share-change candidate for one SH/SZ A-share security."""
+
+    code: str
+    market: str
+    trade_date: str
+    source: str
+    last_capital_change_event_date: str
+    target_date_asof_candidate: bool
+    source_event_count: int
+    tdx_total_share_before_event: float | None = None
+    tdx_total_share_after_event: float | None = None
+    tdx_float_share_before_event: float | None = None
+    tdx_float_share_after_event: float | None = None
+    tdx_share_unit_hint: str = ""
+    candidate_status: str = "candidate"
+
+
 class StockMarginItem(ApiModel):
     code: str
     trade_date: str
