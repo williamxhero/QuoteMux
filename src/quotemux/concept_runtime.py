@@ -505,7 +505,8 @@ class QuoteMuxConceptRuntime:
         for concept_id in concept_ids:
             concept_items: list[ConceptQuoteItem] = []
             aliases = self._concept_aliases(concept_id, trade_date or start_date or end_date, "concepts.quotes.daily", CONCEPT_QUOTES_SOURCE_ORDER)
-            for alias in _crawler_provider_aliases(aliases):
+            crawler_aliases = _crawler_provider_aliases(aliases) if self._settings.is_source_enabled("crawler_provider") else ()
+            for alias in crawler_aliases:
                 raw_items = _source_package_call("crawler_provider", "get_concept_quotes", [f"{alias.board_type}:{alias.board_code}"], freq, trade_date, start_date, end_date, start_time, end_time, count)
                 if isinstance(raw_items, list):
                     concept_items.extend(_rewrite_provider_quote_items([item for item in raw_items if isinstance(item, BoardQuoteItem)], alias))
@@ -551,7 +552,8 @@ class QuoteMuxConceptRuntime:
             return local_items
         aliases = self._concept_aliases(concept_id, trade_date, "concepts.members", CONCEPT_MEMBERS_SOURCE_ORDER)
         items: list[ConceptMemberItem] = []
-        for alias in _crawler_provider_aliases(aliases):
+        crawler_aliases = _crawler_provider_aliases(aliases) if self._settings.is_source_enabled("crawler_provider") else ()
+        for alias in crawler_aliases:
             try:
                 raw_items = _timed_source_package_call(self._settings, "concepts.members", "crawler_provider", "get_concept_members", f"{alias.board_type}:{alias.board_code}", trade_date)
             except Exception:
