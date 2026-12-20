@@ -2950,7 +2950,7 @@ class QuoteMuxCaptureJob:
             failed_batches.append({"request_identity": {}, "error": "股票 1m 分钟线本轮未写入 fact.stock_bar_1m"})
         if policy.capability_id == "stocks.catalog" and requests != () and row_count == 0:
             failed_batches.append({"request_identity": {}, "error": "股票目录权威刷新未返回任何数据"})
-        if policy.capability_id in {"concepts.quotes.daily", "boards.quotes.daily"} and requests != () and row_count == 0:
+        if policy.capability_id in {"concepts.quotes.daily", "boards.quotes.daily", "indexes.quotes.daily"} and requests != () and row_count == 0:
             failed_batches.append({"request_identity": {}, "error": f"{policy.capability_id} 本轮未获取到任何数据"})
         if policy.capability_id in {"concepts.quotes.daily", "boards.quotes.daily"} and row_count > 0 and coverage_count == 0:
             failed_batches.append({"request_identity": {}, "error": f"{policy.capability_id} 本轮未写入事实表"})
