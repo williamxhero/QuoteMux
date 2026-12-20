@@ -794,8 +794,11 @@ def _read_alias_groups(trade_date: str) -> list[ConceptAliasGroupItem]:
             members_by_id.setdefault(concept_id, []).append(
                 ConceptAliasGroupMemberItem(
                     provider=str(row.get("provider", "")),
-                    provider_concept_type=str(row.get("provider_concept_type", "")),
-                    provider_concept_code=str(row.get("provider_concept_code", "")),
+                    # Older materialized views exposed the same identities as
+                    # board_type/board_code. Preserve that read compatibility
+                    # while preferring the normalized column names.
+                    provider_concept_type=str(row.get("provider_concept_type") or row.get("board_type", "")),
+                    provider_concept_code=str(row.get("provider_concept_code") or row.get("board_code", "")),
                     provider_concept_name=str(row.get("provider_concept_name", "")),
                     start_date=str(row.get("start_date", "")),
                     end_date=str(row.get("end_date", "")),
