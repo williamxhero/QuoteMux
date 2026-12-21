@@ -278,6 +278,19 @@ class IndexQuoteItem(ApiModel):
     amount: float | None = None
 
 
+class StockTransactionItem(ApiModel):
+    """Raw historical TDX transaction observation. buyorsell is source-native."""
+
+    code: str
+    trade_date: str
+    trade_time: str
+    sequence: int
+    price: float | None = None
+    volume_lots: int | None = None
+    buyorsell: int | None = None
+    source: str = "mootdx/tdxpy"
+
+
 class StockMoneyFlowItem(ApiModel):
     code: str
     trade_date: str
@@ -286,6 +299,69 @@ class StockMoneyFlowItem(ApiModel):
     main_outflow: float | None = None
     net_inflow: float | None = None
     active_buy_amount: float | None = None
+
+
+class StockMoneyFlowSourceNativeItem(ApiModel):
+    """Provider-native money-flow fields preserved for candidate research."""
+
+    code: str
+    trade_date: str
+    source: str
+    active_buy_xl_l_m_amount: float | None = None
+    active_sell_xl_l_m_amount: float | None = None
+
+
+class StockDividendSourceNativeItem(ApiModel):
+    """Provider-native dividend candidate observation."""
+
+    code: str
+    trade_date: str
+    source: str
+    candidate_field: str
+    candidate_value: float | None = None
+    status: str = ""
+
+
+class StockVolumeRatioSourceNativeItem(ApiModel):
+    """Source-native volume-ratio candidate observation."""
+
+    code: str
+    trade_date: str
+    source: str
+    candidate_value: float | None = None
+    lookback_days: int = 0
+    status: str = ""
+
+
+class StockPytdxFinanceInfoItem(ApiModel):
+    """Raw PyTDX finance-info candidate for one SH/SZ A-share security."""
+
+    code: str
+    market: str
+    target_date: str
+    source: str
+    updated_date: str
+    updated_on_or_before_target: bool
+    raw_finance_info: dict[str, float | int | str | None]
+    candidate_status: str = "candidate"
+
+
+class StockPytdxXdxrItem(ApiModel):
+    """As-of PyTDX XDXR share-change candidate for one SH/SZ A-share security."""
+
+    code: str
+    market: str
+    trade_date: str
+    source: str
+    last_capital_change_event_date: str
+    target_date_asof_candidate: bool
+    source_event_count: int
+    tdx_total_share_before_event: float | None = None
+    tdx_total_share_after_event: float | None = None
+    tdx_float_share_before_event: float | None = None
+    tdx_float_share_after_event: float | None = None
+    tdx_share_unit_hint: str = ""
+    candidate_status: str = "candidate"
 
 
 class StockMarginItem(ApiModel):
