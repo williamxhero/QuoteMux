@@ -193,6 +193,7 @@ INTERNAL_CAPABILITY_IDS = (
     "stocks.indicators.price_band_snapshot",
     "stocks.indicators.money_flow.source_native",
     "stocks.indicators.dividend_source_native",
+    "stocks.indicators.daily_market_value_derived_candidate",
     "stocks.finance.pytdx_finance_info_source_native",
     "stocks.corporate_actions.pytdx_xdxr_source_native",
     "stocks.finance.report_disclosures",
@@ -220,6 +221,8 @@ def _default_merge_strategy(result_shape: str) -> str:
 
 def _infer_result_shape(capability_id: str) -> str:
     if capability_id == "stocks.indicators.dividend_source_native":
+        return RESULT_SHAPE_KEYED_RECORDS
+    if capability_id == "stocks.indicators.daily_market_value_derived_candidate":
         return RESULT_SHAPE_KEYED_RECORDS
     if capability_id in {"stocks.finance.pytdx_finance_info_source_native", "stocks.corporate_actions.pytdx_xdxr_source_native"}:
         return RESULT_SHAPE_KEYED_RECORDS
@@ -264,6 +267,8 @@ def _infer_result_shape(capability_id: str) -> str:
 def _infer_key_fields(capability_id: str) -> tuple[str, ...]:
     if capability_id == "stocks.indicators.dividend_source_native":
         return ("code", "trade_date", "source", "candidate_field")
+    if capability_id == "stocks.indicators.daily_market_value_derived_candidate":
+        return ("code", "trade_date")
     if capability_id == "stocks.finance.pytdx_finance_info_source_native":
         return ("code", "target_date", "source")
     if capability_id == "stocks.corporate_actions.pytdx_xdxr_source_native":
@@ -386,10 +391,12 @@ def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
         return ("tushare", "efinance", "mootdx", "akshare")
     if capability_id.startswith("markets.calendar."):
         return ("tushare", "akshare")
-    if capability_id in {"stocks.indicators.money_flow", "stocks.indicators.money_flow.batch", "stocks.indicators.money_flow.snapshot", "stocks.indicators.money_flow.source_native", "stocks.indicators.dividend_source_native", "stocks.indicators.margin.snapshot", "stocks.finance.pytdx_finance_info_source_native", "stocks.corporate_actions.pytdx_xdxr_source_native"}:
+    if capability_id in {"stocks.indicators.money_flow", "stocks.indicators.money_flow.batch", "stocks.indicators.money_flow.snapshot", "stocks.indicators.money_flow.source_native", "stocks.indicators.dividend_source_native", "stocks.indicators.daily_market_value_derived_candidate", "stocks.indicators.margin.snapshot", "stocks.finance.pytdx_finance_info_source_native", "stocks.corporate_actions.pytdx_xdxr_source_native"}:
         if capability_id == "stocks.indicators.money_flow.source_native":
             return ("historical_candidate",)
         if capability_id == "stocks.indicators.dividend_source_native":
+            return ("historical_candidate",)
+        if capability_id == "stocks.indicators.daily_market_value_derived_candidate":
             return ("historical_candidate",)
         if capability_id in {"stocks.finance.pytdx_finance_info_source_native", "stocks.corporate_actions.pytdx_xdxr_source_native"}:
             return ("historical_candidate",)
@@ -481,6 +488,8 @@ def _infer_source_order(capability_id: str) -> tuple[str, ...]:
         # participate in the default formal source order.
         return ()
     if capability_id == "stocks.indicators.dividend_source_native":
+        return ()
+    if capability_id == "stocks.indicators.daily_market_value_derived_candidate":
         return ()
     if capability_id in {"stocks.finance.pytdx_finance_info_source_native", "stocks.corporate_actions.pytdx_xdxr_source_native"}:
         return ()
