@@ -40,7 +40,15 @@ MONEY_FLOW_REQUEST_CODE_BATCH_SIZE = 10
 HL_SIGNAL_RECENT_WINDOW_DAYS = 20
 LIMIT_PRICE_TOLERANCE = 0.001
 LIMIT_ORDER_AMOUNT_CAPABILITY = "stocks.signals.limit_order_amount"
-DAILY_QUOTE_SOURCE_ORDER = ("tushare", "efinance", "mootdx", "akshare", "opentdx")
+DAILY_QUOTE_SOURCE_ORDER = (
+    "tushare",
+    "efinance",
+    "mootdx",
+    "akshare",
+    "opentdx",
+    "a_stock_data",
+    "free_stockdb",
+)
 INTRADAY_QUOTE_SOURCE_ORDER = ("opentdx", "mootdx", "efinance", "akshare", "tushare")
 
 
