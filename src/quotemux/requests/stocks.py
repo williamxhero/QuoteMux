@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from quotemux.infra.common import normalize_stock_code
+from quotemux.stock_scope import scoped_stock_code
 
 
 class StockQuotesRequest(BaseModel):
@@ -32,9 +32,10 @@ class StockQuotesRequest(BaseModel):
         items = value if isinstance(value, list) else [value]
         normalized: list[str] = []
         for item in items:
-            code = normalize_stock_code(str(item))
-            if code:
-                normalized.append(code)
+            text = str(item).strip()
+            if not text:
+                continue
+            normalized.append(scoped_stock_code(text))
         return list(dict.fromkeys(normalized))
 
 
