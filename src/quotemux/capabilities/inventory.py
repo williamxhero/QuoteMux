@@ -496,7 +496,7 @@ def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
 
 def _infer_source_order(capability_id: str) -> tuple[str, ...]:
     if capability_id == "stocks.indicators.price_band_snapshot":
-        return ()
+        return ("a_stock_data",)
     if capability_id == "stocks.indicators.money_flow.source_native":
         # Explicitly requested candidate research capability. It must never
         # participate in the default formal source order.
