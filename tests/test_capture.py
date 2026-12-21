@@ -1791,6 +1791,27 @@ def test_intraday_gap_retry_requests_only_persisted_gaps() -> None:
     assert [request.request_identity["start_date"] for request in requests] == ["2026-07-21", "2026-07-20"]
 
 
+def test_intraday_gap_queries_scope_daily_rows_to_shenzhen_and_shanghai(monkeypatch) -> None:
+    queries: list[str] = []
+
+    def query_dataframe(query: str, _params: tuple[object, ...]):
+        queries.append(query)
+        return capture.pd.DataFrame()
+
+    monkeypatch.setattr(capture, "query_dataframe", query_dataframe)
+
+    assert capture._intraday_missing_stock_codes("2026-07-20") == ()
+    assert capture._intraday_missing_universe_dates(("2026-07-20",)) == ()
+
+    assert len(queries) == 2
+    for query in queries:
+        assert "daily.market = 'SHSE'" in query
+        assert "daily.market = 'SZSE'" in query
+        assert "daily.code ~ '^(600|601|603|605|688)[0-9]{3}$'" in query
+        assert "daily.code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$'" in query
+        assert "daily.market = 'BJSE'" not in query
+
+
 def test_intraday_capture_requests_only_missing_traded_codes(monkeypatch) -> None:
     monkeypatch.setattr(capture, "_recent_trading_days", lambda window_count, now: ("2026-07-14", "2026-07-15"))
     monkeypatch.setattr(capture, "_intraday_missing_universe_dates", lambda trading_days: ())

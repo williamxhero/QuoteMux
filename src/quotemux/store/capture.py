@@ -44,6 +44,7 @@ from quotemux.reports import ContractReport
 from quotemux.requests.indexes import IndexMembersRequest, IndexQuotesRequest
 from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
+from quotemux.stock_scope import stock_market_condition
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.store.capture_gaps import CaptureGap, CaptureGapRepository
 from quotemux.store.default_update_policy import get_capability_update_policy_default
@@ -1174,11 +1175,12 @@ def _active_stock_codes(trade_date: str) -> tuple[str, ...]:
 
 def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
     frame = query_dataframe(
-        """
+        f"""
         with expected_codes as (
             select distinct daily.code
             from fact.stock_daily_1d daily
             where daily.trade_date = %s
+              and {stock_market_condition("daily")}
               and not coalesce(daily.is_suspended, false)
               and not exists (
                   select 1 from fact.stock_suspension_history suspension
@@ -1216,11 +1218,12 @@ def _intraday_missing_universe_dates(trading_days: Sequence[str]) -> tuple[str, 
     if trading_days == ():
         return ()
     frame = query_dataframe(
-        """
+        f"""
         select requested.trade_date
         from unnest(%s::date[]) as requested(trade_date)
         left join fact.stock_daily_1d daily
           on daily.trade_date = requested.trade_date
+         and {stock_market_condition("daily")}
          and not coalesce(daily.is_suspended, false)
          and not exists (
              select 1 from fact.stock_suspension_history suspension
