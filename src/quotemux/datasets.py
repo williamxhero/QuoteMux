@@ -6,7 +6,8 @@ from typing import Union
 import pandas as pd
 
 from platform_models import IndexQuoteItem, StockQuoteItem
-from quotemux.infra.common import normalize_index_code, normalize_stock_code
+from quotemux.infra.common import normalize_index_code
+from quotemux.stock_scope import scoped_stock_code
 from quotemux.runtime_core.executor import SourceInstanceExecutor, run_fallback_chain_with_report
 from quotemux.runtime_core.quality import summarize_minute_completeness, validate_quote_frame
 from quotemux.markets import QuoteMuxMarkets
@@ -156,7 +157,7 @@ class QuoteMuxDatasets:
             CONTRACT_STOCK_INTRADAY,
             [],
             ("code", "trade_time", "freq"),
-            lambda current_items: [([normalize_stock_code(code)], _trade_date_text(start_date), _trade_date_text(end_date))] if current_items == [] else [],
+            lambda current_items: [([scoped_stock_code(code)], _trade_date_text(start_date), _trade_date_text(end_date))] if current_items == [] else [],
             SourceInstanceExecutor(self._settings).build_steps(CONTRACT_STOCK_INTRADAY, handlers, ("tushare", "opentdx", "efinance", "mootdx", "akshare")),
             self._settings.get_contract_source_order(CONTRACT_STOCK_INTRADAY, ("tushare", "opentdx", "efinance", "mootdx", "akshare")),
         )
