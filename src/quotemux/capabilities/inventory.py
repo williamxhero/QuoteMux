@@ -192,6 +192,14 @@ INTERNAL_CAPABILITY_IDS = (
     "stocks.factors.adj.snapshot",
     "stocks.finance.report_disclosures",
     "stocks.indicators.price_band_snapshot",
+    "stocks.indicators.money_flow.source_native",
+    "stocks.indicators.dividend_source_native",
+    "stocks.indicators.volume_ratio_source_native",
+    "stocks.indicators.daily_market_value_derived_candidate",
+    "stocks.indicators.daily_valuation_pytdx_derived_candidate",
+    "stocks.finance.pytdx_finance_info_source_native",
+    "stocks.corporate_actions.pytdx_xdxr_source_native",
+    "stocks.trades.transactions",
 )
 
 _API_PATHS_BY_CAPABILITY: dict[str, list[str]] = {}
@@ -213,6 +221,15 @@ def _default_merge_strategy(result_shape: str) -> str:
 
 
 def _infer_result_shape(capability_id: str) -> str:
+    if capability_id in {
+        "stocks.indicators.dividend_source_native",
+        "stocks.indicators.volume_ratio_source_native",
+        "stocks.indicators.daily_market_value_derived_candidate",
+        "stocks.indicators.daily_valuation_pytdx_derived_candidate",
+        "stocks.finance.pytdx_finance_info_source_native",
+        "stocks.corporate_actions.pytdx_xdxr_source_native",
+    }:
+        return RESULT_SHAPE_KEYED_RECORDS
     if capability_id == "futures.contracts.catalog":
         return RESULT_SHAPE_REFERENCE_TABLE
     if capability_id in {"futures.contracts.main_mapping", "futures.quotes.contract.realtime"}:
@@ -222,6 +239,8 @@ def _infer_result_shape(capability_id: str) -> str:
     if capability_id == "markets.events.news":
         return RESULT_SHAPE_EVENT_STREAM
     if capability_id == "stocks.factors.strategy_window":
+        return RESULT_SHAPE_TIME_SERIES
+    if capability_id == "stocks.trades.transactions":
         return RESULT_SHAPE_TIME_SERIES
     if capability_id == "concepts.alias.resolve":
         return RESULT_SHAPE_SINGLE_RECORD
@@ -250,6 +269,19 @@ def _infer_result_shape(capability_id: str) -> str:
 
 
 def _infer_key_fields(capability_id: str) -> tuple[str, ...]:
+    if capability_id == "stocks.indicators.dividend_source_native":
+        return ("code", "trade_date", "source", "candidate_field")
+    if capability_id == "stocks.indicators.volume_ratio_source_native":
+        return ("code", "trade_date", "source")
+    if capability_id in {
+        "stocks.indicators.daily_market_value_derived_candidate",
+        "stocks.indicators.daily_valuation_pytdx_derived_candidate",
+    }:
+        return ("code", "trade_date")
+    if capability_id == "stocks.finance.pytdx_finance_info_source_native":
+        return ("code", "target_date", "source")
+    if capability_id == "stocks.corporate_actions.pytdx_xdxr_source_native":
+        return ("code", "trade_date", "source")
     if capability_id == "futures.contracts.catalog":
         return ("provider_symbol",)
     if capability_id == "futures.contracts.main_mapping":
@@ -272,6 +304,8 @@ def _infer_key_fields(capability_id: str) -> tuple[str, ...]:
         return ("code",)
     if capability_id.startswith("stocks.quotes."):
         return ("code", "trade_time", "freq")
+    if capability_id == "stocks.trades.transactions":
+        return ("code", "trade_date", "sequence")
     if capability_id in {"stocks.indicators.money_flow", "stocks.indicators.money_flow.snapshot"}:
         return ("code", "trade_date", "view")
     if capability_id == "stocks.indicators.price_band_snapshot":
@@ -324,6 +358,18 @@ def _infer_key_fields(capability_id: str) -> tuple[str, ...]:
 
 
 def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
+    if capability_id == "stocks.trades.transactions":
+        return ("mootdx", "historical_candidate")
+    if capability_id in {
+        "stocks.indicators.money_flow.source_native",
+        "stocks.indicators.dividend_source_native",
+        "stocks.indicators.volume_ratio_source_native",
+        "stocks.indicators.daily_market_value_derived_candidate",
+        "stocks.indicators.daily_valuation_pytdx_derived_candidate",
+        "stocks.finance.pytdx_finance_info_source_native",
+        "stocks.corporate_actions.pytdx_xdxr_source_native",
+    }:
+        return ("historical_candidate",)
     if capability_id in {
         "futures.contracts.catalog",
         "futures.contracts.main_mapping",
@@ -450,6 +496,17 @@ def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
 
 
 def _infer_source_order(capability_id: str) -> tuple[str, ...]:
+    if capability_id in {
+        "stocks.indicators.money_flow.source_native",
+        "stocks.indicators.dividend_source_native",
+        "stocks.indicators.volume_ratio_source_native",
+        "stocks.indicators.daily_market_value_derived_candidate",
+        "stocks.indicators.daily_valuation_pytdx_derived_candidate",
+        "stocks.finance.pytdx_finance_info_source_native",
+        "stocks.corporate_actions.pytdx_xdxr_source_native",
+        "stocks.trades.transactions",
+    }:
+        return ()
     if capability_id in DERIVED_CAPABILITY_BASE_IDS or capability_id in {"stocks.factors.strategy_window", "stocks.factors.technical", "stocks.ownership.shareholders.changes", "stocks.signals.hl"}:
         return ("derived_core",)
     if capability_id.startswith("concepts.alias."):
