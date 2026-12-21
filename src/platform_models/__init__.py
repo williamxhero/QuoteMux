@@ -301,6 +301,17 @@ class StockDividendSourceNativeItem(ApiModel):
     status: str = ""
 
 
+class StockVolumeRatioSourceNativeItem(ApiModel):
+    """Source-native volume-ratio candidate observation."""
+
+    code: str
+    trade_date: str
+    source: str
+    candidate_value: float | None = None
+    lookback_days: int = 0
+    status: str = ""
+
+
 class StockPytdxFinanceInfoItem(ApiModel):
     """Raw PyTDX finance-info candidate for one SH/SZ A-share security."""
 
