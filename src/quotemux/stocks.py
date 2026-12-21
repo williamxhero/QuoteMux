@@ -1157,7 +1157,7 @@ def _build_daily_snapshot_steps(settings: QuoteMuxSettings) -> tuple[ProviderSte
     return SourceInstanceExecutor(settings).build_steps(
         "stocks.quotes.daily_snapshot",
         handlers,
-        ("tushare", "efinance", "akshare", "mootdx", "opentdx", "a_stock_data"),
+        ("tushare", "efinance", "akshare", "mootdx", "opentdx", "a_stock_data", "free_stockdb"),
     )
 
 

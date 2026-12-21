@@ -359,7 +359,7 @@ def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
     if capability_id == "indexes.quotes.daily":
         return ("tushare", "akshare", "mootdx", "opentdx")
     if capability_id == "stocks.quotes.daily_snapshot":
-        return ("tushare", "efinance", "mootdx", "akshare", "opentdx", "a_stock_data")
+        return ("tushare", "efinance", "mootdx", "akshare", "opentdx", "a_stock_data", "free_stockdb")
     if capability_id == "stocks.indicators.price_band_snapshot":
         return ("a_stock_data",)
     if capability_id in {"indexes.members"}:
