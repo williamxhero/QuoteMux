@@ -491,6 +491,25 @@ def test_run_capture_success_status(monkeypatch) -> None:
     assert len(runtime.stocks.calls) == 1
 
 
+def test_index_capture_with_requests_and_no_rows_is_failed(monkeypatch) -> None:
+    policy = _policy(
+        capability_id="indexes.quotes.daily",
+        scope_profile=PROFILE_INDEXES_RECENT_TRADING_DAYS,
+    )
+    job = _job(policy)
+    monkeypatch.setattr(job, "_run_capture_batch", lambda request: capture._CaptureBatchResult((), 0))
+
+    result = job._execute_requests(
+        policy,
+        (capture.CaptureRequest("indexes.quotes.daily", {"index_codes": ["000300"]}),),
+    )
+
+    assert result.row_count == 0
+    assert result.failed_batches == (
+        {"request_identity": {}, "error": "indexes.quotes.daily 本轮未获取到任何数据"},
+    )
+
+
 def test_daily_capture_is_partial_when_a_provider_batch_omits_a_requested_code_date(monkeypatch) -> None:
     complete_item = StockQuoteItem(
         code="600000",
