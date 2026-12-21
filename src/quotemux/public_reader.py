@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from quotemux.infra.db.read_client import QueryBatch, ReadOnlyClient, StageCallback
 from quotemux.futures_partial_contract import DATASET_ID as _CONTRACT_PARTIAL_DATASET_ID, admitted_rows_cte
-from quotemux.stock_scope import stock_market_condition
+from quotemux.stock_scope import scoped_stock_code, stock_market_condition
 
 
 _CANONICAL_MARKET = stock_market_condition("day_rows")
@@ -368,13 +368,10 @@ def _partial_cursor_decode(value: str | None, kind: str, query_hash: str) -> dic
 
 
 def _stock_code(value: object) -> str:
-    text = str(value).strip().upper()
-    if "." in text:
-        left, right = text.split(".", 1)
-        text = right if left in {"SH", "SZ", "BJ", "SHSE", "SZSE", "BJSE"} else left
-    if len(text) != 6 or not text.isdigit():
-        raise ValueError(f"invalid stock code: {value}")
-    return text
+    try:
+        return scoped_stock_code(value)
+    except ValueError as exc:
+        raise ValueError(f"invalid stock code: {value}") from exc
 
 
 def _stock_codes(values: list[str]) -> list[str]:
