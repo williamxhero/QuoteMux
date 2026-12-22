@@ -13,7 +13,9 @@ if TYPE_CHECKING:
 
 _SH = {"SH", "SHSE", "SSE", "XSHG"}
 _SZ = {"SZ", "SZSE", "XSHE"}
-_SH_A_SHARE_PREFIXES = ("600", "601", "603", "605", "688")
+# 689xxx is the Shanghai STAR-market ordinary A-share range used by current
+# listings such as 689009. Keep it in the same scope as 688xxx.
+_SH_A_SHARE_PREFIXES = ("600", "601", "603", "605", "688", "689")
 _SZ_A_SHARE_PREFIXES = ("000", "001", "002", "003", "300", "301", "302")
 _MISSING_IDENTITY = {"", "NAN", "<NA>"}
 STOCK_FINANCIAL_MARKET_SCOPE = "SHSE,SZSE"

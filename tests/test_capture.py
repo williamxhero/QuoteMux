@@ -1825,7 +1825,7 @@ def test_intraday_gap_queries_scope_daily_rows_to_shenzhen_and_shanghai(monkeypa
     for query in queries:
         assert "daily.market = 'SHSE'" in query
         assert "daily.market = 'SZSE'" in query
-        assert "daily.code ~ '^(600|601|603|605|688)[0-9]{3}$'" in query
+        assert "daily.code ~ '^(600|601|603|605|688|689)[0-9]{3}$'" in query
         assert "daily.code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$'" in query
         assert "daily.market = 'BJSE'" not in query
 
@@ -1973,3 +1973,4 @@ def test_auction_capture_uses_one_market_wide_request_per_missing_range(monkeypa
     assert requests[0].request_identity["code"] == ""
     assert requests[0].request_identity["start_date"] == "2026-08-13"
     assert requests[0].request_identity["end_date"] == "2026-08-14"
+
