@@ -78,7 +78,7 @@ _STRATEGY_FORMAL_FINANCE_FIELDS = (
     "active_buy_amount", "active_buy_amount_proportion_all", "mean_volume_5d_to_free_float_shares",
 )
 BSE_CODE_MAPPING_CACHE_REVISION = 1
-DAILY_QUOTE_SOURCE_ORDER = ("tushare", "efinance", "mootdx", "akshare", "opentdx")
+DAILY_QUOTE_SOURCE_ORDER = ("tushare", "efinance", "mootdx", "akshare", "opentdx", "a_stock_data", "free_stockdb")
 INTRADAY_QUOTE_SOURCE_ORDER = ("opentdx", "mootdx", "efinance", "akshare", "tushare")
 _FINANCE_HISTORY_CACHE_READABLE = """
     with required(table_name, columns) as (values
@@ -1157,7 +1157,7 @@ def _build_daily_snapshot_steps(settings: QuoteMuxSettings) -> tuple[ProviderSte
     return SourceInstanceExecutor(settings).build_steps(
         "stocks.quotes.daily_snapshot",
         handlers,
-        ("tushare", "efinance", "akshare", "mootdx", "opentdx", "a_stock_data"),
+        ("tushare", "efinance", "akshare", "mootdx", "opentdx", "a_stock_data", "free_stockdb"),
     )
 
 

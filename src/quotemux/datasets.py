@@ -355,11 +355,11 @@ class QuoteMuxDatasets:
             SourceInstanceExecutor(self._settings).build_steps(
                 CONTRACT_STOCK_DAILY,
                 handlers,
-                ("tushare", "efinance", "mootdx", "akshare", "opentdx", "a_stock_data"),
+                ("tushare", "efinance", "mootdx", "akshare", "opentdx", "a_stock_data", "free_stockdb"),
             ),
             self._settings.get_contract_source_order(
                 CONTRACT_STOCK_DAILY,
-                ("tushare", "efinance", "mootdx", "akshare", "opentdx", "a_stock_data"),
+                ("tushare", "efinance", "mootdx", "akshare", "opentdx", "a_stock_data", "free_stockdb"),
             ),
         )
         filled_frame = _stock_items_to_frame(merged_items)
