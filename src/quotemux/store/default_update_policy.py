@@ -94,6 +94,16 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     _policy("stocks.indicators.money_flow", False, "daily", 180),
     _policy("stocks.indicators.money_flow.batch", True, "daily", 180),
     _policy("stocks.indicators.money_flow.snapshot", False, "daily", 180),
+    # Source-native and derived candidate capabilities remain opt-in research
+    # inputs and are excluded from scheduled formal capture.
+    _policy("stocks.indicators.money_flow.source_native", False, "daily", 30),
+    _policy("stocks.indicators.dividend_source_native", False, "daily", 30),
+    _policy("stocks.indicators.volume_ratio_source_native", False, "daily", 30),
+    _policy("stocks.indicators.daily_market_value_derived_candidate", False, "daily", 30),
+    _policy("stocks.indicators.daily_valuation_pytdx_derived_candidate", False, "daily", 30),
+    _policy("stocks.finance.pytdx_finance_info_source_native", False, "daily", 30),
+    _policy("stocks.corporate_actions.pytdx_xdxr_source_native", False, "daily", 30),
+    _policy("stocks.trades.transactions", False, "daily", 30),
     _policy("stocks.indicators.margin.snapshot", False, "daily", 365),
     _policy("stocks.indicators.premarket", True, "daily", 30),
     _policy("stocks.indicators.price_band_snapshot", False, "daily", 0),
@@ -114,6 +124,9 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     _policy("stocks.profile.name_history", False, "daily", 365),
     _policy("stocks.quotes.auctions", True, "daily", 30),
     _policy("stocks.quotes.daily", True, "daily", 30),
+    # Explicit no-trade placeholders are an internal read capability and stay
+    # out of scheduled capture while retaining a stable default policy.
+    _policy("stocks.quotes.daily_no_trade", False, "daily", 30),
     _policy("stocks.quotes.daily_snapshot", True, "daily", 30),
     _policy("stocks.quotes.intraday", True, "daily", CACHE_NEVER_EXPIRE_TTL_DAYS),
     _policy("stocks.reference.bse_code_mappings", False, "monthly", CACHE_NEVER_EXPIRE_TTL_DAYS),
