@@ -201,6 +201,7 @@ INTERNAL_CAPABILITY_IDS = (
     "stocks.corporate_actions.pytdx_xdxr_source_native",
     "stocks.trades.transactions",
     "stocks.quotes.daily_no_trade",
+    "stocks.quotes.daily_candidate_partial",
 )
 
 _API_PATHS_BY_CAPABILITY: dict[str, list[str]] = {}
@@ -359,6 +360,8 @@ def _infer_key_fields(capability_id: str) -> tuple[str, ...]:
 
 
 def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
+    if capability_id == "stocks.quotes.daily_candidate_partial":
+        return ("historical_partial_candidate",)
     if capability_id == "stocks.quotes.daily_no_trade":
         return ("a_stock_data",)
     if capability_id == "stocks.trades.transactions":
@@ -499,6 +502,10 @@ def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
 
 
 def _infer_source_order(capability_id: str) -> tuple[str, ...]:
+    if capability_id == "stocks.quotes.daily_candidate_partial":
+        # Explicit development/backtest candidate capability. It must never
+        # participate in the formal daily source order.
+        return ()
     if capability_id in {
         "stocks.indicators.money_flow.source_native",
         "stocks.indicators.dividend_source_native",
