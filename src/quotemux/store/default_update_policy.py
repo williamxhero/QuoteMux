@@ -124,6 +124,8 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     _policy("stocks.profile.name_history", False, "daily", 365),
     _policy("stocks.quotes.auctions", True, "daily", 30),
     _policy("stocks.quotes.daily", True, "daily", 30),
+    # Partial historical candidate capture is opt-in and never formal scheduled capture.
+    _policy("stocks.quotes.daily_candidate_partial", False, "daily", 30),
     # Explicit no-trade placeholders are an internal read capability and stay
     # out of scheduled capture while retaining a stable default policy.
     _policy("stocks.quotes.daily_no_trade", False, "daily", 30),
