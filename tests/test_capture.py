@@ -5,6 +5,7 @@ from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
 import pytest
+import pandas as pd
 from platform_models import (
     ConceptQuoteItem,
     FutureContractCatalogItem,
@@ -1255,6 +1256,23 @@ def test_daily_snapshot_default_source_order_includes_alternate_full_market_prov
         "opentdx",
         "a_stock_data",
     )
+
+
+def test_active_stock_codes_filters_beijing_codes_from_legacy_frame(monkeypatch) -> None:
+    monkeypatch.setattr(
+        capture,
+        "load_stock_active_codes_frame",
+        lambda _trade_date: pd.DataFrame(
+            [
+                {"code": "000001"},
+                {"code": "920001"},
+                {"code": "430001"},
+                {"code": "600000"},
+            ]
+        ),
+    )
+
+    assert capture._active_stock_codes("2026-11-19") == ("000001", "600000")
 
 
 def test_report_period_requests_only_build_missing_periods(monkeypatch) -> None:

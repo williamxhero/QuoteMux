@@ -44,7 +44,7 @@ from quotemux.reports import ContractReport
 from quotemux.requests.indexes import IndexMembersRequest, IndexQuotesRequest
 from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
-from quotemux.stock_scope import stock_market_condition
+from quotemux.stock_scope import stock_in_scope, stock_market_condition
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.store.capture_gaps import CaptureGap, CaptureGapRepository
 from quotemux.store.default_update_policy import get_capability_update_policy_default
@@ -1170,7 +1170,12 @@ def _active_stock_codes(trade_date: str) -> tuple[str, ...]:
     frame = load_stock_active_codes_frame(trade_date)
     if _is_empty_dataframe(frame):
         return ()
-    return tuple(str(row["code"]) for row in frame.to_dict("records") if str(row["code"]) != "")
+    return tuple(
+        code
+        for row in frame.to_dict("records")
+        for code in (str(row["code"]).strip(),)
+        if code and stock_in_scope(code)
+    )
 
 
 def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
