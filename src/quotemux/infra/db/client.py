@@ -234,6 +234,9 @@ def _query_dataframe_once(query: str, params: tuple[object, ...]) -> pd.DataFram
     connection = _acquire_connection()
     try:
         with connection.cursor() as cursor:
+            statement_timeout_ms = _int_env("MHK_DB_STATEMENT_TIMEOUT_MS", 0)
+            if statement_timeout_ms > 0:
+                cursor.execute("set local statement_timeout = %s", (statement_timeout_ms,))
             cursor.execute(query, params)
             rows = cursor.fetchall()
         connection.rollback()
