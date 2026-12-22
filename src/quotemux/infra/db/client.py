@@ -233,7 +233,11 @@ def _query_dataframe_once(query: str, params: tuple[object, ...]) -> pd.DataFram
         with connection.cursor() as cursor:
             statement_timeout_ms = _int_env("MHK_DB_STATEMENT_TIMEOUT_MS", 0)
             if statement_timeout_ms > 0:
-                cursor.execute("set local statement_timeout = %s", (statement_timeout_ms,))
+                # PostgreSQL utility statements do not accept bind parameters
+                # for the timeout value. The value has already been parsed as
+                # an integer, so interpolating it here is safe and keeps the
+                # statement local to this transaction.
+                cursor.execute(f"set local statement_timeout = {statement_timeout_ms}")
             cursor.execute(query, params)
             rows = cursor.fetchall()
         connection.rollback()
