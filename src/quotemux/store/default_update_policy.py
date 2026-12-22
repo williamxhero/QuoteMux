@@ -126,6 +126,8 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     # Keep them out of scheduled capture while still giving the store a stable
     # policy when it builds the default policy catalog for all capabilities.
     _policy("stocks.quotes.daily_no_trade", False, "daily", 30),
+    # Partial historical candidates are explicit-only research inputs.
+    _policy("stocks.quotes.daily_candidate_partial", False, "daily", 30),
     _policy("stocks.quotes.daily_snapshot", True, "daily", 30),
     _policy("stocks.quotes.intraday", True, "daily", CACHE_NEVER_EXPIRE_TTL_DAYS),
     _policy("stocks.reference.bse_code_mappings", True, "monthly", CACHE_NEVER_EXPIRE_TTL_DAYS),
