@@ -115,7 +115,11 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
     store_items: list[T] = []
     store_status = "skip"
     uses_fact_ref = spec.fact_ref_writer is not None
-    cache_enabled = spec.store_enabled and not uses_fact_ref
+    # Index daily quotes need both the formal fact table and cache coverage.
+    # The cache is the read-side range planner, while the fact writer preserves
+    # the durable index read model. Other fact-backed capabilities retain their
+    # existing cache-disabled behavior.
+    cache_enabled = spec.store_enabled and (not uses_fact_ref or spec.capability_id == "indexes.quotes.daily")
     if cache_enabled:
         if spec.filter_store_payload is None:
             store_items, store_read = load_store_result(spec.capability_id, spec.store_identity, spec.model_type)
@@ -162,13 +166,18 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
         merged_items = spec.filter_items(merged_items)
     sorted_items = sort_items(merged_items, spec.sort_fields) if spec.sort_fields else merged_items
     report = ContractReport.from_fallback_report(spec.capability_id, fallback_report, spec.base_source_name, _has_items(scoped_base))
+    fact_ref_written = False
     if spec.fact_ref_writer is not None:
         provider_items = _changed_items(base_items, sorted_items, spec.key_fields)
         fact_ref_written = _write_fact_ref_items(spec.capability_id, spec.fact_ref_writer, provider_items)
-        report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale", write=fact_ref_written)
-    elif cache_enabled and (sorted_items != [] or spec.write_empty_coverage):
+    cache_written = False
+    if cache_enabled and (sorted_items != [] or spec.write_empty_coverage):
         store_write = store_result(spec.capability_id, spec.store_identity, _store_payload(spec, sorted_items), report, report.quarantine_count)
-        report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale", write=store_write.status == "write")
-    else:
-        report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale")
+        cache_written = store_write.status == "write"
+    report = report.with_store_stats(
+        partial_hit=store_status == "partial_hit",
+        miss=store_status in {"miss", "skip"},
+        stale=store_status == "stale",
+        write=fact_ref_written or cache_written,
+    )
     return sorted_items, report
