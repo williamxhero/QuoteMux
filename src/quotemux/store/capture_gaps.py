@@ -5,7 +5,7 @@ from typing import Sequence
 
 from psycopg.types.json import Jsonb
 
-from quotemux.infra.common import format_date_value
+from quotemux.infra.common import format_date_value, stock_market_name
 from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe
 from quotemux.stock_scope import stock_in_scope, stock_market_condition
 
@@ -589,9 +589,9 @@ class CaptureGapRepository:
                 missing_count, status, provider_results, retry_count, first_seen_at,
                 last_seen_at, last_attempt_at, last_error
             )
-            values (%s, '', %s, %s::date, %s, %s, %s, %s, %s, 1, now(), now(), now(), %s)
+            values (%s, %s, %s, %s::date, %s, %s, %s, %s, %s, 1, now(), now(), now(), %s)
             on conflict (capability_id, code, trade_date) do update
-            set expected_count = excluded.expected_count,
+            set market = excluded.market, expected_count = excluded.expected_count,
                 actual_count = excluded.actual_count,
                 missing_count = excluded.missing_count,
                 status = excluded.status,
@@ -601,9 +601,11 @@ class CaptureGapRepository:
                 last_attempt_at = now(),
                 resolved_at = null,
                 last_error = excluded.last_error
+            where market_data_capture_gaps.market in ('', excluded.market)
             """,
             (
                 capability_id,
+                stock_market_name(code) if capability_id == INTRADAY_CAPABILITY_ID else "",
                 code,
                 trade_date,
                 expected_count,
@@ -627,18 +629,20 @@ class CaptureGapRepository:
                 missing_count, status, provider_results, retry_count, first_seen_at,
                 last_seen_at, last_attempt_at, last_error
             )
-            values (%s, '', %s, %s::date, 240, 0, 240, %s, %s, 1, now(), now(), now(), %s)
+            values (%s, %s, %s, %s::date, 240, 0, 240, %s, %s, 1, now(), now(), now(), %s)
             on conflict (capability_id, code, trade_date) do update
-            set status = excluded.status,
+            set market = excluded.market, status = excluded.status,
                 provider_results = excluded.provider_results,
                 retry_count = market_data_capture_gaps.retry_count + 1,
                 last_seen_at = now(),
                 last_attempt_at = now(),
                 resolved_at = null,
                 last_error = excluded.last_error
+            where market_data_capture_gaps.market in ('', excluded.market)
             """,
             (
                 capability_id,
+                stock_market_name(code) if capability_id == INTRADAY_CAPABILITY_ID else "",
                 code,
                 trade_date,
                 GAP_SYSTEM_FAILED,

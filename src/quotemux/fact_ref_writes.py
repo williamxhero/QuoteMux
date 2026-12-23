@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from itertools import chain
 
 from pydantic import BaseModel
 
 from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, stock_market_name
-from quotemux.infra.db.client import _acquire_connection, _release_connection, execute_many, execute_many_with_migration_journal, execute_sql, query_dataframe
+from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 from quotemux.stock_reference_authority import ensure_stock_reference_authority_schema
 from quotemux.stock_scope import daily_observation, daily_trade_evidence, invalid_daily_volume, scoped_stock_item_code, stock_in_scope
@@ -477,42 +478,52 @@ def _repair_stock_daily_metrics(codes: Sequence[str]) -> bool:
     return execute_sql(_STOCK_DAILY_METRICS_REPAIR_SQL, (list(codes),))
 
 
-def _complete_stock_1m_items(items: Sequence[StockQuoteItem]) -> list[StockQuoteItem]:
+def _complete_stock_1m_days(items: Sequence[StockQuoteItem]) -> dict[tuple[str, str], dict[str, StockQuoteItem]]:
     expected_times = set(EXPECTED_INTRADAY_BAR_TIMES["1m"])
     grouped: dict[tuple[str, str], dict[str, StockQuoteItem]] = {}
+    invalid_days: set[tuple[str, str]] = set()
     for item in items:
-        if item.freq != "1m" or None in (item.open, item.high, item.low, item.close, item.amount):
+        if item.freq != "1m" or not stock_in_scope(item.code):
             continue
-        code = normalize_stock_code(item.code).zfill(6)
+        code = scoped_stock_item_code(item)
         trade_time = format_datetime_value(item.trade_time, "1m")
-        if code == "" or len(trade_time) < 19 or not stock_in_scope(code):
+        if code == "" or len(trade_time) < 19:
             continue
         bar_time = trade_time[11:19]
         if bar_time not in expected_times:
             continue
-        grouped.setdefault((code, trade_time[:10]), {})[bar_time] = item
-
-    complete_items: list[StockQuoteItem] = []
-    for key in sorted(grouped):
-        day_items = grouped[key]
-        if set(day_items) != expected_times:
+        key = (code.zfill(6), trade_time[:10])
+        if None in (item.open, item.high, item.low, item.close, item.amount):
+            invalid_days.add(key)
             continue
-        # 事实表只接收完整交易日，避免 provider 短暂失败留下分钟碎片。
-        complete_items.extend(day_items[bar_time] for bar_time in EXPECTED_INTRADAY_BAR_TIMES["1m"])
-    return complete_items
+        grouped.setdefault(key, {})[bar_time] = item
+
+    # Every key admitted above is on the grid; a full key count means a full day.
+    return {key: day for key, day in grouped.items() if key not in invalid_days and len(day) == len(expected_times)}
 
 
-def _upsert_stock_intraday(items: Sequence[StockQuoteItem]) -> bool:
+class StockIntradayCommitUnknown(RuntimeError):
+    def __init__(self, xid: str):
+        self.xid = xid
+        super().__init__(f"stock intraday commit outcome unknown: xid={xid}")
+
+
+def write_stock_intraday(items: Sequence[StockQuoteItem]) -> set[tuple[str, str]] | None:
+    """Return confirmed 1m keys or None on failure; raise when commit is unknown."""
+    reject_in_strict_public_read("fact_write:stocks.quotes.intraday")
+    complete_days = _complete_stock_1m_days(items)
     params_1m: list[tuple[object, ...]] = []
     params_30m: list[tuple[object, ...]] = []
-    writable_items = _complete_stock_1m_items(items) + [item for item in items if item.freq == "30m"]
+    writable_items = chain(
+        (complete_days[key][bar_time] for key in sorted(complete_days) for bar_time in EXPECTED_INTRADAY_BAR_TIMES["1m"]),
+        (item for item in items if item.freq == "30m" and stock_in_scope(item.code)),
+    )
     for item in writable_items:
-        if item.freq not in {"1m", "30m"}:
-            continue
-        code = normalize_stock_code(item.code).zfill(6)
+        code = scoped_stock_item_code(item)
         trade_time = format_datetime_value(item.trade_time, item.freq)
-        if code == "" or trade_time == "" or not stock_in_scope(code):
+        if code == "" or trade_time == "":
             continue
+        code = code.zfill(6)
         open_price, high_price, low_price, close_price = item.open, item.high, item.low, item.close
         if open_price is not None and high_price is not None and low_price is not None and close_price is not None:
             open_price, high_price, low_price, close_price = _normalized_ohlc(
@@ -550,42 +561,81 @@ def _upsert_stock_intraday(items: Sequence[StockQuoteItem]) -> bool:
             amount = excluded.amount,
             loaded_at = now()
     """
-    query_30m = query_1m.replace("fact.stock_bar_1m", "fact.stock_bar_30m")
-    if not execute_many_with_migration_journal(
-        query_1m,
-        params_1m,
-        fact_table="stock_bar_1m",
-        bar_time_index=2,
-    ) or not execute_many_with_migration_journal(
-        query_30m,
-        params_30m,
-        fact_table="stock_bar_30m",
-        bar_time_index=2,
-    ):
-        return False
-    if not params_1m:
-        return True
-    if not _refresh_stock_1m_daily_coverage(params_1m):
-        return False
-    bar_times = [str(params[2]) for params in params_1m]
-    return execute_many(
-        """
-        insert into audit.stock_bar_1m_write_event
-          (source_semantics, min_bar_time, max_bar_time, row_count)
-        values (%s, %s::timestamp, %s::timestamp, %s)
-        """,
-        [("quotemux.fact_ref_writer.complete_standard_grid", min(bar_times), max(bar_times), len(params_1m))],
-    )
+    if not params_1m and not params_30m:
+        return set()
+    if not is_db_available():
+        return None
+
+    commit_xid: str | None = None
+    committed = False
+
+    def persist() -> None:
+        nonlocal commit_xid, committed
+        connection = _acquire_connection()
+        discard = False
+        try:
+            with connection.cursor() as cursor:
+                write_journaled_fact_batch(cursor, query_1m, params_1m, "stock_bar_1m", 2)
+                if params_30m:
+                    query_30m = query_1m.replace("fact.stock_bar_1m", "fact.stock_bar_30m")
+                    write_journaled_fact_batch(cursor, query_30m, params_30m, "stock_bar_30m", 2)
+                if params_1m:
+                    _refresh_stock_1m_daily_coverage(cursor, complete_days)
+                    bar_times = [str(params[2]) for params in params_1m]
+                    cursor.execute(
+                        """
+                        insert into audit.stock_bar_1m_write_event
+                          (source_semantics, min_bar_time, max_bar_time, row_count)
+                        values (%s, %s::timestamp, %s::timestamp, %s)
+                        """,
+                        ("quotemux.fact_ref_writer.complete_standard_grid", min(bar_times), max(bar_times), len(params_1m)),
+                    )
+                commit_xid = cursor.execute("select pg_current_xact_id()::text as xid").fetchone()["xid"]
+            connection.commit()
+            committed = True
+        except BaseException:
+            # A failed COMMIT acknowledgement cannot establish that it rolled back.
+            discard = commit_xid is not None
+            try:
+                connection.rollback()
+            except Exception as exc:
+                discard = True
+                print(f"stock intraday rollback failed: {exc}")
+            raise
+        finally:
+            if discard:
+                _drop_connection(connection)
+            else:
+                _release_connection(connection)
+
+    try:
+        persist()
+    except Exception as exc:
+        print(f"stock intraday transaction or connection cleanup failed: {exc}")
+    if not committed and commit_xid is not None:
+        # Read the exact transaction, not the rows that a different batch could have written.
+        try:
+            outcome = query_dataframe("select pg_xact_status(%s::xid8) as status", (commit_xid,))
+            status = outcome.iloc[0]["status"] if not outcome.empty else None
+        except Exception as exc:
+            raise StockIntradayCommitUnknown(commit_xid) from exc
+        if status == "committed":
+            committed = True
+        elif status != "aborted":
+            raise StockIntradayCommitUnknown(commit_xid)
+    return set(complete_days) if committed else None
 
 
-def _refresh_stock_1m_daily_coverage(params_1m: Sequence[tuple[object, ...]]) -> bool:
-    affected = sorted({(str(params[0]), str(params[1]), str(params[2])[:10]) for params in params_1m})
-    if not affected:
-        return True
+def _upsert_stock_intraday(items: Sequence[StockQuoteItem]) -> bool:
+    return write_stock_intraday(items) is not None
+
+
+def _refresh_stock_1m_daily_coverage(cursor, days: Iterable[tuple[str, str]]) -> None:
+    affected = sorted((_stock_market(code), code, trade_date) for code, trade_date in days)
     markets = [market for market, _code, _trade_date in affected]
     codes = [code for _market, code, _trade_date in affected]
     trade_dates = [trade_date for _market, _code, trade_date in affected]
-    return execute_sql(
+    cursor.execute(
         """
         with affected as (
             select market, code, trade_date
