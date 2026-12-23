@@ -42,11 +42,13 @@ def _optional_column(existing_columns: set[str], column_name: str) -> str:
     return f"null as {column_name}"
 
 
-def _daily_metric_selects(existing_columns: set[str], row_alias: str, previous_close_expr: str | None = None) -> str:
+def _daily_metric_selects(existing_columns: set[str], row_alias: str, previous_close_expr: str | None = None, *, stock: bool = False) -> str:
     pre_close_value = f"{row_alias}.pre_close" if "pre_close" in existing_columns else "null"
     change_value = f"{row_alias}.change" if "change" in existing_columns else "null"
     pct_chg_value = f"{row_alias}.pct_chg" if "pct_chg" in existing_columns else "null"
-    fallback = previous_close_fallback(row_alias, previous_close_expr or f"{row_alias}.previous_close")
+    fallback = previous_close_expr or f"{row_alias}.previous_close"
+    if stock:
+        fallback = previous_close_fallback(row_alias, fallback)
     previous_close = f"coalesce({pre_close_value}, {fallback})"
     change_expr = f"coalesce({change_value}, {row_alias}.close - {previous_close})"
     pct_chg_expr = f"coalesce({pct_chg_value}, {change_expr} / nullif({previous_close}, 0) * 100)"
@@ -121,7 +123,7 @@ def load_stock_daily_frame(codes: list[str], start_date: str, end_date: str) -> 
             raw_rows.high,
             raw_rows.low,
             raw_rows.close,
-            {_daily_metric_selects(existing_columns, "raw_rows")}
+            {_daily_metric_selects(existing_columns, "raw_rows", stock=True)}
             raw_rows.volume,
             raw_rows.amount,
             raw_rows.is_suspended,
@@ -293,7 +295,7 @@ def _stock_daily_snapshot_query(*, paged: bool = False) -> str:
             day_rows.high,
             day_rows.low,
             day_rows.close,
-            {_daily_metric_selects(existing_columns, "day_rows", "previous_day.previous_close")}
+            {_daily_metric_selects(existing_columns, "day_rows", "previous_day.previous_close", stock=True)}
             day_rows.volume,
             day_rows.amount,
             day_rows.is_suspended,
@@ -361,7 +363,7 @@ def load_stock_daily_local_window_frame(start_date: str, end_date: str, limit: i
             raw_rows.high,
             raw_rows.low,
             raw_rows.close,
-            {_daily_metric_selects(existing_columns, "raw_rows")}
+            {_daily_metric_selects(existing_columns, "raw_rows", stock=True)}
             raw_rows.volume,
             raw_rows.amount,
             raw_rows.is_suspended,
