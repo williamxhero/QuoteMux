@@ -280,9 +280,11 @@ def daily_observation(alias: str, columns: set[str]) -> str:
 
 
 def valid_stock_minute(alias: str) -> str:
-    """One SQL time[] parameter supplies the full exchange minute grid."""
+    """End-labeled exchange minutes only, including exact subsecond checks."""
     return f"""(
-        {alias}.bar_time::time = any(%s::time[])
+        extract(second from {alias}.bar_time) = 0
+        and ({alias}.bar_time::time between time '09:31' and time '11:30'
+             or {alias}.bar_time::time between time '13:01' and time '15:00')
         and {alias}.low > 0 and {alias}.high < 'Infinity'::float8
         and {alias}.open between {alias}.low and {alias}.high
         and {alias}.close between {alias}.low and {alias}.high

@@ -1368,7 +1368,7 @@ def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
         where coalesce(coverage.bar_count, 0) < 240
         order by expected.code
         """,
-        (trade_date, trade_date, trade_date, list(EXPECTED_INTRADAY_BAR_TIMES["1m"])),
+        (trade_date, trade_date, trade_date),
     )
     if _is_empty_dataframe(frame):
         return ()

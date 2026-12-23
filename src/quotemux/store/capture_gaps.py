@@ -5,7 +5,6 @@ from typing import Sequence
 
 from psycopg.types.json import Jsonb
 
-from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.infra.common import format_date_value, stock_market_name
 from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe
 from quotemux.stock_scope import valid_stock_minute, intraday_daily_eligible, stock_daily_observed, stock_in_scope, stock_market_condition
@@ -491,7 +490,7 @@ class CaptureGapRepository:
                 actual_count = excluded.actual_count,
                 audited_at = now()
             """,
-            (trade_date, trade_date, trade_date, list(EXPECTED_INTRADAY_BAR_TIMES["1m"]), INTRADAY_CAPABILITY_ID, trade_date),
+            (trade_date, trade_date, trade_date, INTRADAY_CAPABILITY_ID, trade_date),
         ):
             raise RuntimeError(f"股票 1m 单日覆盖审计失败: trade_date={trade_date}")
         if not execute_sql(

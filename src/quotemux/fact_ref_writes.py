@@ -691,7 +691,7 @@ def _refresh_stock_1m_daily_coverage(cursor, days: Iterable[tuple[str, str]]) ->
             last_bar_time = excluded.last_bar_time,
             updated_at = excluded.updated_at
         """,
-        (markets, codes, trade_dates, list(EXPECTED_INTRADAY_BAR_TIMES["1m"])),
+        (markets, codes, trade_dates),
     )
     if cursor.rowcount != len(affected):
         raise RuntimeError("stock minute daily coverage incomplete")

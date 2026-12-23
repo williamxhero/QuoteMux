@@ -4,7 +4,7 @@ import pandas as pd
 
 from quotemux.infra.common import stock_market_name
 from quotemux.infra.db.client import execute_many_with_migration_journal, query_dataframe
-from quotemux.stock_scope import daily_observation as _daily_observation, previous_close_fallback, scoped_stock_item_code, stock_market_condition
+from quotemux.stock_scope import daily_observation as _daily_observation, previous_close_fallback, scoped_stock_item_code, stock_market_condition, valid_stock_minute
 
 
 def _existing_columns(table_schema: str, table_name: str) -> set[str]:
@@ -387,7 +387,7 @@ def load_stock_intraday_frame(codes: list[str], start_time: object, end_time: ob
     if freq in {"5m", "30m"}:
         return _load_stock_aggregated_bar_frame(codes, start_time, end_time, freq)
     requested_codes = sorted(set(codes))
-    where_clauses = ["bars.code = any(%s::character(6)[])", stock_market_condition("bars")]
+    where_clauses = ["bars.code = any(%s::character(6)[])", stock_market_condition("bars"), valid_stock_minute("bars")]
     params: list[object] = [requested_codes]
     if start_time is not None:
         where_clauses.append("bars.bar_time >= %s::timestamp")

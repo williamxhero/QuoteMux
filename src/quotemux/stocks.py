@@ -449,6 +449,10 @@ def _group_quote_items_by_code(items: list[StockQuoteItem], freq: str = "") -> d
 
 def _quote_time_key(item: StockQuoteItem) -> str:
     trade_time = item.trade_time.strip().replace("T", " ")
+    if item.freq == "1m" and ("." in trade_time or "," in trade_time):
+        trade_time, fraction = trade_time.replace(",", ".").split(".", 1)
+        if not fraction or fraction.strip("0"):
+            return ""
     if len(trade_time) == 16:
         trade_time += ":00"
     if (
