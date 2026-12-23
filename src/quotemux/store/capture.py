@@ -67,6 +67,14 @@ from quotemux.store.postgres import _serialize_value as _serialize_cache_payload
 from quotemux.store.runtime import observe_snapshot_store_receipt, store_result
 from quotemux.strict_read import reject_in_strict_public_read
 
+from quotemux.trading_calendar_capture import (
+    CALENDAR_AUTHORITY_KEY,
+    MARKETS as OFFICIAL_CALENDAR_MARKETS,
+    calendar_request_identity,
+    calendar_year_requests,
+    capture_official_calendar_year,
+)
+
 CAPTURE_RUNNING = "running"
 CAPTURE_SUCCESS = "success"
 CAPTURE_PARTIAL = "partial"
@@ -214,6 +222,8 @@ class CaptureExecutionResult:
     failed_batches: tuple[dict[str, object], ...]
     publication: dict[str, object] | None = None
     snapshot_receipts: tuple[dict[str, object], ...] = ()
+    deferred_batches: tuple[dict[str, object], ...] = ()
+    completed_request_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1067,7 +1077,7 @@ class CaptureRunRepository:
                     ),
                 ).fetchone()
                 if row is None:
-                    raise CaptureCheckpointError("concept quote capture terminal status could not be confirmed")
+                    raise CaptureCheckpointError("capture terminal status could not be confirmed")
                 stored = _run_from_row(row)
                 if (
                     stored.id != run.id or stored.capability_id != run.capability_id
@@ -1076,9 +1086,9 @@ class CaptureRunRepository:
                     or stored.row_count != row_count or stored.coverage_count != coverage_count
                     or stored.error_message != error_message or row["matching_detail"] is not True
                 ):
-                    raise CaptureCheckpointError("concept quote capture terminal status did not match the finished run")
+                    raise CaptureCheckpointError("capture terminal status did not match the finished run")
         except psycopg.Error as exc:
-            raise CaptureCheckpointError("concept quote capture terminal status could not be saved") from exc
+            raise CaptureCheckpointError("capture terminal status could not be saved") from exc
         return stored
 
     def update_progress(self, run_id: int, detail_json: dict[str, object]) -> bool:
@@ -1853,18 +1863,16 @@ def _is_retryable_daily_snapshot_error(error: Exception) -> bool:
 
 
 def _trading_calendar_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
-    start_year = now.year
+    exchange_time = now.astimezone(ZoneInfo("Asia/Shanghai")) if now.tzinfo is not None else now
+    start_year = exchange_time.year
     end_year = start_year + max(1, policy.window_count) - 1
-    return (
+    return tuple(
         CaptureRequest(
             capability_id,
-            {
-                "exchange": "SSE",
-                "start_date": f"{start_year}-01-01",
-                "end_date": f"{end_year}-12-31",
-                "is_open": None,
-            },
-        ),
+            calendar_request_identity(market, year, required=year == start_year),
+        )
+        for year in range(start_year, end_year + 1)
+        for market in OFFICIAL_CALENDAR_MARKETS
     )
 
 
@@ -2923,6 +2931,9 @@ class QuoteMuxCaptureJob:
         acquired_lock: object | None = None,
     ) -> dict[str, object]:
         actual_planned_time = planned_time or self._now_provider().replace(tzinfo=None)
+        scheduled_official_calendar = (
+            policy.capability_id == "markets.calendar.trading" and run_detail.get("mode") == "scheduled" and requests is None
+        )
         scheduled_concept_quotes = policy.capability_id == "concepts.quotes.daily" and run_detail.get("mode") == "scheduled"
         if scheduled_concept_quotes:
             run_detail = {
@@ -2945,13 +2956,22 @@ class QuoteMuxCaptureJob:
                     except CaptureCheckpointError:
                         # Keep the original receipt intact and run a fresh scoped window.
                         pass
-            all_requests = build_capture_requests(policy, _policy_local_now(policy, self._now_provider())) if requests is None else tuple(requests)
-            if (
+            planning_time = actual_planned_time if scheduled_official_calendar else self._now_provider()
+            all_requests = build_capture_requests(policy, _policy_local_now(policy, planning_time)) if requests is None else tuple(requests)
+            if scheduled_official_calendar or (
                 policy.capability_id == "concepts.members"
                 and run_detail.get("mode") == "scheduled"
                 and run_detail.get("checkpoint_window") is not True
             ):
                 plan = self._request_plans.get(policy.capability_id, actual_planned_time)
+                if scheduled_official_calendar:
+                    previous = self._runs.latest_for_planned_time(policy.capability_id, actual_planned_time)
+                    if previous is not None and plan is None:
+                        # Lock contention and preparation failures never dispatched a calendar request.
+                        if previous.status != CAPTURE_SKIPPED and not (
+                            previous.status == CAPTURE_FAILED and previous.detail_json.get("calendar_pre_dispatch") is True
+                        ):
+                            raise CaptureCheckpointError("previous calendar capture has no immutable official request manifest")
                 if plan is None:
                     manifest = _request_manifest(
                         policy.capability_id,
@@ -2973,6 +2993,15 @@ class QuoteMuxCaptureJob:
                     plan.manifest,
                     plan.manifest_sha256,
                 )
+                if scheduled_official_calendar:
+                    years = calendar_year_requests(tuple(request.request_identity for request in all_requests))
+                    year = _policy_local_now(policy, actual_planned_time).astimezone(ZoneInfo("Asia/Shanghai")).year
+                    if years[0].year != year:
+                        raise CaptureCheckpointError("official calendar plan year does not match scheduled occurrence")
+                    if previous is not None and previous.status == CAPTURE_SUCCESS:
+                        if previous.detail_json.get("request_manifest_sha256") != plan.manifest_sha256:
+                            raise CaptureCheckpointError("calendar success does not match its request plan")
+                        return self._run_to_dict(previous)
                 run_detail = {**run_detail, "request_manifest_sha256": plan.manifest_sha256}
             if run_detail.get("checkpoint_window") is True:
                 actual_requests = all_requests
@@ -3055,7 +3084,11 @@ class QuoteMuxCaptureJob:
                 detail_json["publication"] = result.publication
             if result.snapshot_receipts:
                 detail_json["snapshot_receipts"] = list(result.snapshot_receipts)
-            if scheduled_concept_quotes:
+            if result.completed_request_count is not None:
+                detail_json["completed_request_count"] = result.completed_request_count
+            if result.deferred_batches:
+                detail_json["deferred_batches"] = list(result.deferred_batches)
+            if scheduled_concept_quotes or scheduled_official_calendar:
                 finalizing = True
                 return self._run_to_dict(self._runs.finish_running(
                     run, status, result.row_count, result.coverage_count, error_message, detail_json,
@@ -3070,8 +3103,12 @@ class QuoteMuxCaptureJob:
             error_message = f"{prefix}({type(exc).__name__}): {exc}"[:1000]
             detail_json = {"phase": "后处理", "error": str(exc), "error_type": type(exc).__name__, "is_base_exception": is_base}
             if run is None:
+                if scheduled_official_calendar:
+                    if isinstance(exc, CaptureCheckpointError):
+                        raise
+                    detail_json["calendar_pre_dispatch"] = True
                 run = self._runs.create(policy.capability_id, CAPTURE_RUNNING, actual_planned_time, {"phase": "准备失败", **run_detail})
-            if scheduled_concept_quotes:
+            if scheduled_concept_quotes or scheduled_official_calendar:
                 return self._run_to_dict(self._runs.finish_running(
                     run, CAPTURE_FAILED, 0, 0, error_message, {**run_detail, **detail_json},
                 ))
@@ -3156,6 +3193,10 @@ class QuoteMuxCaptureJob:
         on_progress: Callable[[int, int, int, int, int], None] | None = None,
         *, scheduled_concept_quotes: bool = False,
     ) -> CaptureExecutionResult:
+        if policy.capability_id == "markets.calendar.trading" and (
+            not requests or any(CALENDAR_AUTHORITY_KEY in request.request_identity for request in requests)
+        ):
+            return self._execute_official_calendar_requests(requests, on_progress)
         row_count = 0
         coverage_count = 0
         partial_batches: list[dict[str, object]] = []
@@ -3215,6 +3256,50 @@ class QuoteMuxCaptureJob:
         if policy.capability_id in {"concepts.quotes.daily", "boards.quotes.daily"} and row_count > 0 and coverage_count == 0:
             failed_batches.append({"request_identity": {}, "error": f"{policy.capability_id} 本轮未写入事实表"})
         return CaptureExecutionResult(row_count, coverage_count, tuple(partial_batches), tuple(failed_batches), publication, tuple(snapshot_receipts))
+
+    def _execute_official_calendar_requests(
+        self,
+        requests: Sequence[CaptureRequest],
+        on_progress: Callable[[int, int, int, int, int], None] | None,
+    ) -> CaptureExecutionResult:
+        if any(request.capability_id != "markets.calendar.trading" for request in requests):
+            raise ValueError("official calendar plan contains another capability")
+        years = calendar_year_requests(tuple(request.request_identity for request in requests))
+        row_count = 0
+        completed = 0
+        receipts: list[dict[str, object]] = []
+        failures: list[dict[str, object]] = []
+        deferred: list[dict[str, object]] = []
+        for request in years:
+            try:
+                result = capture_official_calendar_year(request)
+            except Exception as exc:
+                failures.append({"year": request.year, "request_identities": request.identities, "error": str(exc)})
+            else:
+                if result.unavailable_markets:
+                    deferred.append({
+                        "year": request.year,
+                        "unavailable_markets": list(result.unavailable_markets),
+                        "reason": "official_calendar_approval_unavailable",
+                    })
+                else:
+                    for identity, receipt in zip(request.identities, result.receipts, strict=True):
+                        row_count += int(receipt["row_count"])
+                        receipts.append({"request_identity": identity, **receipt})
+            completed += len(request.identities)
+            if on_progress is not None:
+                on_progress(completed, row_count, len(receipts), 0, len(failures))
+            if failures:
+                break
+        return CaptureExecutionResult(
+            row_count,
+            len(receipts),
+            (),
+            tuple(failures),
+            snapshot_receipts=tuple(receipts),
+            deferred_batches=tuple(deferred),
+            completed_request_count=completed,
+        )
 
     def _execution_status(self, result: CaptureExecutionResult) -> str:
         if result.failed_batches != ():
