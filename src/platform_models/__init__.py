@@ -3,7 +3,7 @@
 from datetime import date, datetime
 import math
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 def _format_date_value(value: object) -> str:
@@ -118,6 +118,12 @@ class StockQuoteItem(ApiModel):
     adjust: str = "none"
     is_suspended: bool = False
     is_st: bool = False
+
+
+    @field_validator("volume", mode="before")
+    @classmethod
+    def _reject_boolean_volume(cls, value: object) -> object:
+        return None if isinstance(value, bool) else value
 
 
 class StockDailyNoTradeItem(ApiModel):

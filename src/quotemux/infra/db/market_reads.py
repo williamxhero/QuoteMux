@@ -60,6 +60,14 @@ def _canonical_stock_market_condition(row_alias: str) -> str:
     return stock_market_condition(row_alias)
 
 
+def _daily_observation(alias: str, columns: set[str]) -> str:
+    fields = ("open", "high", "low", "close", "volume", "amount")
+    evidence = [f"coalesce({alias}.{field}, 0) <> 0" for field in fields]
+    if "is_suspended" in columns:
+        evidence.append(f"{alias}.is_suspended is true")
+    return "(" + " or ".join(evidence) + ")"
+
+
 def load_stock_daily_frame(codes: list[str], start_date: str, end_date: str) -> pd.DataFrame:
     """读取正式股票日线表。"""
     if not codes:
@@ -68,6 +76,7 @@ def load_stock_daily_frame(codes: list[str], start_date: str, end_date: str) -> 
     source_where_clauses = [
         "day_rows.code = any(%s)",
         _canonical_stock_market_condition("day_rows"),
+        _daily_observation("day_rows", existing_columns),
         "(stock_ref.listed_date is null or day_rows.trade_date >= stock_ref.listed_date)",
         "(stock_ref.delisted_date is null or day_rows.trade_date <= stock_ref.delisted_date)",
     ]
@@ -279,6 +288,7 @@ def _stock_daily_snapshot_query(*, paged: bool = False) -> str:
                 {_optional_column(existing_columns, "is_st")}
             from fact.stock_daily_1d day_rows
             where day_rows.trade_date = %s::date
+              and {_daily_observation("day_rows", existing_columns)}
               and {_canonical_stock_market_condition("day_rows")}
             order by day_rows.code
             {pagination}
@@ -302,6 +312,7 @@ def _stock_daily_snapshot_query(*, paged: bool = False) -> str:
             where previous_rows.market = day_rows.market
               and previous_rows.code = day_rows.code
               and previous_rows.trade_date < day_rows.trade_date
+              and {_daily_observation("previous_rows", existing_columns)}
               {previous_close_guard}
             order by previous_rows.trade_date desc
             limit 1
@@ -347,6 +358,7 @@ def load_stock_daily_local_window_frame(start_date: str, end_date: str, limit: i
                 lag(day_rows.close) over (partition by day_rows.code order by day_rows.trade_date) as previous_close
             from fact.stock_daily_1d day_rows
             where day_rows.trade_date <= %s
+              and {_daily_observation("day_rows", existing_columns)}
               and {_canonical_stock_market_condition("day_rows")}
         )
         select
