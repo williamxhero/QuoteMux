@@ -646,6 +646,7 @@ class CaptureGapRepository:
 
     def resolve(self, capability_id: str, code: str, trade_date: str, actual_count: int) -> None:
         self._ensure_schema()
+        resolve_scope_condition = stock_market_condition("market_data_capture_gaps")
         if not execute_sql(
             """
             update market_data_capture_gaps
@@ -657,7 +658,7 @@ class CaptureGapRepository:
                 resolved_at = coalesce(resolved_at, now()),
                 last_error = ''
             where capability_id = %s and code = %s and trade_date = %s::date
-              and {stock_market_condition("market_data_capture_gaps")}
+              and """ + resolve_scope_condition + """
             """,
             (actual_count, GAP_RESOLVED, capability_id, code, trade_date),
         ):
