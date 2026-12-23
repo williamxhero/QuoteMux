@@ -654,11 +654,14 @@ class CaptureGapRepository:
 
     def resolve(self, capability_id: str, code: str, trade_date: str, actual_count: int) -> None:
         self._ensure_schema()
-        resolve_scope_condition = stock_market_condition("market_data_capture_gaps")
+        if capability_id == INTRADAY_CAPABILITY_ID and not stock_in_scope(code):
+            return
+        resolve_scope_condition = stock_market_condition("market_data_capture_gaps", allow_blank_market=True)
         if not execute_sql(
             """
             update market_data_capture_gaps
-            set actual_count = %s,
+            set market = coalesce(nullif(market, ''), %s),
+                actual_count = %s,
                 missing_count = 0,
                 status = %s,
                 last_seen_at = now(),
@@ -668,7 +671,7 @@ class CaptureGapRepository:
             where capability_id = %s and code = %s and trade_date = %s::date
               and """ + resolve_scope_condition + """
             """,
-            (actual_count, GAP_RESOLVED, capability_id, code, trade_date),
+            (stock_market_name(code), actual_count, GAP_RESOLVED, capability_id, code, trade_date),
         ):
             raise RuntimeError(f"行情缺口解决状态更新失败: code={code} trade_date={trade_date}")
 

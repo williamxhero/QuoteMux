@@ -590,6 +590,8 @@ def write_stock_intraday(items: Sequence[StockQuoteItem]) -> set[tuple[str, str]
                         """,
                         ("quotemux.fact_ref_writer.complete_standard_grid", min(bar_times), max(bar_times), len(params_1m)),
                     )
+                    if cursor.rowcount != 1:
+                        raise RuntimeError("stock minute write audit missing")
                 commit_xid = cursor.execute("select pg_current_xact_id()::text as xid").fetchone()["xid"]
             connection.commit()
             committed = True
@@ -661,6 +663,7 @@ def _refresh_stock_1m_daily_coverage(cursor, days: Iterable[tuple[str, str]]) ->
           (market, code, trade_date, row_count, first_bar_time, last_bar_time, updated_at)
         select market, code, trade_date, row_count, first_bar_time, last_bar_time, now()
         from refreshed
+        where row_count = 240
         on conflict (market, code, trade_date) do update set
             row_count = excluded.row_count,
             first_bar_time = excluded.first_bar_time,
@@ -669,6 +672,8 @@ def _refresh_stock_1m_daily_coverage(cursor, days: Iterable[tuple[str, str]]) ->
         """,
         (markets, codes, trade_dates),
     )
+    if cursor.rowcount != len(affected):
+        raise RuntimeError("stock minute daily coverage incomplete")
 
 
 def _normalized_ohlc(open_price: float, high_price: float, low_price: float, close_price: float, volume: int, amount: float) -> tuple[float, float, float, float]:

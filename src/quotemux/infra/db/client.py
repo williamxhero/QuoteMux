@@ -405,6 +405,8 @@ def write_journaled_fact_batch(
     if journal_state.has_active_journal:
         enable_explicit_range_journaling(cursor)
     cursor.executemany(query, params_list)
+    if fact_table == "stock_bar_1m" and cursor.rowcount != len(params_list):
+        raise RuntimeError(f"{fact_table} wrote {cursor.rowcount} of {len(params_list)} rows")
     if journal_state.has_active_journal:
         append_migration_range_journals(cursor, journal_state, [params[bar_time_index] for params in params_list])
 
