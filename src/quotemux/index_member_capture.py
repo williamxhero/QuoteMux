@@ -17,13 +17,12 @@ from quotemux.config_runtime.runtime import get_config_runtime
 from quotemux.migration_contracts import query as query_migration
 from quotemux.migration_contracts.query import _validate_page
 from quotemux.reports import ContractReport, SourceInstanceReport
-from quotemux.index_scope import audited_member_matches, require_member_index
-from quotemux.requests.indexes import IndexMemberIdentity, IndexMembersRequest
+from quotemux.requests.indexes import IndexMembersRequest
 from quotemux.settings import QuoteMuxSettings
 from quotemux.strict_read import reject_in_strict_public_read
 
 
-AUDIT_NAMESPACE = "indexes.members.audited.a-share.v3"
+AUDIT_NAMESPACE = "indexes.members.audited.v2"
 DATA_VERSION = "quotemux.indexes.members.v2"
 AUDIT_KEY_FIELDS = ("audit_namespace", "index_code", "audit_receipt_id", "code")
 AUDIT_SCOPE_FIELDS = ("audit_namespace", "index_code")
@@ -77,8 +76,7 @@ def snapshot_receipt(payloads: Sequence[dict[str, object]]) -> dict[str, object]
     identity = receipt.get("request_identity")
     if not isinstance(identity, dict):
         raise ValueError("audited index member request identity is missing")
-    require_member_index(identity.get("index_code"))
-    target = IndexMemberIdentity(**identity)
+    target = IndexMembersRequest(**identity)
     date.fromisoformat(target.trade_date)
     captured_at = datetime.fromisoformat(str(receipt.get("captured_at", "")))
     if captured_at.tzinfo is None or captured_at.utcoffset() != timedelta(0):
@@ -103,7 +101,7 @@ def snapshot_receipt(payloads: Sequence[dict[str, object]]) -> dict[str, object]
             or envelope.get("data_version") != DATA_VERSION
             or canonical_json_sha256(record.raw_projection) != record.raw_hash
             or data.index_code != target.index_code or data.as_of_date != target.trade_date
-            or not audited_member_matches(data.index_code, data.code, record.raw_projection) or data.code in seen or not math.isfinite(float(data.weight))
+            or data.code in seen or not math.isfinite(float(data.weight))
         ):
             raise ValueError("audited index member identity/raw evidence mismatch")
         public = _public_item(payload)
@@ -157,7 +155,6 @@ def snapshot_receipt(payloads: Sequence[dict[str, object]]) -> dict[str, object]
 
 
 def capture_members(request: IndexMembersRequest, settings: QuoteMuxSettings, store: object) -> CapturedMembers:
-    require_member_index(request.index_code)
     reject_in_strict_public_read("capture:indexes.members")
     date.fromisoformat(request.trade_date)
     policy = store.get_policy("indexes.members")
@@ -200,9 +197,6 @@ def capture_members(request: IndexMembersRequest, settings: QuoteMuxSettings, st
             data = record.data
             if data.as_of_date != request.trade_date or data.index_code != request.index_code or data.code in codes or record.source_event_id in events or not math.isfinite(float(data.weight)):
                 raise RuntimeError("indexes.members audited date/identity/duplicate mismatch")
-            # Dropping just one row would invalidate the native page digest.
-            if not audited_member_matches(data.index_code, data.code, record.raw_projection):
-                raise RuntimeError("indexes.members audited page contains an out-of-scope member")
             codes.add(data.code)
             events.add(record.source_event_id)
             payloads.append({

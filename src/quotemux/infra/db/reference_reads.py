@@ -1,11 +1,9 @@
 ﻿from __future__ import annotations
 
 import pandas as pd
-from psycopg import Cursor
 
-from quotemux.infra.common import parse_date_text
 from quotemux.infra.db.client import query_dataframe
-from quotemux.stock_scope import concept_membership_market_condition, dated_concept_stock_condition, scoped_stock_code, stock_market_condition
+from quotemux.stock_scope import stock_market_condition
 
 
 def _normalize_exchange(value: str) -> str:
@@ -20,33 +18,33 @@ def _normalize_exchange(value: str) -> str:
 
 
 def load_stock_catalog_frame(codes: list[str], name: str, market: str, listed_filter: str) -> pd.DataFrame:
-    where_clauses = ["code <> '000000'", "identity_status = 'authoritative'", stock_market_condition("stock")]
+    where_clauses = ["s.identity_status = 'authoritative'", stock_market_condition("s")]
     params: list[object] = []
     if codes:
-        where_clauses.append("code = any(%s)")
-        params.append([scoped_stock_code(code) for code in codes])
+        where_clauses.append("s.code = any(%s)")
+        params.append(codes)
     if name:
-        where_clauses.append("name ilike %s")
+        where_clauses.append("s.name ilike %s")
         params.append(f"%{name}%")
     if market:
-        where_clauses.append("market = %s")
+        where_clauses.append("s.market = %s")
         params.append(market)
     if listed_filter == "listed":
-        where_clauses.append("(delisted_date is null or delisted_date >= current_date)")
+        where_clauses.append("(s.delisted_date is null or s.delisted_date >= current_date)")
     elif listed_filter == "delisted":
-        where_clauses.append("delisted_date < current_date")
+        where_clauses.append("s.delisted_date < current_date")
     query = f"""
-        select distinct on (code)
-            market,
-            code,
-            name,
-            industry,
-            listing_board,
-            listed_date::text as listed_date,
-            delisted_date::text as delisted_date
-        from ref.stock
+        select distinct on (s.code)
+            s.market,
+            s.code,
+            s.name,
+            s.industry,
+            s.listing_board,
+            s.listed_date::text as listed_date,
+            s.delisted_date::text as delisted_date
+        from ref.stock s
         where {' and '.join(where_clauses)}
-        order by code, (delisted_date is null) desc, listed_date desc, market
+        order by s.code, (s.delisted_date is null) desc, s.listed_date desc, s.market
     """
     return query_dataframe(query, tuple(params))
 
@@ -112,14 +110,10 @@ def load_stock_active_codes_frame(trade_date: str) -> pd.DataFrame:
          and d.code = s.code
          and d.trade_date = %s
         where s.code <> '000000'
-          and {stock_market_condition("s")}
           and s.listed_date <= %s
           and (s.delisted_date is null or s.delisted_date > %s)
           and s.identity_status = 'authoritative'
-          -- B-share history is not covered by the configured stock-daily
-          -- providers with the required amount/pre-close contract.
-          and not (s.market = 'SHSE' and left(s.code, 3) = '900')
-          and not (s.market = 'SZSE' and left(s.code, 3) = '200')
+          and {stock_market_condition('s')}
         order by s.code
     """
     return query_dataframe(query, (trade_date, trade_date, trade_date, trade_date, trade_date))
@@ -193,165 +187,122 @@ def load_concept_catalog_frame(status_filter: str) -> pd.DataFrame:
     return query_dataframe(query)
 
 
-def load_concept_calendar_bounds() -> tuple[str, str]:
-    frame = query_dataframe(
-        """
-        select min(trade_date)::text as first_day, max(trade_date)::text as last_day
-        from ref.trade_calendar
-        where exchange in ('SHSE', 'SZSE') and is_open
-          and trade_date <= (current_timestamp at time zone 'Asia/Shanghai')::date
-        """
-    )
-    if frame.empty or not frame.iloc[0]["first_day"]:
-        return "", ""
-    row = frame.iloc[0]
-    return str(row["first_day"]), str(row["last_day"])
-
-
-def _concept_catalog_market_condition(concept_id: str) -> str:
-    return f"""not exists (
-        select 1 from ref.concept catalog
-        where catalog.concept_id = {concept_id}
-          and upper(btrim(coalesce(catalog.market, ''))) in
-              ('BJ', 'BSE', 'BJSE', 'XBEI', 'XBSE', 'BEIJING', '北交所', '北京证券交易所')
-    )"""
-
-
-def load_scoped_concept_alias_catalog_frame(
-    limit: int | None,
-    offset: int,
-    concept_id: str = "",
-    *,
-    start_date: str = "",
-    end_date: str = "",
-    include_unobserved: bool = False,
-    scoped_observation_history: bool = False,
-) -> pd.DataFrame:
-    return query_dataframe(
-        f"""
-        select g.concept_id, g.canonical_name, g.start_date, g.end_date
-        from derived.concept_alias_groups g
-        cross join (
-            select coalesce(nullif(%s, '')::date, (current_timestamp at time zone 'Asia/Shanghai')::date) as start_date,
-                   coalesce(nullif(%s, '')::date, (current_timestamp at time zone 'Asia/Shanghai')::date) as end_date
-        ) target
-        where g.concept_id ~ '^C[0-9]+$'
-          and (%s = '' or g.concept_id = %s)
-          and {_concept_catalog_market_condition('g.concept_id')}
-          and (
-              exists (
-                  select 1 from ref.concept_stock_membership m
-                  where m.concept_id = g.concept_id
-                    and {concept_membership_market_condition('m')}
-                    and m.valid_from <= target.end_date
-                    and (m.valid_to is null or m.valid_to >= target.start_date)
-              )
-              or (%s and not exists (
-                  select 1 from ref.concept_stock_membership observed where observed.concept_id = g.concept_id
-                    and (not %s or {concept_membership_market_condition('observed')})
-              ))
-          )
-        order by substring(g.concept_id from 2)::integer, g.concept_id
-        limit %s offset %s
-        """,
-        (start_date, end_date, concept_id, concept_id, include_unobserved, scoped_observation_history, limit, offset),
-    )
-
-
-def concept_capture_market_allowed(
-    concept_id: str, start_date: str, end_date: str, *, scoped_observation_history: bool = False,
-) -> bool:
-    return not load_scoped_concept_alias_catalog_frame(
-        1, 0, concept_id, start_date=start_date, end_date=end_date,
-        include_unobserved=True, scoped_observation_history=scoped_observation_history,
-    ).empty
-
-
-def load_active_concept_member_aliases(
-    concept_id: str, trade_date: str, *, cursor: Cursor | None = None,
-) -> tuple[tuple[str, str], ...]:
-    """Read the whole dated crawler alias set in one read-only query."""
-    day = parse_date_text(trade_date)
-    if day is None:
-        raise ValueError("概念成分别名核验缺少观察日")
-    query = f"""
-        select alias.provider_concept_type, alias.provider_concept_code,
-               coalesce(alias.start_date, '') as start_date, coalesce(alias.end_date, '') as end_date
-        from derived.concept_alias_groups g
-        join derived.concept_alias_members alias using (concept_id)
-        where g.concept_id = %s and {_concept_catalog_market_condition('g.concept_id')}
-          and alias.provider_concept_type in ('em', 'ths')
-    """
-    params = (concept_id,)
-    rows = (
-        query_dataframe(query, params).to_dict("records")
-        if cursor is None else cursor.execute(query, params).fetchall()
-    )
-    active = set()
-    for row in rows:
-        start = parse_date_text(row["start_date"].strip())
-        end = parse_date_text(row["end_date"].strip())
-        if start is not None and end is not None and start > end:
-            raise ValueError("概念成分别名有效期倒置")
-        if (start is None or start <= day) and (end is None or end >= day):
-            active.add((row["provider_concept_type"], row["provider_concept_code"]))
-    return tuple(sorted(active))
-
-
-def load_dated_concept_stock_codes(
-    codes: list[str], trade_date: str, *, exclude_bse_competitors: bool = False,
-) -> set[str]:
-    """Bind bare codes from an exact-date source to a single authoritative venue."""
-    if not codes:
-        return set()
-    condition = dated_concept_stock_condition(
-        "stock", "target.day", exclude_bse_competitors=exclude_bse_competitors,
-    )
-    frame = query_dataframe(
-        f"""
-        with target as (select %s::date as day)
-        select stock.code
-        from ref.stock stock cross join target
-        where stock.code = any(%s)
-          and {condition}
-        """,
-        (trade_date, codes),
-    )
-    return {str(row["code"]) for row in frame.to_dict("records")}
-
-
 def load_concept_members_frame(concept_id: str, trade_date: str) -> pd.DataFrame:
-    query = f"""
-        with target as (
-            select coalesce(nullif(%s, '')::date, (current_timestamp at time zone 'Asia/Shanghai')::date) as day
-        ), available_trade_date as (
-            select 1 from fact.stock_daily_1d d cross join target
-            where d.trade_date = target.day
-              and d.code ~ '^[0-9]{{6}}$' and {stock_market_condition('d')}
+    query = """
+        with available_trade_date as (
+            select 1
+            from fact.stock_daily_1d
+            where trade_date = %s::date
             limit 1
+        ),
+        target_rows as (
+            select
+                m.concept_id,
+                m.stock_market,
+                m.stock_code,
+                m.valid_from,
+                m.valid_to
+            from ref.concept_stock_membership m
+            where m.concept_id = %s
+              and m.valid_from <= %s
+              and (m.valid_to is null or m.valid_to >= %s)
+        ),
+        fallback_date as (
+            select max(m.valid_from) as valid_from
+            from ref.concept_stock_membership m
+            where m.concept_id = %s
+              and m.valid_from <= %s
+        ),
+        fallback_rows as (
+            select
+                m.concept_id,
+                m.stock_market,
+                m.stock_code,
+                m.valid_from,
+                m.valid_to
+            from ref.concept_stock_membership m
+            join fallback_date latest on latest.valid_from = m.valid_from
+            where m.concept_id = %s
+              and not exists (select 1 from target_rows)
         )
-        select distinct on (m.stock_code, m.stock_market, m.concept_id)
+        select
             m.concept_id,
             m.stock_code as code,
             coalesce(s.name, '') as name,
             m.valid_from::text as join_date
-        from ref.concept_stock_membership m cross join target
+        from (
+            select * from target_rows
+            union all
+            select * from fallback_rows
+        ) m
         left join ref.stock s on s.market = m.stock_market and s.code = m.stock_code
-        where m.concept_id = %s
-          and {_concept_catalog_market_condition('m.concept_id')}
-          and {concept_membership_market_condition('m')}
-          and m.valid_from <= target.day
-          and (m.valid_to is null or m.valid_to >= target.day)
-          and (not exists (select 1 from available_trade_date) or exists (
+        where not exists (select 1 from available_trade_date)
+           or exists (
               select 1
               from fact.stock_daily_1d d
               where d.market = m.stock_market
                 and d.code = m.stock_code
-                 and d.trade_date = target.day
-          ))
-        order by m.stock_code, m.stock_market, m.concept_id, m.valid_from
+                and d.trade_date = %s::date
+           )
+        order by m.stock_code
     """
-    return query_dataframe(query, (trade_date, concept_id))
+    return query_dataframe(query, (trade_date, concept_id, trade_date, trade_date, concept_id, trade_date, concept_id, trade_date))
+
+
+def load_derivable_concept_ids_frame(concept_ids: list[str], trade_date: str) -> pd.DataFrame:
+    if concept_ids == [] or trade_date == "":
+        return pd.DataFrame()
+    return query_dataframe(
+        """
+        with snapshot_dates as (
+            select
+                membership.concept_id,
+                coalesce(
+                    max(membership.valid_from) filter (where membership.valid_from <= %s::date),
+                    min(membership.valid_from)
+                ) as valid_from
+            from ref.concept_stock_membership membership
+            where membership.concept_id = any(%s)
+            group by membership.concept_id
+        ),
+        member_rows as (
+            select
+                membership.concept_id,
+                membership.stock_market,
+                membership.stock_code
+            from ref.concept_stock_membership membership
+            join snapshot_dates snapshot
+              on snapshot.concept_id = membership.concept_id
+             and snapshot.valid_from = membership.valid_from
+            where membership.valid_to is null or membership.valid_to >= %s::date
+        ),
+        previous_trade_date as (
+            select max(trade_date) as trade_date
+            from fact.stock_daily_1d
+            where trade_date < %s::date
+        )
+        select member_rows.concept_id
+        from member_rows
+        join fact.stock_daily_1d stock_rows
+          on stock_rows.market = member_rows.stock_market
+         and stock_rows.code = member_rows.stock_code
+         and stock_rows.trade_date = %s::date
+        join fact.stock_daily_1d previous_rows
+          on previous_rows.market = stock_rows.market
+         and previous_rows.code = stock_rows.code
+         and previous_rows.trade_date = (select trade_date from previous_trade_date)
+        where coalesce(stock_rows.is_suspended, false) = false
+          and coalesce(stock_rows.is_st, false) = false
+          and stock_rows.close is not null
+          and stock_rows.amount is not null
+          and stock_rows.amount > 0
+        group by member_rows.concept_id
+        having count(*) filter (where stock_rows.pct_chg is not null) > 0
+           and count(*) filter (where previous_rows.close is not null) > 0
+        order by member_rows.concept_id
+        """,
+        (trade_date, concept_ids, trade_date, trade_date, trade_date),
+    )
 
 
 def load_index_catalog_frame(index_codes: list[str]) -> pd.DataFrame:
@@ -401,7 +352,7 @@ def load_trade_calendar_frame(exchange: str, start_date: str, end_date: str, is_
 
 
 def load_concept_member_history_frame(concept_id: str) -> pd.DataFrame:
-    query = f"""
+    query = """
         select
             m.concept_id,
             m.stock_code as code,
@@ -411,8 +362,6 @@ def load_concept_member_history_frame(concept_id: str) -> pd.DataFrame:
         from ref.concept_stock_membership m
         left join ref.stock s on s.market = m.stock_market and s.code = m.stock_code
         where m.concept_id = %s
-          and {_concept_catalog_market_condition('m.concept_id')}
-          and {concept_membership_market_condition('m')}
         order by m.stock_code, m.valid_from
     """
     return query_dataframe(query, (concept_id,))

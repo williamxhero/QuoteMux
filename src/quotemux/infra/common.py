@@ -8,7 +8,6 @@ from pathlib import Path
 import pandas as pd
 
 from quotemux.infra.config import DATE_FORMAT, DATETIME_FORMAT
-from quotemux.stock_scope import SH_A_SHARE_PREFIXES, scoped_stock_code
 
 
 INTRADAY_RULES = {
@@ -151,24 +150,34 @@ def index_code_to_gm(code: str) -> str:
 
 
 def stock_code_to_ts(code: str) -> str:
-    if not code.strip():
+    normalized = normalize_stock_code(code)
+    if not normalized:
         return ""
-    normalized = scoped_stock_code(code)
-    return f"{normalized}.SH" if normalized.startswith(SH_A_SHARE_PREFIXES) else f"{normalized}.SZ"
+    if normalized.startswith(("4", "8", "920")):
+        return f"{normalized}.BJ"
+    if normalized.startswith(("5", "6", "9")):
+        return f"{normalized}.SH"
+    return f"{normalized}.SZ"
 
 
 def stock_code_to_gm(code: str) -> str:
-    if not code.strip():
+    normalized = normalize_stock_code(code)
+    if not normalized:
         return ""
-    normalized = scoped_stock_code(code)
-    return f"SHSE.{normalized}" if normalized.startswith(SH_A_SHARE_PREFIXES) else f"SZSE.{normalized}"
+    if normalized.startswith(("4", "8", "920")):
+        return f"BJSE.{normalized}"
+    if normalized.startswith(("5", "6", "9")):
+        return f"SHSE.{normalized}"
+    return f"SZSE.{normalized}"
 
 
 def stock_market_name(code: str) -> str:
-    if not code.strip():
-        return ""
-    normalized = scoped_stock_code(code)
-    return "SHSE" if normalized.startswith(SH_A_SHARE_PREFIXES) else "SZSE"
+    normalized = normalize_stock_code(code)
+    if normalized.startswith(("4", "8", "920")):
+        return "BJSE"
+    if normalized.startswith(("5", "6", "9")):
+        return "SHSE"
+    return "SZSE"
 
 
 @lru_cache(maxsize=256)

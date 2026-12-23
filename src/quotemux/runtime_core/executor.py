@@ -32,7 +32,6 @@ class ProviderStep(Generic[T]):
     fetcher: Callable[..., list[T]]
     source_instance_id: str = ""
     handler: str = ""
-    requires_active_instance: bool = False
 
     @property
     def step_id(self) -> str:
@@ -138,12 +137,9 @@ class SourceInstanceExecutor:
         handlers: Mapping[str, object],
         fallback_order: tuple[str, ...],
     ) -> tuple[ProviderStep[T], ...]:
-        instances = self._settings.get_contract_source_instances(contract_name, fallback_order)
-        if not instances:
-            return ()
         registry = get_default_source_package_registry()
         steps: list[ProviderStep[T]] = []
-        for instance in instances:
+        for instance in self._settings.get_contract_source_instances(contract_name, fallback_order):
             try:
                 manifest = registry.get_manifest(instance.package_id)
                 handler_name = manifest.get_handler_name_for_capability(contract_name)
@@ -162,7 +158,6 @@ class SourceInstanceExecutor:
                     fetcher=fetcher_builder(instance),
                     source_instance_id=instance.instance_id,
                     handler=handler_name,
-                    requires_active_instance=not self._settings.enabled_sources,
                 )
             )
         return tuple(steps)
@@ -293,17 +288,11 @@ def _merge_consensus_items(results: Sequence[ProviderFetchResult[T]], key_fields
     return merged_items, conflict_count
 
 
-def _fetch_step_requests(
-    contract_name: str,
-    step: ProviderStep[T],
-    requests: list[tuple[object, ...]],
-    snapshot,
-    budget: CapabilityTimeoutBudget,
-    source_instance: SourceInstanceConfig | None,
-) -> ProviderFetchResult[T]:
+def _fetch_step_requests(contract_name: str, step: ProviderStep[T], requests: list[tuple[object, ...]], snapshot, budget: CapabilityTimeoutBudget) -> ProviderFetchResult[T]:
     fetched_items: list[T] = []
     error_count = 0
     elapsed_ms = 0.0
+    source_instance = next((item for item in snapshot.source_instances if item.instance_id == step.step_id), None)
     for request in requests:
         started_at = time.perf_counter()
         try:
@@ -352,16 +341,16 @@ def _run_consensus_race_internal(
 ) -> tuple[list[T], FallbackReport]:
     snapshot = get_config_runtime().get_active_snapshot()
     budget = _start_capability_budget(contract_name)
-    ordered_steps = _order_steps(steps, source_order, snapshot.source_instances)
+    ordered_steps = _order_steps(steps, source_order)
     results: list[ProviderFetchResult[T]] = []
     merge_strategy = normalize_merge_strategy(merge_strategy)
     merged_probe_items = [item.model_copy(deep=True) for item in base_items]
-    for step, source_instance in ordered_steps:
+    for step in ordered_steps:
         requests = request_builder(merged_probe_items)
         if requests == []:
             results.append(ProviderFetchResult(step=step, items=(), request_count=0, error_count=0, elapsed_ms=0.0))
             break
-        result = _fetch_step_requests(contract_name, step, requests, snapshot, budget, source_instance)
+        result = _fetch_step_requests(contract_name, step, requests, snapshot, budget)
         results.append(result)
         if merge_strategy in {MERGE_STRATEGY_FIRST_SUCCESS, MERGE_STRATEGY_RAW_PASSTHROUGH} and result.fetched_row_count > 0:
             break
@@ -456,10 +445,11 @@ def _run_fallback_chain_internal(
     if merge_strategy != MERGE_STRATEGY_PRIORITY_FALLBACK:
         return _run_consensus_race_internal(contract_name, base_items, key_fields, request_builder, steps, ordered_names, merge_strategy)
     budget = _start_capability_budget(contract_name)
-    ordered_steps = _order_steps(steps, ordered_names, snapshot.source_instances)
+    ordered_steps = _order_steps(steps, ordered_names)
     merged_items = [item.model_copy(deep=True) for item in base_items]
     reports: list[ProviderMergeStats] = []
-    for step, source_instance in ordered_steps:
+    source_instances = {item.instance_id: item for item in snapshot.source_instances}
+    for step in ordered_steps:
         requests = request_builder(merged_items)
         if requests == []:
             record_provider_event(
@@ -501,6 +491,7 @@ def _run_fallback_chain_internal(
         for request in requests:
             started_at = time.perf_counter()
             try:
+                source_instance = source_instances.get(step.step_id)
                 fetched_items = run_provider_request(
                     contract_name,
                     step.name,
@@ -626,11 +617,7 @@ def _record_capability_timeout_result(contract_name: str, budget: CapabilityTime
     )
 
 
-def _order_steps(
-    steps: Sequence[ProviderStep[T]],
-    ordered_names: tuple[str, ...],
-    instances: tuple[SourceInstanceConfig, ...],
-) -> tuple[tuple[ProviderStep[T], SourceInstanceConfig | None], ...]:
+def _order_steps(steps: Sequence[ProviderStep[T]], ordered_names: tuple[str, ...]) -> tuple[ProviderStep[T], ...]:
     ordered: list[ProviderStep[T]] = []
     for source_id in ordered_names:
         for step in steps:
@@ -642,17 +629,7 @@ def _order_steps(
     for step in steps:
         if step not in ordered:
             ordered.append(step)
-    # Bind once against the execution snapshot. A legacy step's display name
-    # is never an instance ID, even if it happens to match one.
-    bound = []
-    for step in ordered:
-        matches = [item for item in instances if step.source_instance_id and item.instance_id == step.source_instance_id]
-        if len(matches) > 1 or (matches and not matches[0].enabled):
-            continue
-        instance = matches[0] if matches and matches[0].package_id == step.name else None
-        if instance is not None or not step.requires_active_instance:
-            bound.append((step, instance))
-    return tuple(bound)
+    return tuple(ordered)
 
 
 def _result_latest_marker(result: ProviderFetchResult[T]) -> str:

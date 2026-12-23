@@ -5,10 +5,9 @@ from typing import Sequence
 
 from psycopg.types.json import Jsonb
 
-from quotemux.stock_scope import scoped_stock_code, stock_in_scope, stock_market_condition
-from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.infra.common import format_date_value
 from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe
+from quotemux.stock_scope import stock_in_scope, stock_market_condition
 
 
 GAP_PENDING = "pending"
@@ -19,24 +18,6 @@ GAP_RESOLVED = "resolved"
 GAP_INELIGIBLE_SUSPENDED = "ineligible_suspended"
 
 INTRADAY_CAPABILITY_ID = "stocks.quotes.intraday"
-
-# Both audit and scheduled capture must count the same committed minute facts.
-# The fact primary key makes each (market, code, standard time) unique.
-STOCK_1M_FACT_COVERAGE_SQL = f"""
-    select bars.market, bars.code, count(*)::integer as bar_count
-    from fact.stock_bar_1m bars
-    where bars.bar_time >= %s::date
-      and {stock_market_condition("bars")}
-      and bars.bar_time < %s::date + interval '1 day'
-      and bars.bar_time::time in (select unnest(%s::time[]))
-      and bars.open is not null
-      and bars.high is not null
-      and bars.low is not null
-      and bars.close is not null
-      and bars.volume is not null
-      and bars.amount is not null
-    group by bars.market, bars.code
-"""
 
 
 @dataclass(frozen=True)
@@ -174,10 +155,6 @@ def _gap_to_dict(gap: CaptureGap) -> dict[str, object]:
     }
 
 
-# Gap records from direct retries have no market. Their code still defines scope.
-_GAP_SCOPE = "gaps.code ~ '^[0-9]{6}$' and " + stock_market_condition("gaps", allow_blank_market=True)
-
-
 class CaptureGapRepository:
     """持久化行情缺口，并负责按交易日窗口审计。"""
 
@@ -186,11 +163,20 @@ class CaptureGapRepository:
 
     def list(self, capability_id: str = "", status: str = "", limit: int = 500) -> tuple[dict[str, object], ...]:
         self._ensure_schema()
-        conditions: list[str] = [f"(capability_id <> '{INTRADAY_CAPABILITY_ID}' or {_GAP_SCOPE})"]
+        conditions: list[str] = []
         params: list[object] = []
         if capability_id != "":
             conditions.append("capability_id = %s")
             params.append(capability_id)
+            if capability_id == INTRADAY_CAPABILITY_ID:
+                conditions.append(stock_market_condition("market_data_capture_gaps"))
+        else:
+            # A broad admin listing keeps every other capability generic while
+            # preventing stale out-of-scope intraday rows from being exposed.
+            conditions.append(
+                f"(capability_id <> %s or {stock_market_condition('market_data_capture_gaps')})"
+            )
+            params.append(INTRADAY_CAPABILITY_ID)
         if status != "":
             conditions.append("status = %s")
             params.append(status)
@@ -200,7 +186,7 @@ class CaptureGapRepository:
             select capability_id, market, code, trade_date, expected_count, actual_count,
                    missing_count, status, provider_results, retry_count, first_seen_at,
                    last_seen_at, last_attempt_at, resolved_at, last_error
-            from market_data_capture_gaps gaps
+            from market_data_capture_gaps
             {where_sql}
             order by trade_date desc, code
             limit %s
@@ -217,8 +203,7 @@ class CaptureGapRepository:
             f"""
             with selected_dates as (
                 select distinct trade_date
-                from fact.stock_daily_1d daily
-                where {stock_market_condition("daily")}
+                from fact.stock_daily_1d
                 order by trade_date desc
                 limit %s
             )
@@ -229,7 +214,7 @@ class CaptureGapRepository:
             from market_data_capture_gaps gaps
             join selected_dates dates on dates.trade_date = gaps.trade_date
             where gaps.capability_id = %s
-              and {_GAP_SCOPE}
+              and {stock_market_condition("gaps")}
               and gaps.status not in (%s, %s)
             order by gaps.trade_date desc, gaps.missing_count desc, gaps.code
             """,
@@ -245,8 +230,7 @@ class CaptureGapRepository:
             f"""
             with selected_dates as (
                 select distinct trade_date
-                from fact.stock_daily_1d daily
-                where {stock_market_condition("daily")}
+                from fact.stock_daily_1d
                 order by trade_date desc
                 limit %s
             ), recent_dates as (
@@ -262,7 +246,7 @@ class CaptureGapRepository:
             from market_data_capture_gaps gaps
             join selected_dates dates on dates.trade_date = gaps.trade_date
             where gaps.capability_id = %s
-              and {_GAP_SCOPE}
+              and {stock_market_condition("gaps")}
               and gaps.status not in (%s, %s)
               and (
                     gaps.status = %s
@@ -358,9 +342,8 @@ class CaptureGapRepository:
                 last_error = 'source-confirmed full-day suspension; 1m bars not expected'
             from fact.stock_daily_1d daily
             where gaps.capability_id = %s
-              and {_GAP_SCOPE}
+              and {stock_market_condition("gaps")}
               and gaps.trade_date = any(%s::date[])
-              and {stock_market_condition("daily")}
               and daily.code = gaps.code and daily.trade_date = gaps.trade_date
               and exists (
                   select 1 from fact.stock_suspension_history suspension
@@ -386,8 +369,7 @@ class CaptureGapRepository:
                 last_error = ''
             from market_data_intraday_coverage_daily coverage
             where gaps.capability_id = %s
-              and {_GAP_SCOPE}
-              and {stock_market_condition("coverage")}
+              and {stock_market_condition("gaps")}
               and coverage.capability_id = gaps.capability_id
               and coverage.code = gaps.code
               and coverage.trade_date = gaps.trade_date
@@ -409,7 +391,7 @@ class CaptureGapRepository:
               on audits.capability_id = %s and audits.trade_date = dates.trade_date
             left join market_data_capture_gaps gaps
               on gaps.capability_id = %s and gaps.trade_date = dates.trade_date
-             and {_GAP_SCOPE}
+             and {stock_market_condition("gaps")}
             """,
             (GAP_RESOLVED, list(selected_dates), INTRADAY_CAPABILITY_ID, INTRADAY_CAPABILITY_ID),
         )
@@ -425,10 +407,9 @@ class CaptureGapRepository:
 
     def _selected_intraday_dates(self, window_count: int) -> tuple[str, ...]:
         frame = query_dataframe(
-            f"""
+            """
             select distinct trade_date
-            from fact.stock_daily_1d daily
-            where {stock_market_condition("daily")}
+            from fact.stock_daily_1d
             order by trade_date desc
             limit %s
             """,
@@ -442,12 +423,11 @@ class CaptureGapRepository:
         if selected_dates == ():
             return ()
         frame = query_dataframe(
-            f"""
+            """
             select requested.trade_date, audits.audited_at,
                    exists (
                        select 1 from market_data_capture_gaps gaps
                        where gaps.capability_id = %s
-                         and {_GAP_SCOPE}
                          and gaps.trade_date = requested.trade_date
                          and gaps.status not in (%s, %s)
                    ) as has_unresolved
@@ -497,12 +477,25 @@ class CaptureGapRepository:
                         and daily.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
                   )
             ), actual as (
-                {STOCK_1M_FACT_COVERAGE_SQL}
+                select bars.market, bars.code, count(*)::integer as bar_count
+                from fact.stock_bar_1m bars
+                where bars.bar_time >= %s::date
+                  and bars.bar_time < %s::date + interval '1 day'
+                  and {stock_market_condition("bars")}
+                  and (
+                        bars.bar_time::time between time '09:31:00' and time '11:30:00'
+                     or bars.bar_time::time between time '13:01:00' and time '15:00:00'
+                  )
+                  and bars.open is not null
+                  and bars.high is not null
+                  and bars.low is not null
+                  and bars.close is not null
+                group by bars.market, bars.code
             )
             insert into market_data_intraday_coverage_daily (
                 capability_id, market, code, trade_date, expected_count, actual_count, audited_at
             )
-            select %s, expected.market, expected.code, %s::date, %s,
+            select %s, expected.market, expected.code, %s::date, 240,
                    coalesce(actual.bar_count, 0), now()
             from expected
             left join actual on actual.market = expected.market and actual.code = expected.code
@@ -512,8 +505,7 @@ class CaptureGapRepository:
                 actual_count = excluded.actual_count,
                 audited_at = now()
             """,
-            (trade_date, trade_date, trade_date, list(EXPECTED_INTRADAY_BAR_TIMES["1m"]),
-             INTRADAY_CAPABILITY_ID, trade_date, len(EXPECTED_INTRADAY_BAR_TIMES["1m"])),
+            (trade_date, trade_date, trade_date, INTRADAY_CAPABILITY_ID, trade_date),
         ):
             raise RuntimeError(f"股票 1m 单日覆盖审计失败: trade_date={trade_date}")
         if not execute_sql(
@@ -530,6 +522,7 @@ class CaptureGapRepository:
              and daily.trade_date = coverage.trade_date
             where coverage.capability_id = %s and coverage.trade_date = %s::date
               and {stock_market_condition("coverage")}
+              and {stock_market_condition("daily")}
               and not coalesce(daily.is_suspended, false)
               and not exists (
                   select 1 from fact.stock_suspension_history suspension
@@ -550,13 +543,13 @@ class CaptureGapRepository:
 
     def mark_retrying(self, gaps: Sequence[CaptureGap]) -> None:
         self._ensure_schema()
-        gaps = tuple(gap for gap in gaps if gap.capability_id != INTRADAY_CAPABILITY_ID or stock_in_scope(gap.code, gap.market))
         if gaps == ():
             return
         params = [
             (GAP_RETRYING, gap.capability_id, gap.code, gap.trade_date)
             for gap in gaps
         ]
+        retry_scope_condition = stock_market_condition("market_data_capture_gaps")
         if not execute_many(
             """
             update market_data_capture_gaps
@@ -564,6 +557,7 @@ class CaptureGapRepository:
                 last_attempt_at = now(),
                 last_error = ''
             where capability_id = %s and code = %s and trade_date = %s::date
+              and """ + retry_scope_condition + """
             """,
             params,
         ):
@@ -580,8 +574,8 @@ class CaptureGapRepository:
         system_failed: bool,
         last_error: str,
     ) -> None:
-        if capability_id == INTRADAY_CAPABILITY_ID:
-            code = scoped_stock_code(code)
+        if capability_id == INTRADAY_CAPABILITY_ID and not stock_in_scope(code):
+            return
         self._ensure_schema()
         status = GAP_SYSTEM_FAILED if system_failed else GAP_PROVIDER_EMPTY
         if not execute_sql(
@@ -619,11 +613,11 @@ class CaptureGapRepository:
             raise RuntimeError(f"行情缺口记录失败: code={code} trade_date={trade_date}")
 
     def record_system_failure(self, capability_id: str, code: str, trade_date: str, last_error: str) -> None:
-        if capability_id == INTRADAY_CAPABILITY_ID:
-            code = scoped_stock_code(code)
+        if capability_id == INTRADAY_CAPABILITY_ID and not stock_in_scope(code):
+            return
         self._ensure_schema()
         if not execute_sql(
-            """
+            f"""
             insert into market_data_capture_gaps (
                 capability_id, market, code, trade_date, expected_count, actual_count,
                 missing_count, status, provider_results, retry_count, first_seen_at,
@@ -651,9 +645,8 @@ class CaptureGapRepository:
             raise RuntimeError(f"行情系统失败记录失败: code={code} trade_date={trade_date}")
 
     def resolve(self, capability_id: str, code: str, trade_date: str, actual_count: int) -> None:
-        if capability_id == INTRADAY_CAPABILITY_ID:
-            code = scoped_stock_code(code)
         self._ensure_schema()
+        resolve_scope_condition = stock_market_condition("market_data_capture_gaps")
         if not execute_sql(
             """
             update market_data_capture_gaps
@@ -665,6 +658,7 @@ class CaptureGapRepository:
                 resolved_at = coalesce(resolved_at, now()),
                 last_error = ''
             where capability_id = %s and code = %s and trade_date = %s::date
+              and """ + resolve_scope_condition + """
             """,
             (actual_count, GAP_RESOLVED, capability_id, code, trade_date),
         ):

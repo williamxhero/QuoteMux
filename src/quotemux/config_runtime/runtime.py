@@ -5,8 +5,7 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
-from quotemux.capabilities import get_capability_config_root
-from quotemux.config_runtime.models import ContractPolicyOverride, RuntimeProfile, RuntimeSnapshot, SourceInstanceConfig, build_runtime_snapshot, require_source_enabled
+from quotemux.config_runtime.models import ContractPolicyOverride, RuntimeProfile, RuntimeSnapshot, SourceInstanceConfig, build_runtime_snapshot
 from quotemux.package_install import PackageInstallResult, install_all_packages
 from quotemux.config_runtime.store import RuntimeConfigStore, RuntimeState, _runtime_root
 from quotemux.config_runtime.validation import ConfigValidationError, ValidationIssue, validate_active_policy_source_instance, validate_instance, validate_profile
@@ -21,10 +20,8 @@ class QuoteMuxConfigRuntime:
         self._store = RuntimeConfigStore(actual_root)
 
     def ensure_initialized(self) -> None:
-        self._store.ensure_initialized(
-            lambda: build_source_package_registry(self._store.read_import_roots()).list_packages(),
-            list_default_contract_policies(),
-        )
+        registry = build_source_package_registry(self._store.read_import_roots())
+        self._store.ensure_initialized(registry.list_packages(), list_default_contract_policies())
 
     def list_source_packages(self):
         self.ensure_initialized()
@@ -51,8 +48,6 @@ class QuoteMuxConfigRuntime:
         return self._store.read_import_roots()
 
     def add_import_root(self, path_text: str) -> tuple[str, ...]:
-        self._store.read_instances()
-        self._store.read_profiles()
         installed_root = install_source_package_directory(Path(path_text), self._store.package_install_root())
         current = list(self._store.read_import_roots())
         if installed_root not in current:
@@ -68,7 +63,6 @@ class QuoteMuxConfigRuntime:
         return self._store.read_instances()
 
     def save_source_instance(self, instance: SourceInstanceConfig) -> SourceInstanceConfig:
-        require_source_enabled(instance.enabled)
         self.ensure_initialized()
         registry = build_source_package_registry(self._store.read_import_roots())
         validate_instance(instance, registry, self._store.read_instances())
@@ -84,7 +78,6 @@ class QuoteMuxConfigRuntime:
         self._store.write_instances(instances)
 
     def update_source_instance_enabled(self, instance_id: str, enabled: bool) -> SourceInstanceConfig:
-        require_source_enabled(enabled)
         self.ensure_initialized()
         current = {item.instance_id: item for item in self._store.read_instances()}
         instance = current.get(instance_id)
@@ -195,6 +188,17 @@ class QuoteMuxConfigRuntime:
             raise KeyError(f"未知 active contract policy: {policy.contract_name}")
         registry = build_source_package_registry(self._store.read_import_roots())
         added_instances = self._requested_draft_instances(policy, active, registry)
+        # Restore historical policy entries whose previously absent instances
+        # are now explicitly added by this publish. This keeps a published
+        # profile's unrelated policy values intact without accepting dangling
+        # source identities in a new profile.
+        stored_profiles = {item.profile_id: item for item in self._store.read_profiles()}
+        stored_active = stored_profiles.get(active.profile_id)
+        if stored_active is not None and added_instances:
+            available_ids = {item.instance_id for item in (*active.source_instances, *added_instances)}
+            for historical in stored_active.contract_policy_overrides:
+                if set(historical.source_order).issubset(available_ids):
+                    policies[historical.contract_name] = historical
         if policies[policy.contract_name] == policy and added_instances == ():
             return active
         policies[policy.contract_name] = policy
@@ -227,7 +231,12 @@ class QuoteMuxConfigRuntime:
     ) -> tuple[SourceInstanceConfig, ...]:
         active_ids = {item.instance_id for item in active.source_instances}
         draft_by_id = {item.instance_id: item for item in self._store.read_instances()}
-        requested_ids = tuple(dict.fromkeys(policy.source_order))
+        requested_ids = tuple(
+            dict.fromkeys(
+                self._normalize_requested_source_id(source_id, draft_by_id)
+                for source_id in policy.source_order
+            )
+        )
         unknown_ids = tuple(source_id for source_id in requested_ids if source_id not in active_ids and source_id not in draft_by_id)
         if unknown_ids != ():
             raise ConfigValidationError(tuple(ValidationIssue("source_order", f"未知 source instance: {source_id}") for source_id in unknown_ids))
@@ -240,6 +249,18 @@ class QuoteMuxConfigRuntime:
             validate_active_policy_source_instance(instance, policy.contract_name, registry)
             added.append(instance)
         return tuple(added)
+
+    @staticmethod
+    def _normalize_requested_source_id(
+        source_id: str,
+        draft_by_id: dict[str, SourceInstanceConfig],
+    ) -> str:
+        if source_id in draft_by_id:
+            return source_id
+        for instance in draft_by_id.values():
+            if instance.package_id == source_id:
+                return instance.instance_id
+        return source_id
 
     def rollback_profile(self, profile_id: str) -> RuntimeProfile:
         self.ensure_initialized()
@@ -261,26 +282,11 @@ class QuoteMuxConfigRuntime:
         state = self._store.read_state()
         profile = profiles.get(state.active_profile_id)
         if profile is None:
-            return next(iter(profiles.values()))
-        return profile
+            profile = next(iter(profiles.values()))
+        return self._store.resolve_profile_for_runtime(profile, list_default_contract_policies())
 
     def get_active_snapshot(self) -> RuntimeSnapshot:
         return build_runtime_snapshot(self.get_active_profile())
-
-    def read_published_contract_snapshot(self, contract_name: str) -> RuntimeSnapshot | None:
-        """Read only the published policy for this contract, without reconciling drafts."""
-        profile = self._store.read_active_published_profile()
-        if profile is None:
-            return None
-        root = get_capability_config_root(contract_name)
-        policies = tuple(
-            policy for policy in profile.contract_policy_overrides
-            if get_capability_config_root(policy.contract_name) == root
-        )
-        if len(policies) > 1:
-            raise ValueError("published contract policy is ambiguous")
-        policies = self._store._resolve_policy_source_orders(profile.source_instances, policies)
-        return build_runtime_snapshot(replace(profile, contract_policy_overrides=policies))
 
     def list_profile_transitions(self) -> tuple[dict[str, str], ...]:
         self.ensure_initialized()

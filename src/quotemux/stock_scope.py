@@ -13,10 +13,10 @@ if TYPE_CHECKING:
 
 _SH = {"SH", "SHSE", "SSE", "XSHG"}
 _SZ = {"SZ", "SZSE", "XSHE"}
+# 689xxx is the Shanghai STAR-market ordinary A-share range used by current
+# listings such as 689009. Keep it in the same scope as 688xxx.
 _SH_A_SHARE_PREFIXES = ("600", "601", "603", "605", "688", "689")
 _SZ_A_SHARE_PREFIXES = ("000", "001", "002", "003", "300", "301", "302")
-SH_A_SHARE_PREFIXES = _SH_A_SHARE_PREFIXES
-SZ_A_SHARE_PREFIXES = _SZ_A_SHARE_PREFIXES
 _MISSING_IDENTITY = {"", "NAN", "<NA>"}
 STOCK_FINANCIAL_MARKET_SCOPE = "SHSE,SZSE"
 BLOCK_TRADES_CAPABILITY = "markets.events.block_trades"
@@ -261,4 +261,3 @@ def dated_concept_stock_condition(alias: str, day: str, *, exclude_bse_competito
               and (competing.delisted_date is null or competing.delisted_date >= {day})
         )
     """
-
