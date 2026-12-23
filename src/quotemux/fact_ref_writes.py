@@ -10,7 +10,7 @@ from quotemux.infra.common import format_date_value, format_datetime_value, norm
 from quotemux.infra.db.client import _acquire_connection, _release_connection, execute_many, execute_many_with_migration_journal, execute_sql, query_dataframe
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 from quotemux.stock_reference_authority import ensure_stock_reference_authority_schema
-from quotemux.stock_scope import invalid_daily_volume, scoped_stock_item_code, stock_in_scope
+from quotemux.stock_scope import daily_observation, daily_trade_evidence, invalid_daily_volume, scoped_stock_item_code, stock_in_scope
 from quotemux.strict_read import reject_in_strict_public_read
 
 
@@ -194,8 +194,9 @@ def is_empty_stock_daily(item: StockQuoteItem) -> bool:
         item.freq == "1d"
         and not item.is_suspended
         and all(value is None or value == 0 for value in (
-            item.open, item.high, item.low, item.close, item.volume, item.amount,
+            item.open, item.high, item.low, item.volume, item.amount,
         ))
+        and (item.close is None or item.close == 0 or (item.close > 0 and item.close == item.pre_close))
     )
 
 
@@ -299,8 +300,11 @@ def _write_stock_daily_transaction(
                 unique_references,
             )
             cursor.executemany(fact_upsert_sql, params)
-            cursor.execute(_STOCK_LISTED_DATE_REPAIR_SQL, (daily_codes,))
-            cursor.execute(_STOCK_DAILY_METRICS_REPAIR_SQL, (daily_codes,))
+            cursor.execute(_listed_date_repair_sql(existing_columns), (daily_codes,))
+            # Only run the joint repair on schemas with the full metric triplet.
+            # An unknown schema keeps the strict transaction and fails on incompatible SQL.
+            if not existing_columns or {"pre_close", "change", "pct_chg"} <= existing_columns:
+                cursor.execute(_STOCK_DAILY_METRICS_REPAIR_SQL, (daily_codes,))
         connection.commit()
         return True
     except Exception as exc:
@@ -388,7 +392,8 @@ def _upsert_stock_money_flow_snapshot(items: Sequence[object]) -> bool:
     )
 
 
-_STOCK_LISTED_DATE_REPAIR_SQL = """
+def _listed_date_repair_sql(columns: set[str]) -> str:
+    return f"""
     with target_codes as (
         select unnest(%s::text[]) as code
     ),
@@ -397,10 +402,7 @@ _STOCK_LISTED_DATE_REPAIR_SQL = """
         from fact.stock_daily_1d day_rows
         join target_codes target on target.code = day_rows.code
         -- Mirror is_empty_stock_daily for historical rows retained in place.
-        where day_rows.is_suspended is true
-           or coalesce(day_rows.open, 0) <> 0 or coalesce(day_rows.high, 0) <> 0
-           or coalesce(day_rows.low, 0) <> 0 or coalesce(day_rows.close, 0) <> 0
-           or coalesce(day_rows.volume, 0) <> 0 or coalesce(day_rows.amount, 0) <> 0
+        where {daily_observation("day_rows", (columns or {"pre_close"}) | {"is_suspended"})}
         group by day_rows.market, day_rows.code
     )
     update ref.stock stock_ref
@@ -417,10 +419,19 @@ _STOCK_LISTED_DATE_REPAIR_SQL = """
 def _repair_stock_listed_dates_from_daily(codes: Sequence[str]) -> bool:
     if not codes:
         return True
-    return execute_sql(_STOCK_LISTED_DATE_REPAIR_SQL, (list(codes),))
+    columns = _existing_columns("fact", "stock_daily_1d")
+    return execute_sql(_listed_date_repair_sql(columns), (list(codes),))
 
 
-_STOCK_DAILY_METRICS_REPAIR_SQL = """
+_CAN_REPAIR_PRE_CLOSE = f"""(
+    target.pre_close is null and (
+        {daily_trade_evidence("target")}
+        or target.close <= 0
+        or target.close <> coalesce(metric_rows.previous_close, metric_rows.close)
+    )
+)"""
+
+_STOCK_DAILY_METRICS_REPAIR_SQL = f"""
     with target_codes as (
         select unnest(%s::text[]) as code
     ),
@@ -435,13 +446,12 @@ _STOCK_DAILY_METRICS_REPAIR_SQL = """
             ) as previous_close
         from fact.stock_daily_1d daily_rows
         join target_codes target on target.code = daily_rows.code
-        where daily_rows.is_suspended is true
-           or coalesce(daily_rows.open, 0) <> 0 or coalesce(daily_rows.high, 0) <> 0
-           or coalesce(daily_rows.low, 0) <> 0 or coalesce(daily_rows.close, 0) <> 0
-           or coalesce(daily_rows.volume, 0) <> 0 or coalesce(daily_rows.amount, 0) <> 0
+        where {daily_observation("daily_rows", {"pre_close", "is_suspended"})}
     )
     update fact.stock_daily_1d target
-    set pre_close = coalesce(target.pre_close, metric_rows.previous_close, metric_rows.close),
+    set pre_close = case when {_CAN_REPAIR_PRE_CLOSE}
+            then coalesce(target.pre_close, metric_rows.previous_close, metric_rows.close)
+            else target.pre_close end,
         change = coalesce(
             target.change,
             metric_rows.close - coalesce(metric_rows.previous_close, metric_rows.close)
@@ -457,7 +467,7 @@ _STOCK_DAILY_METRICS_REPAIR_SQL = """
       and target.code = metric_rows.code
       and target.trade_date = metric_rows.trade_date
       and metric_rows.close is not null
-      and (target.pre_close is null or target.change is null or target.pct_chg is null)
+      and (target.change is null or target.pct_chg is null or {_CAN_REPAIR_PRE_CLOSE})
 """
 
 

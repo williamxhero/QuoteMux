@@ -12,10 +12,11 @@ from zoneinfo import ZoneInfo
 
 from quotemux.infra.db.read_client import QueryBatch, ReadOnlyClient, StageCallback
 from quotemux.futures_partial_contract import DATASET_ID as _CONTRACT_PARTIAL_DATASET_ID, admitted_rows_cte
-from quotemux.stock_scope import scoped_stock_code, stock_market_condition
+from quotemux.stock_scope import daily_observation, previous_close_fallback, scoped_stock_code, stock_market_condition
 
 
 _CANONICAL_MARKET = stock_market_condition("day_rows")
+_DAILY_COLUMNS = {"is_suspended", "pre_close"}
 
 
 def _daily_metric_selects() -> str:
@@ -32,6 +33,7 @@ def _daily_target_query(*, snapshot: bool, skip_suspended: bool, skip_st: bool) 
     where = [
         "day_rows.trade_date = %s::date" if snapshot else "day_rows.trade_date >= %s::date and day_rows.trade_date <= %s::date",
         _CANONICAL_MARKET,
+        daily_observation("day_rows", _DAILY_COLUMNS),
     ]
     if skip_suspended:
         where.append("day_rows.is_suspended is not true")
@@ -39,7 +41,7 @@ def _daily_target_query(*, snapshot: bool, skip_suspended: bool, skip_st: bool) 
         if snapshot:
             where.append("day_rows.is_st is not true")
         else:
-            where.append("""
+            where.append(f"""
                 not exists (
                     select 1
                     from fact.stock_daily_1d st_rows
@@ -48,6 +50,7 @@ def _daily_target_query(*, snapshot: bool, skip_suspended: bool, skip_st: bool) 
                       and st_rows.trade_date >= %s::date
                       and st_rows.trade_date <= %s::date
                       and st_rows.is_st is true
+                      and {daily_observation("st_rows", _DAILY_COLUMNS)}
                 )
             """)
     ordering = "day_rows.code" if snapshot else "day_rows.trade_date, day_rows.code"
@@ -72,12 +75,13 @@ def _daily_target_query(*, snapshot: bool, skip_suspended: bool, skip_st: bool) 
                day_rows.is_suspended, day_rows.is_st
         from target_rows day_rows
         left join lateral (
-            select previous_rows.close as previous_close
+            select {previous_close_fallback("day_rows", "previous_rows.close")} as previous_close
             from fact.stock_daily_1d previous_rows
             where previous_rows.market = day_rows.market
               and previous_rows.code = day_rows.code
               and previous_rows.trade_date < day_rows.trade_date
               and day_rows.pre_close is null
+              and {daily_observation("previous_rows", _DAILY_COLUMNS)}
             order by previous_rows.trade_date desc
             limit 1
         ) previous_day on true

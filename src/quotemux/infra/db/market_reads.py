@@ -4,7 +4,7 @@ import pandas as pd
 
 from quotemux.infra.common import stock_market_name
 from quotemux.infra.db.client import execute_many_with_migration_journal, query_dataframe
-from quotemux.stock_scope import stock_market_condition
+from quotemux.stock_scope import daily_observation as _daily_observation, previous_close_fallback, stock_market_condition
 
 
 def _existing_columns(table_schema: str, table_name: str) -> set[str]:
@@ -39,14 +39,19 @@ def _table_exists(table_schema: str, table_name: str) -> bool:
 def _optional_column(existing_columns: set[str], column_name: str) -> str:
     if column_name in existing_columns:
         return f"day_rows.{column_name}"
+    if column_name == "is_suspended":
+        return "null::boolean as is_suspended"
     return f"null as {column_name}"
 
 
-def _daily_metric_selects(existing_columns: set[str], row_alias: str, previous_close_expr: str | None = None) -> str:
+def _daily_metric_selects(existing_columns: set[str], row_alias: str, previous_close_expr: str | None = None, *, stock: bool = False) -> str:
     pre_close_value = f"{row_alias}.pre_close" if "pre_close" in existing_columns else "null"
     change_value = f"{row_alias}.change" if "change" in existing_columns else "null"
     pct_chg_value = f"{row_alias}.pct_chg" if "pct_chg" in existing_columns else "null"
-    previous_close = f"coalesce({pre_close_value}, {previous_close_expr or f'{row_alias}.previous_close'})"
+    fallback = previous_close_expr or f"{row_alias}.previous_close"
+    if stock:
+        fallback = previous_close_fallback(row_alias, fallback)
+    previous_close = f"coalesce({pre_close_value}, {fallback})"
     change_expr = f"coalesce({change_value}, {row_alias}.close - {previous_close})"
     pct_chg_expr = f"coalesce({pct_chg_value}, {change_expr} / nullif({previous_close}, 0) * 100)"
     return f"""
@@ -58,14 +63,6 @@ def _daily_metric_selects(existing_columns: set[str], row_alias: str, previous_c
 
 def _canonical_stock_market_condition(row_alias: str) -> str:
     return stock_market_condition(row_alias)
-
-
-def _daily_observation(alias: str, columns: set[str]) -> str:
-    fields = ("open", "high", "low", "close", "volume", "amount")
-    evidence = [f"coalesce({alias}.{field}, 0) <> 0" for field in fields]
-    if "is_suspended" in columns:
-        evidence.append(f"{alias}.is_suspended is true")
-    return "(" + " or ".join(evidence) + ")"
 
 
 def load_stock_daily_frame(codes: list[str], start_date: str, end_date: str) -> pd.DataFrame:
@@ -128,7 +125,7 @@ def load_stock_daily_frame(codes: list[str], start_date: str, end_date: str) -> 
             raw_rows.high,
             raw_rows.low,
             raw_rows.close,
-            {_daily_metric_selects(existing_columns, "raw_rows")}
+            {_daily_metric_selects(existing_columns, "raw_rows", stock=True)}
             raw_rows.volume,
             raw_rows.amount,
             raw_rows.is_suspended,
@@ -300,7 +297,7 @@ def _stock_daily_snapshot_query(*, paged: bool = False) -> str:
             day_rows.high,
             day_rows.low,
             day_rows.close,
-            {_daily_metric_selects(existing_columns, "day_rows", "previous_day.previous_close")}
+            {_daily_metric_selects(existing_columns, "day_rows", "previous_day.previous_close", stock=True)}
             day_rows.volume,
             day_rows.amount,
             day_rows.is_suspended,
@@ -368,7 +365,7 @@ def load_stock_daily_local_window_frame(start_date: str, end_date: str, limit: i
             raw_rows.high,
             raw_rows.low,
             raw_rows.close,
-            {_daily_metric_selects(existing_columns, "raw_rows")}
+            {_daily_metric_selects(existing_columns, "raw_rows", stock=True)}
             raw_rows.volume,
             raw_rows.amount,
             raw_rows.is_suspended,
