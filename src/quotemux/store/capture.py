@@ -1266,6 +1266,11 @@ def _intraday_request_identity(codes: Sequence[str], trade_date: str) -> dict[st
 def _intraday_gap_requests(policy: CapturePolicy, gaps: Sequence[CaptureGap]) -> tuple[CaptureRequest, ...]:
     codes_by_date: dict[str, list[str]] = {}
     for gap in gaps:
+        # Capture-gap rows can predate the current SH/SZ scope filter. Keep a
+        # defensive boundary here so stale BSE/HK/B-share rows can never reach
+        # a provider request, even if they were persisted by an older runtime.
+        if not stock_in_scope(gap.code, gap.market):
+            continue
         codes_by_date.setdefault(gap.trade_date, []).append(gap.code)
     requests: list[CaptureRequest] = []
     for trade_date in sorted(codes_by_date, reverse=True):

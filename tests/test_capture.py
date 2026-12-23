@@ -1801,6 +1801,9 @@ def test_intraday_gap_retry_requests_only_persisted_gaps() -> None:
         CaptureGap("stocks.quotes.intraday", "SHSE", "600000", "2026-07-20", 240, 0, 240, "provider_empty", {}, 1, "", "", "", "", ""),
         CaptureGap("stocks.quotes.intraday", "SZSE", "000001", "2026-07-20", 240, 120, 120, "provider_empty", {}, 2, "", "", "", "", ""),
         CaptureGap("stocks.quotes.intraday", "SZSE", "000002", "2026-07-21", 240, 0, 240, "system_failed", {}, 1, "", "", "", "", ""),
+        # Persisted rows from an older runtime must never reach a provider
+        # request after the current SH/SZ ordinary-A scope is applied.
+        CaptureGap("stocks.quotes.intraday", "BJSE", "920001", "2026-07-21", 240, 0, 240, "pending", {}, 0, "", "", "", "", ""),
     )
 
     requests = capture._intraday_gap_requests(policy, gaps)
