@@ -203,7 +203,8 @@ class CaptureGapRepository:
             f"""
             with selected_dates as (
                 select distinct trade_date
-                from fact.stock_daily_1d
+                from fact.stock_daily_1d daily
+                where {stock_market_condition("daily")}
                 order by trade_date desc
                 limit %s
             )
@@ -230,7 +231,8 @@ class CaptureGapRepository:
             f"""
             with selected_dates as (
                 select distinct trade_date
-                from fact.stock_daily_1d
+                from fact.stock_daily_1d daily
+                where {stock_market_condition("daily")}
                 order by trade_date desc
                 limit %s
             ), recent_dates as (
@@ -407,9 +409,10 @@ class CaptureGapRepository:
 
     def _selected_intraday_dates(self, window_count: int) -> tuple[str, ...]:
         frame = query_dataframe(
-            """
+            f"""
             select distinct trade_date
-            from fact.stock_daily_1d
+            from fact.stock_daily_1d daily
+            where {stock_market_condition("daily")}
             order by trade_date desc
             limit %s
             """,
@@ -423,12 +426,13 @@ class CaptureGapRepository:
         if selected_dates == ():
             return ()
         frame = query_dataframe(
-            """
+            f"""
             select requested.trade_date, audits.audited_at,
                    exists (
                        select 1 from market_data_capture_gaps gaps
                        where gaps.capability_id = %s
                          and gaps.trade_date = requested.trade_date
+                         and {stock_market_condition("gaps")}
                          and gaps.status not in (%s, %s)
                    ) as has_unresolved
             from unnest(%s::date[]) with ordinality requested(trade_date, position)

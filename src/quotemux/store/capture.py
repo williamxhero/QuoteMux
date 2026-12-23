@@ -1597,10 +1597,11 @@ def _complete_stock_daily_count(trade_date: str) -> int:
     if actual_trade_date == "":
         return 0
     frame = query_dataframe(
-        """
+        f"""
         select count(*) as row_count
-        from fact.stock_daily_1d
+        from fact.stock_daily_1d daily
         where trade_date = %s::date
+          and {stock_market_condition("daily")}
           and open is not null
           and high is not null
           and low is not null
@@ -1622,12 +1623,13 @@ def _recent_stock_daily_count(trade_date: str) -> int:
     if actual_trade_date == "":
         return 0
     frame = query_dataframe(
-        """
+        f"""
         select coalesce(max(day_count), 0) as row_count
         from (
             select count(*) as day_count
-            from fact.stock_daily_1d
+            from fact.stock_daily_1d daily
             where trade_date < %s::date
+              and {stock_market_condition("daily")}
               and trade_date >= %s::date - interval '45 days'
               and open is not null
               and high is not null
