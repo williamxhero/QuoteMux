@@ -279,6 +279,27 @@ def daily_observation(alias: str, columns: set[str]) -> str:
     return f"({evidence} or ({close}))"
 
 
+def stock_daily_observed(alias: str) -> str:
+    """Canonical fact.stock_daily_1d observation, including explicit suspensions."""
+    return daily_observation(alias, {"is_suspended", "pre_close"})
+
+
+def intraday_daily_eligible(alias: str) -> str:
+    """Only observed, non-suspended stock days can require a minute repair."""
+    return f"""(
+        {stock_market_condition(alias)}
+        and {stock_daily_observed(alias)}
+        and not coalesce({alias}.is_suspended, false)
+        and not exists (
+            select 1 from fact.stock_suspension_history suspension
+            where suspension.market = {alias}.market and suspension.code = {alias}.code
+              and suspension.status = 'suspended'
+              and {alias}.volume = 0 and {alias}.amount = 0
+              and {alias}.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
+        )
+    )"""
+
+
 def previous_close_fallback(alias: str, value: str) -> str:
     # Never turn a close-only observation into a placeholder on its next read.
     return (f"case when {alias}.close > 0 and {alias}.close = {value} "

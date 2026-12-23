@@ -7,7 +7,7 @@ from psycopg.types.json import Jsonb
 
 from quotemux.infra.common import format_date_value, stock_market_name
 from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe
-from quotemux.stock_scope import stock_in_scope, stock_market_condition
+from quotemux.stock_scope import intraday_daily_eligible, stock_daily_observed, stock_in_scope, stock_market_condition
 
 
 GAP_PENDING = "pending"
@@ -155,6 +155,14 @@ def _gap_to_dict(gap: CaptureGap) -> dict[str, object]:
     }
 
 
+def _eligible_gap(alias: str) -> str:
+    return f"""exists (
+        select 1 from fact.stock_daily_1d daily
+        where daily.trade_date = {alias}.trade_date and daily.market = {alias}.market
+          and daily.code = {alias}.code and {intraday_daily_eligible("daily")}
+    )"""
+
+
 class CaptureGapRepository:
     """持久化行情缺口，并负责按交易日窗口审计。"""
 
@@ -204,7 +212,7 @@ class CaptureGapRepository:
             with selected_dates as (
                 select distinct trade_date
                 from fact.stock_daily_1d daily
-                where {stock_market_condition("daily")}
+                where {stock_market_condition("daily")} and {stock_daily_observed("daily")}
                 order by trade_date desc
                 limit %s
             )
@@ -215,7 +223,7 @@ class CaptureGapRepository:
             from market_data_capture_gaps gaps
             join selected_dates dates on dates.trade_date = gaps.trade_date
             where gaps.capability_id = %s
-              and {stock_market_condition("gaps")}
+              and {stock_market_condition("gaps")} and {_eligible_gap("gaps")}
               and gaps.status not in (%s, %s)
             order by gaps.trade_date desc, gaps.missing_count desc, gaps.code
             """,
@@ -232,7 +240,7 @@ class CaptureGapRepository:
             with selected_dates as (
                 select distinct trade_date
                 from fact.stock_daily_1d daily
-                where {stock_market_condition("daily")}
+                where {stock_market_condition("daily")} and {stock_daily_observed("daily")}
                 order by trade_date desc
                 limit %s
             ), recent_dates as (
@@ -248,7 +256,7 @@ class CaptureGapRepository:
             from market_data_capture_gaps gaps
             join selected_dates dates on dates.trade_date = gaps.trade_date
             where gaps.capability_id = %s
-              and {stock_market_condition("gaps")}
+              and {stock_market_condition("gaps")} and {_eligible_gap("gaps")}
               and gaps.status not in (%s, %s)
               and (
                     gaps.status = %s
@@ -306,19 +314,7 @@ class CaptureGapRepository:
               and {stock_market_condition("coverage")}
               and coverage.trade_date = any(%s::date[])
               and coverage.actual_count <> coverage.expected_count
-              and exists (
-                  select 1 from fact.stock_daily_1d daily
-                  where daily.market = coverage.market and daily.code = coverage.code
-                    and daily.trade_date = coverage.trade_date
-                    and not coalesce(daily.is_suspended, false)
-                    and not exists (
-                        select 1 from fact.stock_suspension_history suspension
-                        where suspension.market = daily.market and suspension.code = daily.code
-                          and suspension.status = 'suspended'
-                          and daily.volume = 0 and daily.amount = 0
-                          and daily.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
-                    )
-              )
+              and {_eligible_gap("coverage")}
             on conflict (capability_id, code, trade_date) do update
             set market = excluded.market,
                 expected_count = excluded.expected_count,
@@ -346,7 +342,7 @@ class CaptureGapRepository:
             where gaps.capability_id = %s
               and {stock_market_condition("gaps")}
               and gaps.trade_date = any(%s::date[])
-              and daily.code = gaps.code and daily.trade_date = gaps.trade_date
+              and daily.market = gaps.market and daily.code = gaps.code and daily.trade_date = gaps.trade_date
               and exists (
                   select 1 from fact.stock_suspension_history suspension
                   where suspension.market = daily.market and suspension.code = daily.code
@@ -371,9 +367,9 @@ class CaptureGapRepository:
                 last_error = ''
             from market_data_intraday_coverage_daily coverage
             where gaps.capability_id = %s
-              and {stock_market_condition("gaps")}
+              and {stock_market_condition("gaps")} and {_eligible_gap("gaps")}
               and coverage.capability_id = gaps.capability_id
-              and coverage.code = gaps.code
+              and coverage.market = gaps.market and coverage.code = gaps.code
               and coverage.trade_date = gaps.trade_date
               and coverage.trade_date = any(%s::date[])
               and coverage.actual_count = coverage.expected_count
@@ -393,7 +389,7 @@ class CaptureGapRepository:
               on audits.capability_id = %s and audits.trade_date = dates.trade_date
             left join market_data_capture_gaps gaps
               on gaps.capability_id = %s and gaps.trade_date = dates.trade_date
-             and {stock_market_condition("gaps")}
+             and {stock_market_condition("gaps")} and {_eligible_gap("gaps")}
             """,
             (GAP_RESOLVED, list(selected_dates), INTRADAY_CAPABILITY_ID, INTRADAY_CAPABILITY_ID),
         )
@@ -412,7 +408,7 @@ class CaptureGapRepository:
             f"""
             select distinct trade_date
             from fact.stock_daily_1d daily
-            where {stock_market_condition("daily")}
+            where {stock_market_condition("daily")} and {stock_daily_observed("daily")}
             order by trade_date desc
             limit %s
             """,
@@ -432,7 +428,7 @@ class CaptureGapRepository:
                        select 1 from market_data_capture_gaps gaps
                        where gaps.capability_id = %s
                          and gaps.trade_date = requested.trade_date
-                         and {stock_market_condition("gaps")}
+                         and {stock_market_condition("gaps")} and {_eligible_gap("gaps")}
                          and gaps.status not in (%s, %s)
                    ) as has_unresolved
             from unnest(%s::date[]) with ordinality requested(trade_date, position)
@@ -471,15 +467,7 @@ class CaptureGapRepository:
                 select daily.market, daily.code
                 from fact.stock_daily_1d daily
                 where daily.trade_date = %s::date
-                  and {stock_market_condition("daily")}
-                  and not coalesce(daily.is_suspended, false)
-                  and not exists (
-                      select 1 from fact.stock_suspension_history suspension
-                      where suspension.market = daily.market and suspension.code = daily.code
-                        and suspension.status = 'suspended'
-                        and daily.volume = 0 and daily.amount = 0
-                        and daily.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
-                  )
+                  and {intraday_daily_eligible("daily")}
             ), actual as (
                 select bars.market, bars.code, count(*)::integer as bar_count
                 from fact.stock_bar_1m bars
@@ -526,15 +514,7 @@ class CaptureGapRepository:
              and daily.trade_date = coverage.trade_date
             where coverage.capability_id = %s and coverage.trade_date = %s::date
               and {stock_market_condition("coverage")}
-              and {stock_market_condition("daily")}
-              and not coalesce(daily.is_suspended, false)
-              and not exists (
-                  select 1 from fact.stock_suspension_history suspension
-                  where suspension.market = daily.market and suspension.code = daily.code
-                    and suspension.status = 'suspended'
-                    and daily.volume = 0 and daily.amount = 0
-                    and daily.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
-              )
+              and {intraday_daily_eligible("daily")}
             on conflict (capability_id, trade_date) do update
             set expected_count = excluded.expected_count,
                 complete_count = excluded.complete_count,
@@ -553,7 +533,7 @@ class CaptureGapRepository:
             (GAP_RETRYING, gap.capability_id, gap.code, gap.trade_date)
             for gap in gaps
         ]
-        retry_scope_condition = stock_market_condition("market_data_capture_gaps")
+        retry_scope_condition = stock_market_condition("market_data_capture_gaps") + " and " + _eligible_gap("market_data_capture_gaps")
         if not execute_many(
             """
             update market_data_capture_gaps
