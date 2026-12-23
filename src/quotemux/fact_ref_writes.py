@@ -213,6 +213,8 @@ def _upsert_stock_daily(items: Sequence[StockQuoteItem]) -> bool:
     params: list[tuple[object, ...]] = []
     daily_codes: list[str] = []
     for item in items:
+        if stock_in_scope(item.code) and invalid_daily_volume(item):
+            return False
         if not accepts_stock_daily(item):
             continue
         code = scoped_stock_item_code(item)

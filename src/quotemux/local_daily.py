@@ -51,7 +51,11 @@ def _apply_daily_adjustment(frame: pd.DataFrame, adjust: str, adjustment_base_fa
         return frame.copy()
     if "adj_factor" not in frame.columns:
         return pd.DataFrame()
-    work = frame.copy()
+    values = frame.reindex(columns=["open", "high", "low", "close", "volume", "amount"])
+    observed = (values.notna() & values.ne(0)).any(axis=1)
+    if "is_suspended" in frame:
+        observed |= frame["is_suspended"].eq(True).fillna(False)
+    work = frame.loc[observed].copy()
     work["trade_time"] = pd.to_datetime(work["trade_time"], errors="coerce")
     work["adj_factor"] = pd.to_numeric(work["adj_factor"], errors="coerce")
     work = work.dropna(subset=["code", "trade_time"])
@@ -76,7 +80,7 @@ def _apply_daily_adjustment(frame: pd.DataFrame, adjust: str, adjustment_base_fa
             ordered[column] = pd.to_numeric(ordered[column], errors="coerce") * multiplier
         ordered["pre_close"] = ordered["close"].shift(1)
         ordered["change"] = ordered["close"] - ordered["pre_close"]
-        ordered["pct_chg"] = ordered["change"] / ordered["pre_close"] * 100
+        ordered["pct_chg"] = ordered["change"] / ordered["pre_close"].where(ordered["pre_close"].ne(0)) * 100
         adjusted_groups.append(ordered)
     return pd.concat(adjusted_groups, ignore_index=True) if adjusted_groups else pd.DataFrame()
 

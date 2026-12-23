@@ -704,7 +704,7 @@ def _drop_missing_daily_placeholders(items: list[StockQuoteItem], missing_reques
 
 
 def _drop_daily_snapshot_placeholders(trade_date: str, items: list[StockQuoteItem]) -> list[StockQuoteItem]:
-    return [item for item in items if not _is_snapshot_placeholder(item, trade_date) and accepts_stock_daily(item)]
+    return [item for item in items if format_date_value(item.trade_time) == trade_date and not _is_snapshot_placeholder(item, trade_date) and accepts_stock_daily(item)]
 
 
 def _filter_suspended_quote_items(items: list[StockQuoteItem], skip_suspended: bool, fill_missing: bool, freq: str) -> list[StockQuoteItem]:
@@ -1223,7 +1223,7 @@ class QuoteMuxStocks:
             CapabilityQuerySpec(
                 capability_id="stocks.quotes.daily_snapshot",
                 store_identity={"trade_date": actual_trade_date},
-                accept_cached_item=accepts_stock_daily,
+                accept_cached_item=lambda item: format_date_value(item.trade_time) == actual_trade_date and accepts_stock_daily(item),
                 model_type=StockQuoteItem,
                 key_fields=("code", "trade_time", "freq"),
                 sort_fields=("code", "trade_time"),
@@ -1238,7 +1238,7 @@ class QuoteMuxStocks:
                 fact_ref_writer=None,
             )
         )
-        items = [item for item in items if accepts_stock_daily(item)]
+        items = [item for item in items if format_date_value(item.trade_time) == actual_trade_date and accepts_stock_daily(item)]
         _assert_daily_snapshot_coverage(actual_trade_date, items, request.limit, request.offset)
         if fact_ref_writer is not None:
             base_by_key = {
