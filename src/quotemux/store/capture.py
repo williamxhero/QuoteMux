@@ -47,7 +47,7 @@ from quotemux.stock_scope import CONCEPT_VALUE_MARKET_SCOPE
 from quotemux.requests.indexes import IndexMembersRequest, IndexQuotesRequest
 from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
-from quotemux.stock_scope import stock_in_scope, stock_market_condition
+from quotemux.stock_scope import intraday_daily_eligible, stock_daily_observed, stock_in_scope, stock_market_condition
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.store.capture_gaps import CaptureGap, CaptureGapRepository
 from quotemux.store.default_update_policy import get_capability_update_policy_default
@@ -1352,16 +1352,7 @@ def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
             select distinct daily.code
             from fact.stock_daily_1d daily
             where daily.trade_date = %s
-              and {stock_market_condition("daily")}
-              and not coalesce(daily.is_suspended, false)
-              and not exists (
-                  select 1 from fact.stock_suspension_history suspension
-                  where suspension.market = daily.market
-                    and suspension.code = daily.code
-                    and suspension.status = 'suspended'
-                    and daily.volume = 0 and daily.amount = 0
-                    and daily.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
-              )
+              and {intraday_daily_eligible("daily")}
         ), standard_coverage as (
             select code, count(*) as bar_count
             from fact.stock_bar_1m bars
@@ -1396,15 +1387,7 @@ def _intraday_missing_universe_dates(trading_days: Sequence[str]) -> tuple[str, 
         from unnest(%s::date[]) as requested(trade_date)
         left join fact.stock_daily_1d daily
           on daily.trade_date = requested.trade_date
-         and {stock_market_condition("daily")}
-         and not coalesce(daily.is_suspended, false)
-         and not exists (
-             select 1 from fact.stock_suspension_history suspension
-             where suspension.market = daily.market and suspension.code = daily.code
-               and suspension.status = 'suspended'
-               and daily.volume = 0 and daily.amount = 0
-               and daily.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
-         )
+         and {intraday_daily_eligible("daily")}
         group by requested.trade_date
         having count(daily.code) = 0
         order by requested.trade_date
@@ -1597,7 +1580,7 @@ def _concept_daily_fact_missing(trade_date: str) -> bool:
     return actual_ids != set(expected_ids)
 
 
-def _complete_stock_daily_count(trade_date: str) -> int:
+def _complete_stock_daily_count(trade_date: str, expected_codes: Sequence[str] = ()) -> int:
     actual_trade_date = format_date_value(trade_date)
     if actual_trade_date == "":
         return 0
@@ -1607,6 +1590,8 @@ def _complete_stock_daily_count(trade_date: str) -> int:
         from fact.stock_daily_1d daily
         where trade_date = %s::date
           and {stock_market_condition("daily")}
+          and {stock_daily_observed("daily")}
+          and (%s or daily.code = any(%s::character(6)[]))
           and open is not null
           and high is not null
           and low is not null
@@ -1616,7 +1601,7 @@ def _complete_stock_daily_count(trade_date: str) -> int:
           and volume is not null
           and amount is not null
         """,
-        (actual_trade_date,),
+        (actual_trade_date, not expected_codes, list(expected_codes)),
     )
     if _is_empty_dataframe(frame):
         return 0
@@ -1635,6 +1620,7 @@ def _recent_stock_daily_count(trade_date: str) -> int:
             from fact.stock_daily_1d daily
             where trade_date < %s::date
               and {stock_market_condition("daily")}
+              and {stock_daily_observed("daily")}
               and trade_date >= %s::date - interval '45 days'
               and open is not null
               and high is not null
@@ -1655,8 +1641,8 @@ def _recent_stock_daily_count(trade_date: str) -> int:
 
 
 def _stock_daily_fact_missing(trade_date: str) -> bool:
-    actual_count = _complete_stock_daily_count(trade_date)
     expected_codes = _active_stock_codes(trade_date)
+    actual_count = _complete_stock_daily_count(trade_date, expected_codes)
     if expected_codes != ():
         # A market-wide snapshot is a strict active-universe contract.  The
         # historical 90%-of-recent-peak heuristic can silently accept a small
