@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Literal
 from datetime import timedelta
 
 from platform_models import BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, ConceptCatalogItem, ConceptCategoryItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptMoneyFlowItem, ConceptQuoteItem, StockMoneyFlowItem
@@ -7,6 +8,8 @@ from quotemux.infra.common import format_date_value, parse_date_text
 from quotemux.infra.db.reference_reads import load_derivable_concept_ids_frame
 from quotemux.common import MARKET_DAILY_SNAPSHOT_LIMIT, build_missing_expected_date_ranges, ensure_limit, has_enough_stock_quote_rows, trim_items_per_key
 from quotemux.concepts import ConceptBoardAlias, QuoteMuxConcepts, _source_instance, is_concept_id
+from quotemux.scoped_concept_reports import ScopedConceptReport, ScopedConceptReportUnavailable, load_scoped_concept_report
+from quotemux.fact_ref_writes import write_scoped_concept_quotes
 from quotemux.fact_ref_writes import get_fact_ref_writer
 from quotemux.local_store import get_local_concept_daily_snapshot, get_local_concept_member_history, get_local_concept_members, get_local_concept_quotes
 from quotemux.provider_timeout.runtime import run_provider_request
@@ -47,6 +50,22 @@ def _timed_source_package_call(settings: QuoteMuxSettings, capability_id: str, p
         lambda: handler(*args),
         None,
     )
+
+
+def require_complete_concept_report(report: ScopedConceptReport) -> None:
+    if report.missing_keys:
+        sample = ", ".join(f"{day}/{concept_id}" for day, concept_id in report.missing_keys[:10])
+        raise ScopedConceptReportUnavailable(
+            f"沪深概念结果覆盖不完整: missing={len(report.missing_keys)} sample={sample}"
+        )
+
+
+def store_scoped_concept_quotes(items: list[ConceptQuoteItem]) -> int:
+    if not items:
+        return 0
+    if not write_scoped_concept_quotes(items):
+        raise ScopedConceptReportUnavailable("沪深概念日线观察未完整写入")
+    return len(items)
 
 
 def _concept_key(value: str) -> str:
@@ -652,6 +671,37 @@ class QuoteMuxConceptRuntime:
             if matched != []:
                 return matched, snapshot_hit
         return [], snapshot_hit
+
+    def _scoped_concept_report(
+        self, kind: Literal["quotes", "money_flow"], concepts: list[str],
+        start_date: str, end_date: str, *, capability: str, for_repair: bool = False,
+    ) -> ScopedConceptReport:
+        fallback = CONCEPT_QUOTES_SOURCE_ORDER if kind == "quotes" else CONCEPT_MONEY_FLOW_SOURCE_ORDER
+        if "derived_core" not in self._source_order(capability, fallback):
+            raise ScopedConceptReportUnavailable("derived_core is disabled for the concept capability")
+        return load_scoped_concept_report(kind, concepts, start_date, end_date, for_repair=for_repair)
+
+    def scoped_daily_quote_report(
+        self, concepts: list[str], start_date: str, end_date: str, *, for_repair: bool = False,
+    ) -> tuple[ScopedConceptReport, list[ConceptQuoteItem]]:
+        report = self._scoped_concept_report(
+            "quotes", concepts, start_date, end_date, capability="concepts.quotes.daily", for_repair=for_repair,
+        )
+        missing = set(report.missing_keys)
+        items = [
+            ConceptQuoteItem(
+                concept_id=item.board_code,
+                concept_name=item.board_name,
+                trade_time=item.trade_time,
+                freq="1d",
+                pct_chg=item.pct_chg,
+                volume=item.volume,
+                amount=item.amount,
+            )
+            for item in report.items
+            if isinstance(item, BoardQuoteItem) and (item.trade_time, item.board_code) not in missing
+        ]
+        return report, items
 
     def get_money_flow(self, concept_id: str, trade_date: str, start_date: str, end_date: str, scope: str) -> list[ConceptMoneyFlowItem]:
         concept_id = _concept_key(concept_id)

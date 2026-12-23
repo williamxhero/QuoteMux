@@ -654,6 +654,53 @@ def _upsert_index_daily(items: Sequence[IndexQuoteItem]) -> bool:
     return _upsert_index_catalog(_index_catalog_from_quotes(items))
 
 
+_CONCEPT_DAILY_SHSZ_TABLE_SQL = """
+        create table if not exists derived.concept_daily_shsz_1d (
+            concept_id text not null,
+            trade_date date not null,
+            volume double precision not null,
+            amount double precision not null,
+            pct_chg double precision not null,
+            observed_at timestamptz not null default clock_timestamp(),
+            primary key (concept_id, trade_date)
+        )
+"""
+
+
+def write_scoped_concept_quotes(items: Sequence[ConceptQuoteItem]) -> bool:
+    """Materialize the derived daily lane without modifying provider concept facts."""
+    if not items:
+        return True
+    reject_in_strict_public_read("sql_write:scoped_concept_quotes")
+    connection = _acquire_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("create schema if not exists derived")
+            cursor.execute(_CONCEPT_DAILY_SHSZ_TABLE_SQL)
+            cursor.executemany(
+                """
+                insert into derived.concept_daily_shsz_1d (concept_id, trade_date, volume, amount, pct_chg)
+                values (%s, %s::date, %s, %s, %s)
+                on conflict (concept_id, trade_date) do update set
+                    volume = excluded.volume,
+                    amount = excluded.amount,
+                    pct_chg = excluded.pct_chg,
+                    observed_at = clock_timestamp()
+                """,
+                [(item.concept_id, item.trade_time, item.volume, item.amount, item.pct_chg) for item in items],
+            )
+            if cursor.rowcount != len(items):
+                connection.rollback()
+                return False
+        connection.commit()
+        return True
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        _release_connection(connection)
+
+
 def _upsert_concept_daily(items: Sequence[ConceptQuoteItem]) -> bool:
     if not _table_exists("fact", "concept_daily_1d"):
         return False
