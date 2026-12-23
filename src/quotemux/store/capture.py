@@ -1363,8 +1363,9 @@ def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
               )
         ), standard_coverage as (
             select code, count(*) as bar_count
-            from fact.stock_bar_1m
+            from fact.stock_bar_1m bars
             where bar_time >= %s::date
+              and {stock_market_condition("bars")}
               and bar_time < %s::date + interval '1 day'
               and (
                     bar_time::time between time '09:31:00' and time '11:30:00'
