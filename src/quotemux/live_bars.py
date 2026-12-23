@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from quotemux.infra.common import normalize_stock_code, stock_market_name
 from quotemux.infra.db import client as db_client
 from quotemux.source_packages.registry import get_default_source_package_registry
-from quotemux.stock_scope import stock_in_scope
+from quotemux.stock_scope import stock_in_scope, valid_stock_minute
 from quotemux.strict_read import reject_in_strict_public_read
 
 
@@ -580,15 +580,20 @@ class PostgresCurrentBarStore:
             )
             if candidate.freq == "1m":
                 cursor.execute(
-                """
-                with refreshed as (
+                f"""
+                with cleared as (
+                  delete from readmodel.stock_bar_1m_daily_coverage
+                  where market=%s and code=%s and trade_date=(%s::timestamptz at time zone 'Asia/Shanghai')::date
+                ), refreshed as (
                   select market,code,bar_time::date as trade_date,count(*)::bigint as row_count,
                          min(bar_time) as first_bar_time,max(bar_time) as last_bar_time
-                  from fact.stock_bar_1m
+                  from fact.stock_bar_1m bars
                   where market=%s and code=%s
+                    and {valid_stock_minute("bars")}
                     and bar_time >= (%s::timestamptz at time zone 'Asia/Shanghai')::date
                     and bar_time < ((%s::timestamptz at time zone 'Asia/Shanghai')::date + interval '1 day')
                   group by market,code,bar_time::date
+                  having count(distinct bar_time) = 240
                 )
                 insert into readmodel.stock_bar_1m_daily_coverage
                   (market,code,trade_date,row_count,first_bar_time,last_bar_time,updated_at)
@@ -597,7 +602,8 @@ class PostgresCurrentBarStore:
                   row_count=excluded.row_count,first_bar_time=excluded.first_bar_time,
                   last_bar_time=excluded.last_bar_time,updated_at=excluded.updated_at
                 """,
-                (candidate.market, candidate.code, candidate.interval_start, candidate.interval_start),
+                (candidate.market, candidate.code, candidate.interval_start,
+                 candidate.market, candidate.code, candidate.interval_start, candidate.interval_start),
                 )
                 cursor.execute(
                 """
