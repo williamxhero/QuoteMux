@@ -261,3 +261,26 @@ def dated_concept_stock_condition(alias: str, day: str, *, exclude_bse_competito
               and (competing.delisted_date is null or competing.delisted_date >= {day})
         )
     """
+
+
+def daily_trade_evidence(alias: str, *, suspended: bool = True) -> str:
+    fields = ("open", "high", "low", "volume", "amount")
+    evidence = [f"coalesce({alias}.{field}, 0) <> 0" for field in fields]
+    if suspended:
+        evidence.append(f"{alias}.is_suspended is true")
+    return "(" + " or ".join(evidence) + ")"
+
+
+def daily_observation(alias: str, columns: set[str]) -> str:
+    # Match is_empty_stock_daily before calculating any missing previous close.
+    evidence = daily_trade_evidence(alias, suspended="is_suspended" in columns)
+    close = f"coalesce({alias}.close, 0) <> 0"
+    if "pre_close" in columns:
+        close += f" and ({alias}.close > 0 and {alias}.close = {alias}.pre_close) is not true"
+    return f"({evidence} or ({close}))"
+
+
+def previous_close_fallback(alias: str, value: str) -> str:
+    # Never turn a close-only observation into a placeholder on its next read.
+    return (f"case when {alias}.close > 0 and {alias}.close = {value} "
+            f"and not {daily_trade_evidence(alias)} then null else {value} end")

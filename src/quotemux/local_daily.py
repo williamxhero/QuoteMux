@@ -47,15 +47,20 @@ def _daily_frame_to_items(frame: pd.DataFrame, adjust: str, freq: str = "1d", ad
 
 
 def _apply_daily_adjustment(frame: pd.DataFrame, adjust: str, adjustment_base_factors: dict[str, float]) -> pd.DataFrame:
+    values = frame.reindex(columns=["open", "high", "low", "volume", "amount"])
+    evidence = (values.notna() & values.ne(0)).any(axis=1)
+    if "is_suspended" in frame:
+        evidence |= frame["is_suspended"].eq(True).fillna(False)
+    close = frame["close"]
+    observed = close.notna() & close.ne(0)
+    if "pre_close" in frame:
+        observed &= ~(close.gt(0) & close.eq(frame["pre_close"])).fillna(False)
+    work = frame.loc[evidence | observed].copy()
     if adjust == "none":
-        return frame.copy()
+        return work
     if "adj_factor" not in frame.columns:
         return pd.DataFrame()
-    values = frame.reindex(columns=["open", "high", "low", "close", "volume", "amount"])
-    observed = (values.notna() & values.ne(0)).any(axis=1)
-    if "is_suspended" in frame:
-        observed |= frame["is_suspended"].eq(True).fillna(False)
-    work = frame.loc[observed].copy()
+    work["_close_only"] = ~evidence.loc[evidence | observed]
     work["trade_time"] = pd.to_datetime(work["trade_time"], errors="coerce")
     work["adj_factor"] = pd.to_numeric(work["adj_factor"], errors="coerce")
     work = work.dropna(subset=["code", "trade_time"])
@@ -79,6 +84,10 @@ def _apply_daily_adjustment(frame: pd.DataFrame, adjust: str, adjustment_base_fa
         for column in ("open", "high", "low", "close"):
             ordered[column] = pd.to_numeric(ordered[column], errors="coerce") * multiplier
         ordered["pre_close"] = ordered["close"].shift(1)
+        # An adjusted lag is calculated, not evidence that the source repeated its close.
+        repeated = ordered["_close_only"] & ordered["close"].gt(0) & ordered["close"].eq(ordered["pre_close"])
+        ordered.loc[repeated, "pre_close"] = pd.NA
+        ordered.drop(columns="_close_only", inplace=True)
         ordered["change"] = ordered["close"] - ordered["pre_close"]
         ordered["pct_chg"] = ordered["change"] / ordered["pre_close"].where(ordered["pre_close"].ne(0)) * 100
         adjusted_groups.append(ordered)

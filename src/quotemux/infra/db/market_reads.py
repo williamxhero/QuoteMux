@@ -4,7 +4,7 @@ import pandas as pd
 
 from quotemux.infra.common import stock_market_name
 from quotemux.infra.db.client import execute_many_with_migration_journal, query_dataframe
-from quotemux.stock_scope import stock_market_condition
+from quotemux.stock_scope import daily_observation as _daily_observation, previous_close_fallback, stock_market_condition
 
 
 def _existing_columns(table_schema: str, table_name: str) -> set[str]:
@@ -46,7 +46,8 @@ def _daily_metric_selects(existing_columns: set[str], row_alias: str, previous_c
     pre_close_value = f"{row_alias}.pre_close" if "pre_close" in existing_columns else "null"
     change_value = f"{row_alias}.change" if "change" in existing_columns else "null"
     pct_chg_value = f"{row_alias}.pct_chg" if "pct_chg" in existing_columns else "null"
-    previous_close = f"coalesce({pre_close_value}, {previous_close_expr or f'{row_alias}.previous_close'})"
+    fallback = previous_close_fallback(row_alias, previous_close_expr or f"{row_alias}.previous_close")
+    previous_close = f"coalesce({pre_close_value}, {fallback})"
     change_expr = f"coalesce({change_value}, {row_alias}.close - {previous_close})"
     pct_chg_expr = f"coalesce({pct_chg_value}, {change_expr} / nullif({previous_close}, 0) * 100)"
     return f"""
@@ -58,14 +59,6 @@ def _daily_metric_selects(existing_columns: set[str], row_alias: str, previous_c
 
 def _canonical_stock_market_condition(row_alias: str) -> str:
     return stock_market_condition(row_alias)
-
-
-def _daily_observation(alias: str, columns: set[str]) -> str:
-    fields = ("open", "high", "low", "close", "volume", "amount")
-    evidence = [f"coalesce({alias}.{field}, 0) <> 0" for field in fields]
-    if "is_suspended" in columns:
-        evidence.append(f"{alias}.is_suspended is true")
-    return "(" + " or ".join(evidence) + ")"
 
 
 def load_stock_daily_frame(codes: list[str], start_date: str, end_date: str) -> pd.DataFrame:
