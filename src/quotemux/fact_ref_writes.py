@@ -402,7 +402,7 @@ def _listed_date_repair_sql(columns: set[str]) -> str:
         from fact.stock_daily_1d day_rows
         join target_codes target on target.code = day_rows.code
         -- Mirror is_empty_stock_daily for historical rows retained in place.
-        where {daily_observation("day_rows", columns | {"is_suspended"})}
+        where {daily_observation("day_rows", (columns or {"pre_close"}) | {"is_suspended"})}
         group by day_rows.market, day_rows.code
     )
     update ref.stock stock_ref

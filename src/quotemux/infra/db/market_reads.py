@@ -39,6 +39,8 @@ def _table_exists(table_schema: str, table_name: str) -> bool:
 def _optional_column(existing_columns: set[str], column_name: str) -> str:
     if column_name in existing_columns:
         return f"day_rows.{column_name}"
+    if column_name == "is_suspended":
+        return "null::boolean as is_suspended"
     return f"null as {column_name}"
 
 
