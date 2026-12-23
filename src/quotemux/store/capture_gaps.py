@@ -170,6 +170,13 @@ class CaptureGapRepository:
             params.append(capability_id)
             if capability_id == INTRADAY_CAPABILITY_ID:
                 conditions.append(stock_market_condition("market_data_capture_gaps"))
+        else:
+            # A broad admin listing keeps every other capability generic while
+            # preventing stale out-of-scope intraday rows from being exposed.
+            conditions.append(
+                f"(capability_id <> %s or {stock_market_condition('market_data_capture_gaps')})"
+            )
+            params.append(INTRADAY_CAPABILITY_ID)
         if status != "":
             conditions.append("status = %s")
             params.append(status)
