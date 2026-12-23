@@ -549,14 +549,15 @@ class CaptureGapRepository:
             (GAP_RETRYING, gap.capability_id, gap.code, gap.trade_date)
             for gap in gaps
         ]
+        retry_scope_condition = stock_market_condition("market_data_capture_gaps")
         if not execute_many(
-            f"""
+            """
             update market_data_capture_gaps
             set status = %s,
                 last_attempt_at = now(),
                 last_error = ''
             where capability_id = %s and code = %s and trade_date = %s::date
-              and {stock_market_condition("market_data_capture_gaps")}
+              and """ + retry_scope_condition + """
             """,
             params,
         ):
