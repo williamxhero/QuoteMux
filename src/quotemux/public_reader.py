@@ -89,23 +89,25 @@ def _daily_target_query(*, snapshot: bool, skip_suspended: bool, skip_st: bool) 
     """
 
 
-_STOCK_1M_QUERY = """
+_STOCK_1M_QUERY = f"""
     select bars.code, bars.bar_time as trade_time,
            bars.open, bars.high, bars.low, bars.close, bars.volume, bars.amount
     from fact.stock_bar_1m bars
     where bars.code = any(%s::character(6)[])
+      and {stock_market_condition("bars")}
       and bars.bar_time >= %s::timestamp
       and bars.bar_time <= %s::timestamp
     order by bars.code, bars.bar_time
 """
 
-_STOCK_1M_COVERAGE_QUERY = """
+_STOCK_1M_COVERAGE_QUERY = f"""
     select coverage.code,
            sum(coverage.row_count)::bigint as row_count,
            min(coverage.first_bar_time) as first_trade_time,
            max(coverage.last_bar_time) as last_trade_time
     from readmodel.stock_bar_1m_daily_coverage coverage
     where coverage.code = any(%s::character(6)[])
+      and {stock_market_condition("coverage")}
       and coverage.trade_date >= (%s::timestamp)::date
       and coverage.trade_date <= (%s::timestamp)::date
     group by coverage.code
