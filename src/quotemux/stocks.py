@@ -938,9 +938,15 @@ def _assert_daily_snapshot_coverage(trade_date: str, items: list[StockQuoteItem]
         raise RuntimeError(f"股票日线快照不完整：trade_date={trade_date} expected={expected_count} actual={actual_count}")
 
 
+def _query_stock_bars(package_id: str, handler: str, *args: object) -> list[StockQuoteItem]:
+    # Remove placeholders before merging so a zero volume cannot mask a later trade.
+    items = _source_package_call(package_id, handler, *args)
+    return [item for item in items if not is_empty_stock_daily(item)]
+
+
 def _build_steps(freq: str, request_freq: str, request_count: int | None, actual_adjust: str, settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
     handlers = {
-        "get_stock_quotes": lambda instance: lambda missing_codes, missing_start, missing_end: _source_package_call(instance.package_id, "get_stock_quotes", missing_codes, request_freq, "", missing_start, missing_end, "", "", request_count, actual_adjust),
+        "get_stock_quotes": lambda instance: lambda missing_codes, missing_start, missing_end: _query_stock_bars(instance.package_id, "get_stock_quotes", missing_codes, request_freq, "", missing_start, missing_end, "", "", request_count, actual_adjust),
     }
     if freq in {"1d", "1w", "1mo"}:
         fallback_order = DAILY_QUOTE_SOURCE_ORDER
@@ -952,14 +958,14 @@ def _build_steps(freq: str, request_freq: str, request_count: int | None, actual
 
 def _build_daily_snapshot_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
     def fetch_snapshot(package_id: str, missing_codes: list[str], request_trade_date: str) -> list[StockQuoteItem]:
-        snapshot_items = _source_package_call(package_id, "get_stock_daily_snapshot_full", request_trade_date)
+        snapshot_items = _query_stock_bars(package_id, "get_stock_daily_snapshot_full", request_trade_date)
         if snapshot_items != [] or missing_codes == []:
             return snapshot_items
-        return _source_package_call(package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none")
+        return _query_stock_bars(package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none")
 
     handlers = {
         "get_stock_daily_snapshot_full": lambda instance: lambda missing_codes, request_trade_date: fetch_snapshot(instance.package_id, missing_codes, request_trade_date),
-        "get_stock_quotes": lambda instance: lambda missing_codes, request_trade_date: _source_package_call(instance.package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none"),
+        "get_stock_quotes": lambda instance: lambda missing_codes, request_trade_date: _query_stock_bars(instance.package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none"),
     }
     return SourceInstanceExecutor(settings).build_steps(
         "stocks.quotes.daily_snapshot",
@@ -1154,12 +1160,14 @@ class QuoteMuxStocks:
             local_items = get_local_stock_quotes(request.codes, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count, actual_adjust, adjustment_base_date)
             if request.data_version != "":
                 return _build_local_daily_query_result(contract_name, request, local_items, actual_freq, actual_limit, actual_adjust, request_freq, request_count, self._settings)
+            local_items = [item for item in local_items if not is_empty_stock_daily(item)]
             local_missing_requests = _build_missing_quote_requests(request.codes, local_items, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count, self._settings)
             if actual_adjust in {"qfq", "hfq"} and local_missing_requests != [] and not _missing_ranges_are_future(local_missing_requests):
                 raw_request = request.model_copy(update={"adjust": "none"})
                 self.get_quotes_query_result_with_report(raw_request)
                 self._hydrate_missing_daily_adjustment_factors(local_missing_requests, adjustment_base_date)
                 local_items = get_local_stock_quotes(request.codes, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count, actual_adjust, adjustment_base_date)
+                local_items = [item for item in local_items if not is_empty_stock_daily(item)]
                 local_missing_requests = _build_missing_quote_requests(request.codes, local_items, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count, self._settings)
             if actual_adjust in {"qfq", "hfq"} or _should_return_local_daily(request, local_missing_requests):
                 return _build_local_daily_query_result(contract_name, request, local_items, actual_freq, actual_limit, actual_adjust, request_freq, request_count, self._settings)
