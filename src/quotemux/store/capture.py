@@ -23,8 +23,9 @@ from quotemux.capabilities import (
 )
 from quotemux.capabilities.inventory import list_capability_ids
 from quotemux.concepts import QuoteMuxConcepts
-from quotemux.fact_ref_writes import get_fact_ref_writer
-from quotemux.infra.common import format_date_value
+from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
+from quotemux.fact_ref_writes import StockIntradayCommitUnknown, get_fact_ref_writer, write_stock_intraday
+from quotemux.infra.common import format_date_value, format_datetime_value, normalize_stock_code
 from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe
 from quotemux.infra.db.config import (
     DB_CONNECT_TIMEOUT,
@@ -1413,6 +1414,10 @@ def _intraday_missing_universe_dates(trading_days: Sequence[str]) -> tuple[str, 
     if _is_empty_dataframe(frame):
         return ()
     return tuple(format_date_value(row["trade_date"]) for row in frame.to_dict("records") if format_date_value(row["trade_date"]) != "")
+
+
+def _intraday_start_day(identity: dict[str, object]) -> str:
+    return format_date_value(identity.get("start_date") or identity.get("trade_date") or identity.get("start_time"))[:10]
 
 
 def _intraday_request_identity(codes: Sequence[str], trade_date: str) -> dict[str, object]:
@@ -2840,8 +2845,11 @@ class QuoteMuxCaptureJob:
         canonical_scope = _normalize_repair_scope_for_capability(root_capability_id, canonical_scope)
         if root_capability_id == "futures.quotes.back_adjusted_continuous.1m":
             canonical_scope = QuoteMuxCaptureJob._validate_back_adjusted_repair_scope(canonical_scope)
+        payload_data = {"dataset": root_capability_id, "dataset_version": actual_dataset_version, "scope": canonical_scope}
+        if root_capability_id == "stocks.quotes.intraday":
+            payload_data["write_receipt"] = "stock_1m_code_day_v1"
         payload = json.dumps(
-            {"dataset": root_capability_id, "dataset_version": actual_dataset_version, "scope": canonical_scope},
+            payload_data,
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
@@ -3240,9 +3248,17 @@ class QuoteMuxCaptureJob:
                     publication = batch_result.publication
                 for issue in batch_result.partial_issues:
                     partial_batches.append({"request_identity": request.request_identity, "error": issue})
+            except StockIntradayCommitUnknown as exc:
+                failed_batches.append({
+                    "request_identity": request.request_identity,
+                    "error": str(exc), "code": "STOCK_INTRADAY_COMMIT_UNKNOWN", "xid": exc.xid,
+                })
+                if on_progress is not None:
+                    on_progress(completed, row_count, coverage_count, len(partial_batches), len(failed_batches))
+                break
             except Exception as exc:
                 if request.capability_id == "stocks.quotes.intraday":
-                    trade_date = format_date_value(request.request_identity.get("start_date", request.request_identity.get("trade_date", "")))
+                    trade_date = _intraday_start_day(request.request_identity)
                     for code in request.request_identity.get("codes", []):
                         self._gaps.record_system_failure(request.capability_id, str(code), trade_date, str(exc))
                 failed_batches.append({"request_identity": request.request_identity, "error": str(exc)})
@@ -3427,51 +3443,91 @@ class QuoteMuxCaptureJob:
         return _CaptureBatchResult((), row_count, row_count_override=row_count)
 
     def _run_intraday_capture_batch(self, request: CaptureRequest) -> _CaptureBatchResult:
+        query = StockQuotesRequest(**{**request.request_identity, "meta_detail": "full"})
         result, report = self._runtime.stocks.get_quotes_query_result_with_report(
-            StockQuotesRequest(**request.request_identity),
+            query,
             write_fact_ref=False,
         )
-        incomplete_codes = tuple(item.code for item in result.meta.codes if not item.complete)
-        if incomplete_codes == ():
-            complete_items = tuple(result.items)
-        else:
-            incomplete_code_set = set(incomplete_codes)
-            complete_items = tuple(item for item in result.items if item.code not in incomplete_code_set)
-        write_count = self._write_fact_ref_items(request.capability_id, complete_items)
-        trade_date = format_date_value(
-            request.request_identity.get(
-                "start_date",
-                request.request_identity.get("trade_date", request.request_identity.get("start_time", "")),
-            )
-        )
-        if len(trade_date) > 10:
-            trade_date = trade_date[:10]
+        trade_date = _intraday_start_day(request.request_identity)
+        end_day = format_date_value(query.end_date or query.trade_date or query.end_time)[:10]
+        requested = set(query.codes)
+        for summary in result.meta.codes:
+            if summary.code not in requested or any(
+                (trade_date and value[:10] < trade_date) or (end_day and value[:10] > end_day)
+                for value in (*summary.missing_trade_dates, *summary.missing_trade_times)
+            ):
+                raise ValueError("stock minute summary outside capture scope")
+        for item in result.items:
+            day = format_datetime_value(item.trade_time, "1m")[:10]
+            if (item.freq != "1m" or item.adjust != "none" or item.code not in requested
+                    or (trade_date and day < trade_date) or (end_day and day > end_day)):
+                raise ValueError("stock minute result outside capture scope")
+        written_days = write_stock_intraday(result.items) if result.items else set()
+        bars_per_day = len(EXPECTED_INTRADAY_BAR_TIMES["1m"])
+        written_dates: dict[str, list[str]] = {}
+        for code, day in written_days or ():
+            written_dates.setdefault(code, []).append(day)
+        write_count = len(written_days or ()) * bars_per_day
         provider_results = report.to_dict()
         provider_success_count = sum(int(item.get("success_count", 0) or 0) for item in report.package_reports())
         system_failed = report.source_error_count > 0 and provider_success_count == 0 and sum(report.source_hit_counts.values()) == 0
-        for summary in result.meta.codes:
-            if summary.complete:
-                if summary.actual_bar_count == summary.expected_bar_count == 240 and write_count > 0 and trade_date != "":
-                    self._gaps.resolve(request.capability_id, summary.code, trade_date, summary.actual_bar_count)
+        unverified = [summary for summary in result.meta.codes if not summary.complete or (
+            len(written_dates.get(summary.code.zfill(6), ())) * bars_per_day < max(bars_per_day, summary.expected_bar_count)
+        )]
+        for code, day in sorted(written_days or ()):
+            self._gaps.resolve(request.capability_id, code, day, bars_per_day)
+        missing_summaries = requested.difference(summary.code for summary in result.meta.codes)
+        for code in sorted(missing_summaries):
+            if trade_date and trade_date not in written_dates.get(code, ()):
+                self._gaps.record_incomplete(
+                    request.capability_id, code, trade_date, bars_per_day, 0, provider_results,
+                    written_days is None or system_failed, "股票 1m 缺少证券覆盖摘要",
+                )
+        if not unverified and not missing_summaries:
+            return _CaptureBatchResult(tuple(result.items), write_count)
+
+        codes = {summary.code.zfill(6) for summary in unverified}
+        observed: dict[str, set[str]] = {}
+        for item in result.items:
+            code = normalize_stock_code(item.code)
+            if not code or code.zfill(6) not in codes:
                 continue
-            if trade_date == "":
+            day = format_datetime_value(item.trade_time, "1m")[:10]
+            if day:
+                observed.setdefault(code.zfill(6), set()).add(day)
+        for summary in unverified:
+            if summary.complete and summary.expected_bar_count == 0:
+                # No eligible session in the query. Keep the original gap evidence.
+                continue
+            code = summary.code.zfill(6)
+            missing_by_day: dict[str, int] = {}
+            for missing in summary.missing_trade_times:
+                day = missing[:10]
+                missing_by_day[day] = missing_by_day.get(day, 0) + 1
+            days = set(summary.missing_trade_dates) | missing_by_day.keys() | observed.get(code, set())
+            if not days and trade_date:
+                days.add(trade_date)
+            if not days and summary.expected_bar_count > 0:
                 raise RuntimeError(f"股票 1m 缺口缺少交易日: code={summary.code}")
-            error = "所有 provider 调用失败" if system_failed else "所有可用 provider 均未返回完整 240 根分钟线"
-            self._gaps.record_incomplete(
-                request.capability_id,
-                summary.code,
-                trade_date,
-                summary.expected_bar_count,
-                summary.actual_bar_count,
-                provider_results,
-                system_failed,
-                error,
-            )
-        if incomplete_codes == ():
-            return _CaptureBatchResult(complete_items, write_count)
-        sample_codes = ",".join(incomplete_codes[:10])
-        issue = f"股票 1m 分钟线覆盖不完整: incomplete_codes={len(incomplete_codes)} sample={sample_codes}"
-        return _CaptureBatchResult(complete_items, write_count, (issue,))
+            for day in sorted(days.difference(written_dates.get(code, ()))):
+                missing_count = missing_by_day.get(day)
+                if missing_count is None and summary.expected_bar_count == bars_per_day and not summary.complete:
+                    missing_count = bars_per_day - summary.actual_bar_count
+                actual_count = bars_per_day - missing_count if missing_count is not None else 0
+                if written_days is None or system_failed:
+                    error = "股票 1m 写入失败" if written_days is None else "所有 provider 调用失败"
+                    actual_count = 0
+                elif missing_count is not None or not summary.complete:
+                    error = f"所有可用 provider 均未返回完整 {bars_per_day} 根分钟线"
+                else:
+                    error = "股票 1m 整日未通过事实写入条件"
+                self._gaps.record_incomplete(
+                    request.capability_id, summary.code, day, bars_per_day, actual_count, provider_results,
+                    written_days is None or system_failed, error,
+                )
+        sample_codes = ",".join(summary.code for summary in unverified[:10])
+        issue = f"股票 1m 覆盖不完整或未写入: incomplete_codes={len(unverified) + len(missing_summaries)} sample={sample_codes}"
+        return _CaptureBatchResult(tuple(result.items), write_count, (issue,))
 
     def _run_runtime_request(self, request: CaptureRequest):
         if request.capability_id == "indexes.catalog":

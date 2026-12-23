@@ -5,7 +5,7 @@ from typing import Sequence
 
 from psycopg.types.json import Jsonb
 
-from quotemux.infra.common import format_date_value
+from quotemux.infra.common import format_date_value, stock_market_name
 from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe
 from quotemux.stock_scope import stock_in_scope, stock_market_condition
 
@@ -589,9 +589,9 @@ class CaptureGapRepository:
                 missing_count, status, provider_results, retry_count, first_seen_at,
                 last_seen_at, last_attempt_at, last_error
             )
-            values (%s, '', %s, %s::date, %s, %s, %s, %s, %s, 1, now(), now(), now(), %s)
+            values (%s, %s, %s, %s::date, %s, %s, %s, %s, %s, 1, now(), now(), now(), %s)
             on conflict (capability_id, code, trade_date) do update
-            set expected_count = excluded.expected_count,
+            set market = excluded.market, expected_count = excluded.expected_count,
                 actual_count = excluded.actual_count,
                 missing_count = excluded.missing_count,
                 status = excluded.status,
@@ -601,9 +601,11 @@ class CaptureGapRepository:
                 last_attempt_at = now(),
                 resolved_at = null,
                 last_error = excluded.last_error
+            where market_data_capture_gaps.market in ('', excluded.market)
             """,
             (
                 capability_id,
+                stock_market_name(code) if capability_id == INTRADAY_CAPABILITY_ID else "",
                 code,
                 trade_date,
                 expected_count,
@@ -627,18 +629,20 @@ class CaptureGapRepository:
                 missing_count, status, provider_results, retry_count, first_seen_at,
                 last_seen_at, last_attempt_at, last_error
             )
-            values (%s, '', %s, %s::date, 240, 0, 240, %s, %s, 1, now(), now(), now(), %s)
+            values (%s, %s, %s, %s::date, 240, 0, 240, %s, %s, 1, now(), now(), now(), %s)
             on conflict (capability_id, code, trade_date) do update
-            set status = excluded.status,
+            set market = excluded.market, status = excluded.status,
                 provider_results = excluded.provider_results,
                 retry_count = market_data_capture_gaps.retry_count + 1,
                 last_seen_at = now(),
                 last_attempt_at = now(),
                 resolved_at = null,
                 last_error = excluded.last_error
+            where market_data_capture_gaps.market in ('', excluded.market)
             """,
             (
                 capability_id,
+                stock_market_name(code) if capability_id == INTRADAY_CAPABILITY_ID else "",
                 code,
                 trade_date,
                 GAP_SYSTEM_FAILED,
@@ -650,11 +654,14 @@ class CaptureGapRepository:
 
     def resolve(self, capability_id: str, code: str, trade_date: str, actual_count: int) -> None:
         self._ensure_schema()
-        resolve_scope_condition = stock_market_condition("market_data_capture_gaps")
+        if capability_id == INTRADAY_CAPABILITY_ID and not stock_in_scope(code):
+            return
+        resolve_scope_condition = stock_market_condition("market_data_capture_gaps", allow_blank_market=True)
         if not execute_sql(
             """
             update market_data_capture_gaps
-            set actual_count = %s,
+            set market = coalesce(nullif(market, ''), %s),
+                actual_count = %s,
                 missing_count = 0,
                 status = %s,
                 last_seen_at = now(),
@@ -664,7 +671,7 @@ class CaptureGapRepository:
             where capability_id = %s and code = %s and trade_date = %s::date
               and """ + resolve_scope_condition + """
             """,
-            (actual_count, GAP_RESOLVED, capability_id, code, trade_date),
+            (stock_market_name(code), actual_count, GAP_RESOLVED, capability_id, code, trade_date),
         ):
             raise RuntimeError(f"行情缺口解决状态更新失败: code={code} trade_date={trade_date}")
 
