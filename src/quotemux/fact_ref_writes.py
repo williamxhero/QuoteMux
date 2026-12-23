@@ -504,10 +504,18 @@ def _complete_stock_1m_days(items: Sequence[StockQuoteItem]) -> dict[tuple[str, 
         prices = (item.open, item.high, item.low, item.close)
         if (any(x is None or not isfinite(x) or x <= 0 for x in prices)
                 or any(x is None or not isfinite(x) or x < 0 for x in (item.volume, item.amount))
+                or not (item.low <= item.open <= item.high and item.low <= item.close <= item.high)
                 or item.adjust != "none"):
             invalid_days.add(key)
             continue
-        grouped.setdefault(key, {})[bar_time] = item
+        day = grouped.setdefault(key, {})
+        previous = day.get(bar_time)
+        if previous is not None and (
+            previous.open, previous.high, previous.low, previous.close, previous.volume, previous.amount
+        ) != (*prices, item.volume, item.amount):
+            invalid_days.add(key)
+            continue
+        day[bar_time] = item
 
     # Every key admitted above is on the grid; a full key count means a full day.
     return {key: day for key, day in grouped.items() if key not in invalid_days and len(day) == len(expected_times)}
