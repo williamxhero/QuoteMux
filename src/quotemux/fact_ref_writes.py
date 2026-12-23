@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from itertools import chain
+from math import isfinite
 
 from pydantic import BaseModel
 
@@ -493,7 +494,10 @@ def _complete_stock_1m_days(items: Sequence[StockQuoteItem]) -> dict[tuple[str, 
         if bar_time not in expected_times:
             continue
         key = (code.zfill(6), trade_time[:10])
-        if None in (item.open, item.high, item.low, item.close, item.amount):
+        prices = (item.open, item.high, item.low, item.close)
+        if (any(x is None or not isfinite(x) or x <= 0 for x in prices)
+                or any(x is None or not isfinite(x) or x < 0 for x in (item.volume, item.amount))
+                or item.adjust != "none"):
             invalid_days.add(key)
             continue
         grouped.setdefault(key, {})[bar_time] = item
@@ -658,6 +662,13 @@ def _refresh_stock_1m_daily_coverage(cursor, days: Iterable[tuple[str, str]]) ->
              and bars.bar_time >= affected.trade_date::timestamp
              and bars.bar_time < affected.trade_date::timestamp + interval '1 day'
             group by bars.market, bars.code, affected.trade_date
+            having count(distinct bars.bar_time::time) filter (
+                where bars.bar_time::time = any(%s::time[])
+                  and bars.low > 0 and bars.high < 'Infinity'::float8
+                  and bars.open between bars.low and bars.high
+                  and bars.close between bars.low and bars.high
+                  and bars.volume >= 0 and bars.amount >= 0 and bars.amount < 'Infinity'::float8
+            ) = 240
         )
         insert into readmodel.stock_bar_1m_daily_coverage
           (market, code, trade_date, row_count, first_bar_time, last_bar_time, updated_at)
@@ -670,7 +681,7 @@ def _refresh_stock_1m_daily_coverage(cursor, days: Iterable[tuple[str, str]]) ->
             last_bar_time = excluded.last_bar_time,
             updated_at = excluded.updated_at
         """,
-        (markets, codes, trade_dates),
+        (markets, codes, trade_dates, list(EXPECTED_INTRADAY_BAR_TIMES["1m"])),
     )
     if cursor.rowcount != len(affected):
         raise RuntimeError("stock minute daily coverage incomplete")

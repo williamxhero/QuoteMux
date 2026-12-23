@@ -3451,6 +3451,12 @@ class QuoteMuxCaptureJob:
         trade_date = _intraday_start_day(request.request_identity)
         end_day = format_date_value(query.end_date or query.trade_date or query.end_time)[:10]
         requested = set(query.codes)
+        for summary in result.meta.codes:
+            if summary.code not in requested or any(
+                (trade_date and value[:10] < trade_date) or (end_day and value[:10] > end_day)
+                for value in (*summary.missing_trade_dates, *summary.missing_trade_times)
+            ):
+                raise ValueError("stock minute summary outside capture scope")
         for item in result.items:
             day = format_datetime_value(item.trade_time, "1m")[:10]
             if (item.freq != "1m" or item.adjust != "none" or item.code not in requested
@@ -3466,7 +3472,7 @@ class QuoteMuxCaptureJob:
         provider_success_count = sum(int(item.get("success_count", 0) or 0) for item in report.package_reports())
         system_failed = report.source_error_count > 0 and provider_success_count == 0 and sum(report.source_hit_counts.values()) == 0
         unverified = [summary for summary in result.meta.codes if not summary.complete or (
-            len(written_dates.get(summary.code.zfill(6), ())) * bars_per_day < summary.expected_bar_count
+            len(written_dates.get(summary.code.zfill(6), ())) * bars_per_day < max(bars_per_day, summary.expected_bar_count)
         )]
         for code, day in sorted(written_days or ()):
             self._gaps.resolve(request.capability_id, code, day, bars_per_day)
@@ -3490,6 +3496,9 @@ class QuoteMuxCaptureJob:
             if day:
                 observed.setdefault(code.zfill(6), set()).add(day)
         for summary in unverified:
+            if summary.complete and summary.expected_bar_count == 0:
+                # No eligible session in the query. Keep the original gap evidence.
+                continue
             code = summary.code.zfill(6)
             missing_by_day: dict[str, int] = {}
             for missing in summary.missing_trade_times:
