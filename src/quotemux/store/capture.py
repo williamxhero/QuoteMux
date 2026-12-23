@@ -47,7 +47,7 @@ from quotemux.stock_scope import CONCEPT_VALUE_MARKET_SCOPE
 from quotemux.requests.indexes import IndexMembersRequest, IndexQuotesRequest
 from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
-from quotemux.stock_scope import intraday_daily_eligible, stock_daily_observed, stock_in_scope, stock_market_condition
+from quotemux.stock_scope import valid_stock_minute, intraday_daily_eligible, stock_daily_observed, stock_in_scope, stock_market_condition
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.store.capture_gaps import CaptureGap, CaptureGapRepository
 from quotemux.store.default_update_policy import get_capability_update_policy_default
@@ -1354,15 +1354,12 @@ def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
             where daily.trade_date = %s
               and {intraday_daily_eligible("daily")}
         ), standard_coverage as (
-            select code, count(*) as bar_count
+            select code, count(distinct bars.bar_time) as bar_count
             from fact.stock_bar_1m bars
             where bar_time >= %s::date
               and {stock_market_condition("bars")}
               and bar_time < %s::date + interval '1 day'
-              and (
-                    bar_time::time between time '09:31:00' and time '11:30:00'
-                 or bar_time::time between time '13:01:00' and time '15:00:00'
-              )
+              and {valid_stock_minute("bars")}
             group by code
         )
         select expected.code
@@ -1371,7 +1368,7 @@ def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
         where coalesce(coverage.bar_count, 0) < 240
         order by expected.code
         """,
-        (trade_date, trade_date, trade_date),
+        (trade_date, trade_date, trade_date, list(EXPECTED_INTRADAY_BAR_TIMES["1m"])),
     )
     if _is_empty_dataframe(frame):
         return ()

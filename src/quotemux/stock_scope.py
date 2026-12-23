@@ -279,6 +279,18 @@ def daily_observation(alias: str, columns: set[str]) -> str:
     return f"({evidence} or ({close}))"
 
 
+def valid_stock_minute(alias: str) -> str:
+    """One SQL time[] parameter supplies the full exchange minute grid."""
+    return f"""(
+        {alias}.bar_time::time = any(%s::time[])
+        and {alias}.low > 0 and {alias}.high < 'Infinity'::float8
+        and {alias}.open between {alias}.low and {alias}.high
+        and {alias}.close between {alias}.low and {alias}.high
+        and {alias}.volume >= 0 and {alias}.volume < 'Infinity'::float8
+        and {alias}.amount >= 0 and {alias}.amount < 'Infinity'::float8
+    )"""
+
+
 def stock_daily_observed(alias: str) -> str:
     """Canonical fact.stock_daily_1d observation, including explicit suspensions."""
     return daily_observation(alias, {"is_suspended", "pre_close"})

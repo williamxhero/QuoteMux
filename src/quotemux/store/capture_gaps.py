@@ -5,9 +5,10 @@ from typing import Sequence
 
 from psycopg.types.json import Jsonb
 
+from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.infra.common import format_date_value, stock_market_name
 from quotemux.infra.db.client import execute_many, execute_sql, query_dataframe
-from quotemux.stock_scope import intraday_daily_eligible, stock_daily_observed, stock_in_scope, stock_market_condition
+from quotemux.stock_scope import valid_stock_minute, intraday_daily_eligible, stock_daily_observed, stock_in_scope, stock_market_condition
 
 
 GAP_PENDING = "pending"
@@ -469,19 +470,12 @@ class CaptureGapRepository:
                 where daily.trade_date = %s::date
                   and {intraday_daily_eligible("daily")}
             ), actual as (
-                select bars.market, bars.code, count(*)::integer as bar_count
+                select bars.market, bars.code, count(distinct bars.bar_time)::integer as bar_count
                 from fact.stock_bar_1m bars
                 where bars.bar_time >= %s::date
                   and bars.bar_time < %s::date + interval '1 day'
                   and {stock_market_condition("bars")}
-                  and (
-                        bars.bar_time::time between time '09:31:00' and time '11:30:00'
-                     or bars.bar_time::time between time '13:01:00' and time '15:00:00'
-                  )
-                  and bars.open is not null
-                  and bars.high is not null
-                  and bars.low is not null
-                  and bars.close is not null
+                  and {valid_stock_minute("bars")}
                 group by bars.market, bars.code
             )
             insert into market_data_intraday_coverage_daily (
@@ -497,7 +491,7 @@ class CaptureGapRepository:
                 actual_count = excluded.actual_count,
                 audited_at = now()
             """,
-            (trade_date, trade_date, trade_date, INTRADAY_CAPABILITY_ID, trade_date),
+            (trade_date, trade_date, trade_date, list(EXPECTED_INTRADAY_BAR_TIMES["1m"]), INTRADAY_CAPABILITY_ID, trade_date),
         ):
             raise RuntimeError(f"股票 1m 单日覆盖审计失败: trade_date={trade_date}")
         if not execute_sql(
