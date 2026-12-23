@@ -188,13 +188,24 @@ def _index_catalog_from_quotes(items: Sequence[IndexQuoteItem]) -> list[IndexCat
     return catalog_items
 
 
+def is_empty_stock_daily(item: StockQuoteItem) -> bool:
+    """A previous close alone is neither a daily observation nor a suspension."""
+    return (
+        item.freq == "1d"
+        and not item.is_suspended
+        and all(value is None or value == 0 for value in (
+            item.open, item.high, item.low, item.close, item.volume, item.amount,
+        ))
+    )
+
+
 def _upsert_stock_daily(items: Sequence[StockQuoteItem]) -> bool:
     existing_columns = _existing_columns("fact", "stock_daily_1d")
     optional_columns = tuple(column_name for column_name in ("pre_close", "change", "pct_chg") if column_name in existing_columns)
     params: list[tuple[object, ...]] = []
     daily_codes: list[str] = []
     for item in items:
-        if item.freq != "1d":
+        if item.freq != "1d" or is_empty_stock_daily(item):
             continue
         code = normalize_stock_code(item.code).zfill(6)
         trade_date = format_date_value(item.trade_time)
@@ -375,6 +386,11 @@ _STOCK_LISTED_DATE_REPAIR_SQL = """
         select day_rows.market, day_rows.code, min(day_rows.trade_date) as listed_date
         from fact.stock_daily_1d day_rows
         join target_codes target on target.code = day_rows.code
+        -- Mirror is_empty_stock_daily for historical rows retained in place.
+        where day_rows.is_suspended is true
+           or coalesce(day_rows.open, 0) <> 0 or coalesce(day_rows.high, 0) <> 0
+           or coalesce(day_rows.low, 0) <> 0 or coalesce(day_rows.close, 0) <> 0
+           or coalesce(day_rows.volume, 0) <> 0 or coalesce(day_rows.amount, 0) <> 0
         group by day_rows.market, day_rows.code
     )
     update ref.stock stock_ref
