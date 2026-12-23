@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+import math
 import os
 
 from platform_models import AdjFactorItem, AuditItem, AuctionItem, BSECodeMappingItem, CcassHoldingDetailItem, CcassHoldingItem, ChipDistributionItem, ChipPerformanceItem, CorporateActionCoverage, DisclosureDateItem, DividendItem, DividendPage, ExpressItem, ForecastItem, HKConnectHoldingItem, HKConnectTargetItem, HLSignalItem, LimitOrderAmountItem, MainBusinessItem, ManagementRewardItem, NameHistoryItem, NineTurnItem, PledgeDetailItem, PledgeStatItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, RightsIssuePage, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockAHComparisonItem, StockArchiveItem, StockBasicInfo, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinancialPitRawItem, StockFinanceIndicatorItem, StockFinancialStatementItem, StockManagerItem, StockMarginItem, StockMoneyFlowItem, StockPremarketItem, StockProfileItem, StockQuoteCodeSummary, StockQuoteItem, StockQuotesMeta, StockQuotesQueryResult, StockRiskFlagItem, StockStrategyFactorItem, StockTransactionItem, SurveyItem, TechnicalFactorItem, UnlockScheduleItem
@@ -948,6 +949,14 @@ def _accept_stock_bar(item: StockQuoteItem) -> bool:
         scoped_stock_item_code(item)
     except ValueError:
         return False
+    if item.freq == "1m":
+        values = (item.open, item.high, item.low, item.close, item.volume, item.amount)
+        if any(value is None or not math.isfinite(float(value)) for value in values):
+            return False
+        if any(float(value) <= 0 for value in values[:4]) or any(float(value) < 0 for value in values[4:]):
+            return False
+        if not (float(item.low) <= float(item.open) <= float(item.high) and float(item.low) <= float(item.close) <= float(item.high)):
+            return False
     return True
 
 
