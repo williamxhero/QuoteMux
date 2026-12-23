@@ -10,7 +10,7 @@ from quotemux.infra.common import format_date_value, format_datetime_value, norm
 from quotemux.infra.db.client import _acquire_connection, _release_connection, execute_many, execute_many_with_migration_journal, execute_sql, query_dataframe
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 from quotemux.stock_reference_authority import ensure_stock_reference_authority_schema
-from quotemux.stock_scope import stock_in_scope
+from quotemux.stock_scope import invalid_daily_volume, scoped_stock_item_code, stock_in_scope
 from quotemux.strict_read import reject_in_strict_public_read
 
 
@@ -199,17 +199,25 @@ def is_empty_stock_daily(item: StockQuoteItem) -> bool:
     )
 
 
+def accepts_stock_daily(item: StockQuoteItem) -> bool:
+    try:
+        scoped_stock_item_code(item)
+    except ValueError:
+        return False
+    return item.freq == "1d" and not is_empty_stock_daily(item) and not invalid_daily_volume(item)
+
+
 def _upsert_stock_daily(items: Sequence[StockQuoteItem]) -> bool:
     existing_columns = _existing_columns("fact", "stock_daily_1d")
     optional_columns = tuple(column_name for column_name in ("pre_close", "change", "pct_chg") if column_name in existing_columns)
     params: list[tuple[object, ...]] = []
     daily_codes: list[str] = []
     for item in items:
-        if item.freq != "1d" or is_empty_stock_daily(item):
+        if not accepts_stock_daily(item):
             continue
-        code = normalize_stock_code(item.code).zfill(6)
+        code = scoped_stock_item_code(item)
         trade_date = format_date_value(item.trade_time)
-        if code == "" or trade_date == "" or not stock_in_scope(code):
+        if not trade_date:
             continue
         daily_codes.append(code)
         optional_values = tuple(getattr(item, column_name) for column_name in optional_columns)
@@ -425,6 +433,10 @@ _STOCK_DAILY_METRICS_REPAIR_SQL = """
             ) as previous_close
         from fact.stock_daily_1d daily_rows
         join target_codes target on target.code = daily_rows.code
+        where daily_rows.is_suspended is true
+           or coalesce(daily_rows.open, 0) <> 0 or coalesce(daily_rows.high, 0) <> 0
+           or coalesce(daily_rows.low, 0) <> 0 or coalesce(daily_rows.close, 0) <> 0
+           or coalesce(daily_rows.volume, 0) <> 0 or coalesce(daily_rows.amount, 0) <> 0
     )
     update fact.stock_daily_1d target
     set pre_close = coalesce(target.pre_close, metric_rows.previous_close, metric_rows.close),
