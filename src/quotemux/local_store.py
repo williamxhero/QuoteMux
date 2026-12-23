@@ -4,12 +4,16 @@ from datetime import date
 
 import pandas as pd
 
-from quotemux.stock_scope import scoped_stock_code
-
 from platform_models import ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, HLSignalItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, TradingCalendarItem
-from quotemux.infra.common import build_time_bounds, format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code
+from quotemux.infra.common import build_time_bounds, format_date_value, format_datetime_value, normalize_index_code
 from quotemux.infra.db.market_reads import load_concept_daily_frame, load_concept_daily_snapshot_frame, load_etf_daily_frame, load_index_daily_frame, load_latest_complete_concept_daily_snapshot_frame, load_latest_complete_concept_daily_snapshot_ids, load_stock_intraday_frame
 from quotemux.infra.db.reference_reads import load_concept_catalog_frame, load_concept_member_history_frame, load_concept_members_frame, load_etf_catalog_frame, load_index_catalog_frame, load_stock_catalog_frame, load_stock_hl_frame, load_stock_name_history_frame, load_trade_calendar_frame
+from quotemux.stock_scope import scoped_stock_code
+
+
+def _scoped_code_or_empty(value: object) -> str:
+    text = str(value or "").strip()
+    return "" if text == "" else scoped_stock_code(text)
 
 
 def _frame_to_stock_quote_items(frame: pd.DataFrame, freq: str):
@@ -48,7 +52,7 @@ def get_local_stock_intraday_quotes(codes: list[str], freq: str, trade_date: str
     if freq not in {"1m", "5m", "30m"}:
         return []
     request_start_dt, request_end_dt = build_time_bounds(trade_date, start_date, end_date, start_time, end_time, count, True)
-    normalized_codes = [scoped_stock_code(code) for code in codes if str(code).strip()]
+    normalized_codes = [_scoped_code_or_empty(code) for code in codes]
     normalized_codes = [code for code in dict.fromkeys(normalized_codes) if code]
     raw_frame = load_stock_intraday_frame(normalized_codes, request_start_dt, request_end_dt, freq)
     items = _frame_to_stock_quote_items(raw_frame, freq)
@@ -109,7 +113,7 @@ def get_local_etf_daily_quotes(ts_codes: list[str], trade_date: str, start_date:
 
 
 def get_local_stock_hl_signal(code: str, trade_date: str, start_date: str, end_date: str) -> list[HLSignalItem]:
-    actual_code = normalize_stock_code(code)
+    actual_code = _scoped_code_or_empty(code)
     if actual_code == "":
         return []
     frame = load_stock_hl_frame(actual_code, format_date_value(trade_date), format_date_value(start_date), format_date_value(end_date))
@@ -270,7 +274,7 @@ def get_local_stock_catalog(codes: list[str], name: str, exchange: str, list_sta
 
 
 def get_local_stock_name_history(code: str, start_date: str, end_date: str) -> list[NameHistoryItem]:
-    actual_code = normalize_stock_code(code)
+    actual_code = _scoped_code_or_empty(code)
     if actual_code == "":
         return []
     frame = load_stock_name_history_frame(actual_code, format_date_value(start_date), format_date_value(end_date))
@@ -311,7 +315,7 @@ def get_local_concept_profile(concept_id: str) -> list[ConceptCatalogItem]:
 
 
 def get_local_concept_members(concept_id: str, trade_date: str) -> list[ConceptMemberItem]:
-    actual_trade_date = format_date_value(trade_date)
+    actual_trade_date = format_date_value(trade_date) or date.today().strftime("%Y-%m-%d")
     frame = load_concept_members_frame(concept_id, actual_trade_date)
     if frame.empty:
         return []

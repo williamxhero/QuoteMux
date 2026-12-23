@@ -2,19 +2,17 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
 from quotemux.capabilities import get_capability_config_root
-from quotemux.config_runtime.models import ContractPolicyOverride, RuntimeProfile, SourceInstanceConfig, source_config_object
+from quotemux.config_runtime.models import ContractPolicyOverride, RuntimeProfile, SourceInstanceConfig
 from quotemux.source_packages.manifest import SourcePackageManifest
 
 
 LEGACY_PACKAGE_ALIASES: dict[str, str] = {}
-_MISSING_PUBLISHED_FILE = object()
 LEGACY_CONTRACT_ALIASES = {
     "updater.stock_bar_1m": "stocks.quotes.intraday",
     "updater.index_bar_1d": "indexes.quotes.daily",
@@ -74,16 +72,11 @@ class RuntimeConfigStore:
 
     def ensure_initialized(
         self,
-        manifests: tuple[SourcePackageManifest, ...] | Callable[[], tuple[SourcePackageManifest, ...]],
+        manifests: tuple[SourcePackageManifest, ...],
         default_policies: tuple[ContractPolicyOverride, ...],
     ) -> None:
-        # Decode both drafts and published instances before discovering packages
-        # or writing any defaults. A bad profile must leave the draft untouched.
-        instances = self.read_instances()
-        profiles = self.read_profiles()
-        if callable(manifests):
-            manifests = manifests()
         self._root.mkdir(parents=True, exist_ok=True)
+        instances = self.read_instances()
         if instances == ():
             instances = self._build_default_instances(manifests)
             self.write_instances(instances)
@@ -100,6 +93,7 @@ class RuntimeConfigStore:
             next_draft_policies = self._merge_missing_default_policies(self._resolve_policy_source_orders(instances, draft_policies), default_policies)
             if next_draft_policies != draft_policies:
                 self.write_draft_policies(next_draft_policies)
+        profiles = self.read_profiles()
         if profiles == ():
             default_profile = self._build_default_profile(instances, default_policies)
             self.write_profiles((default_profile,))
@@ -112,23 +106,9 @@ class RuntimeConfigStore:
             if self.read_state().active_profile_id == "":
                 self.write_state(RuntimeState(active_profile_id=profiles[-1].profile_id, previous_profile_ids=()))
 
-    @staticmethod
-    def _read_source_records(path: Path) -> list[dict[str, object]]:
-        # Only an absent file denotes a new configuration. Never replace
-        # unreadable source records with automatically enabled defaults.
-        try:
-            text = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            if path.is_symlink():
-                raise
-            return []
-        payload = json.loads(text, object_pairs_hook=source_config_object)
-        if not isinstance(payload, list) or not all(isinstance(item, dict) for item in payload):
-            raise ValueError(f"invalid source configuration in {path.name}")
-        return payload
-
     def read_instances(self) -> tuple[SourceInstanceConfig, ...]:
-        return tuple(SourceInstanceConfig.from_dict(item) for item in self._read_source_records(self._instances_path))
+        payload = self._read_json(self._instances_path, [])
+        return tuple(SourceInstanceConfig.from_dict(item) for item in payload if isinstance(item, dict))
 
     def write_instances(self, instances: tuple[SourceInstanceConfig, ...]) -> None:
         self._write_json(self._instances_path, [item.to_dict() for item in instances])
@@ -141,73 +121,24 @@ class RuntimeConfigStore:
         self._write_json(self._draft_policies_path, [item.to_dict() for item in policies])
 
     def read_profiles(self) -> tuple[RuntimeProfile, ...]:
-        return tuple(RuntimeProfile.from_dict(item) for item in self._read_source_records(self._profiles_path))
+        payload = self._read_json(self._profiles_path, [])
+        return tuple(RuntimeProfile.from_dict(item) for item in payload if isinstance(item, dict))
 
-    @staticmethod
-    def _read_published_file(path: Path) -> object:
-        def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-            result = {}
-            for key, value in pairs:
-                if key in result:
-                    raise ValueError("duplicate published configuration key")
-                result[key] = value
-            return result
-
-        try:
-            text = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            if path.is_symlink():
-                raise
-            return _MISSING_PUBLISHED_FILE
-        return json.loads(text, object_pairs_hook=unique_object)
-
-    def read_active_published_profile(self) -> RuntimeProfile | None:
-        """Read a published profile as-is. Absence of both files is a cold runtime."""
-        state = self._read_published_file(self._state_path)
-        profiles = self._read_published_file(self._profiles_path)
-        if state is _MISSING_PUBLISHED_FILE and profiles is _MISSING_PUBLISHED_FILE:
-            return None
-        if not isinstance(state, dict) or not isinstance(profiles, list):
-            raise ValueError("published runtime state or profiles are invalid")
-        active_id = state.get("active_profile_id")
-        if not isinstance(active_id, str) or not active_id.strip():
-            raise ValueError("published runtime state has no active profile")
-
-        by_id = {}
-        for profile in profiles:
-            profile_id = profile.get("profile_id") if isinstance(profile, dict) else None
-            if not isinstance(profile_id, str) or not profile_id.strip() or profile_id in by_id:
-                raise ValueError("published profile IDs must be nonempty and unique")
-            by_id[profile_id] = profile
-        if active_id not in by_id:
-            raise ValueError("published active profile does not exist")
-
-        active = by_id[active_id]
-        instances = active.get("source_instances")
-        if not isinstance(instances, list) or any(
-            not isinstance(instance, dict)
-            or any(
-                not isinstance(instance.get(field), str) or not instance[field].strip()
-                for field in ("instance_id", "package_id")
-            )
-            for instance in instances
-        ):
-            raise ValueError("published source instances are invalid")
-        overrides = active.get("contract_policy_overrides", [])
-        if not isinstance(overrides, list) or any(
-            not isinstance(policy, dict)
-            or not isinstance(policy.get("contract_name"), str)
-            or not policy["contract_name"].strip()
-            or not isinstance(policy.get("source_order"), list)
-            or any(not isinstance(item, str) or not item.strip() for item in policy["source_order"])
-            for policy in overrides
-        ):
-            raise ValueError("published contract policies are invalid")
-        profile = RuntimeProfile.from_dict(active)
-        ids = {item.instance_id for item in profile.source_instances}
-        if len(ids) != len(profile.source_instances):
-            raise ValueError("published source instance IDs must be unique")
-        return profile
+    def resolve_profile_for_runtime(
+        self,
+        profile: RuntimeProfile,
+        default_policies: tuple[ContractPolicyOverride, ...],
+    ) -> RuntimeProfile:
+        """Resolve a stored profile for execution without rewriting its history."""
+        instances = self.read_instances()
+        if profile.profile_id == "profile-default":
+            policies = self._resolve_policy_source_orders(instances, default_policies)
+            return replace(profile, source_instances=instances, contract_policy_overrides=policies)
+        # Resolve legacy package names against the profile's own instances for
+        # execution. Draft-only instances are added only by an explicit publish.
+        policies = self._resolve_policy_source_orders(profile.source_instances, profile.contract_policy_overrides)
+        policies = self._merge_missing_default_policies(policies, default_policies)
+        return replace(profile, contract_policy_overrides=policies)
 
     def write_profiles(self, profiles: tuple[RuntimeProfile, ...]) -> None:
         self._write_json(self._profiles_path, [item.to_dict() for item in profiles])
@@ -314,9 +245,11 @@ class RuntimeConfigStore:
     ) -> RuntimeProfile:
         if profile.profile_id == "profile-default":
             return replace(profile, source_instances=instances, contract_policy_overrides=default_policies)
-        policies = self._resolve_policy_source_orders(profile.source_instances, profile.contract_policy_overrides)
-        policies = self._merge_missing_default_policies(policies, default_policies)
-        return replace(profile, contract_policy_overrides=policies)
+        # Published profiles are immutable historical snapshots. Keep their
+        # source identities and policy order even when the current install no
+        # longer has one of the referenced instances. Draft/default state is
+        # reconciled separately above, and a new publish validates additions.
+        return profile
 
     def _resolve_policy_source_orders(
         self,

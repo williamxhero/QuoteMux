@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Callable, Generic, Sequence, TypeVar
 
 from pydantic import BaseModel
@@ -31,8 +31,6 @@ class CapabilityQuerySpec(Generic[T]):
     write_empty_coverage: bool = False
     payload_builder: Callable[[list[T]], list[object]] | None = None
     fact_ref_writer: Callable[[list[T]], bool] | None = None
-    filter_items: Callable[[list[T]], list[T]] | None = None
-    filter_store_payload: Callable[[dict[str, object]], bool] | None = None
 
 
 def _store_hit_report(capability_id: str) -> ContractReport:
@@ -67,16 +65,6 @@ def _provider_steps(spec: CapabilityQuerySpec[T]) -> tuple[ProviderStep[T], ...]
     if callable(spec.provider_steps):
         return spec.provider_steps()
     return spec.provider_steps
-
-
-def filter_provider_steps(steps: Sequence[ProviderStep[T]], filter_items: Callable[[list[T]], list[T]]) -> tuple[ProviderStep[T], ...]:
-    # Filter before a provider can satisfy fallback.
-    def filtered_fetcher(step: ProviderStep[T]) -> Callable[..., list[T]]:
-        def fetch(*args) -> list[T]:
-            return filter_items(step.fetcher(*args))
-        return fetch
-
-    return tuple(replace(step, fetcher=filtered_fetcher(step)) for step in steps)
 
 
 def _merge_base_items(store_items: list[T], base_items: Sequence[T], key_fields: tuple[str, ...]) -> list[T]:
@@ -115,20 +103,9 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
     store_items: list[T] = []
     store_status = "skip"
     uses_fact_ref = spec.fact_ref_writer is not None
-    # Index daily quotes need both the formal fact table and cache coverage.
-    # The cache is the read-side range planner, while the fact writer preserves
-    # the durable index read model. Other fact-backed capabilities retain their
-    # existing cache-disabled behavior.
-    cache_enabled = spec.store_enabled and (not uses_fact_ref or spec.capability_id == "indexes.quotes.daily")
+    cache_enabled = spec.store_enabled and not uses_fact_ref
     if cache_enabled:
-        if spec.filter_store_payload is None:
-            store_items, store_read = load_store_result(spec.capability_id, spec.store_identity, spec.model_type)
-        else:
-            store_items, store_read = load_store_result(
-                spec.capability_id, spec.store_identity, spec.model_type, payload_filter=spec.filter_store_payload,
-            )
-        if spec.filter_items is not None:
-            store_items = spec.filter_items(store_items)
+        store_items, store_read = load_store_result(spec.capability_id, spec.store_identity, spec.model_type)
         store_items = merge_model_lists([], store_items, spec.key_fields)
         store_status = store_read.status
         if store_read.hit:
@@ -137,13 +114,10 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
                 return sorted_items, _store_hit_report(spec.capability_id)
             store_status = "partial_hit"
 
-    scoped_base = spec.base_items
-    if spec.filter_store_payload is not None and spec.filter_items is not None:
-        scoped_base = spec.filter_items(list(scoped_base))
-    base_items = _merge_base_items(store_items if store_status == "partial_hit" else [], scoped_base, spec.key_fields)
+    base_items = _merge_base_items(store_items if store_status == "partial_hit" else [], spec.base_items, spec.key_fields)
     if spec.request_builder(base_items) == []:
         sorted_items = sort_items(base_items, spec.sort_fields) if spec.sort_fields else base_items
-        report = _base_report(spec.capability_id, spec.base_source_name, _has_items(scoped_base))
+        report = _base_report(spec.capability_id, spec.base_source_name, _has_items(spec.base_items))
         if cache_enabled and (sorted_items != [] or spec.write_empty_coverage):
             store_write = store_result(spec.capability_id, spec.store_identity, _store_payload(spec, sorted_items), report, report.quarantine_count)
             report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale", write=store_write.status == "write")
@@ -151,33 +125,23 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
             report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale")
         return sorted_items, report
 
-    steps = _provider_steps(spec)
-    if spec.filter_store_payload is not None and spec.filter_items is not None:
-        steps = filter_provider_steps(steps, spec.filter_items)
     merged_items, fallback_report = run_fallback_chain_with_report(
         spec.capability_id,
         base_items,
         spec.key_fields,
         spec.request_builder,
-        steps,
+        _provider_steps(spec),
         spec.source_order,
     )
-    if spec.filter_items is not None:
-        merged_items = spec.filter_items(merged_items)
     sorted_items = sort_items(merged_items, spec.sort_fields) if spec.sort_fields else merged_items
-    report = ContractReport.from_fallback_report(spec.capability_id, fallback_report, spec.base_source_name, _has_items(scoped_base))
-    fact_ref_written = False
+    report = ContractReport.from_fallback_report(spec.capability_id, fallback_report, spec.base_source_name, _has_items(spec.base_items))
     if spec.fact_ref_writer is not None:
         provider_items = _changed_items(base_items, sorted_items, spec.key_fields)
         fact_ref_written = _write_fact_ref_items(spec.capability_id, spec.fact_ref_writer, provider_items)
-    cache_written = False
-    if cache_enabled and (sorted_items != [] or spec.write_empty_coverage):
+        report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale", write=fact_ref_written)
+    elif cache_enabled and (sorted_items != [] or spec.write_empty_coverage):
         store_write = store_result(spec.capability_id, spec.store_identity, _store_payload(spec, sorted_items), report, report.quarantine_count)
-        cache_written = store_write.status == "write"
-    report = report.with_store_stats(
-        partial_hit=store_status == "partial_hit",
-        miss=store_status in {"miss", "skip"},
-        stale=store_status == "stale",
-        write=fact_ref_written or cache_written,
-    )
+        report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale", write=store_write.status == "write")
+    else:
+        report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale")
     return sorted_items, report

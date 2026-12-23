@@ -5,8 +5,6 @@ from datetime import datetime
 
 
 CAPABILITY_TIMEOUT_DEFAULT_SECONDS = 30.0
-STOCK_DAILY_SNAPSHOT_TIMEOUT_SECONDS = 600.0
-STOCK_DAILY_SNAPSHOT_PROVIDER_REQUEST_TIMEOUT_SECONDS = 90.0
 PROVIDER_TIMEOUT_DEFAULT_SECONDS = 10.0
 TIMEOUT_MIN_SECONDS = 3.0
 TIMEOUT_MAX_SECONDS = 60.0
@@ -91,17 +89,6 @@ def default_capability_timeout_policy(capability_id: str) -> CapabilityTimeoutPo
             default_timeout_seconds=LIMIT_ORDER_AMOUNT_CAPABILITY_TIMEOUT_SECONDS,
             min_timeout_seconds=TIMEOUT_MIN_SECONDS,
             max_timeout_seconds=LIMIT_ORDER_AMOUNT_CAPABILITY_MAX_SECONDS,
-            sample_window_size=TIMEOUT_SAMPLE_WINDOW_SIZE,
-            min_sample_count=TIMEOUT_MIN_SAMPLE_COUNT,
-        )
-    if capability_id == "stocks.quotes.daily_snapshot":
-        # Tushare's conservative 700 requests/minute limiter makes a complete
-        # ~5,000-symbol, per-code snapshot take at least 7.2 minutes.
-        return CapabilityTimeoutPolicy(
-            capability_id=capability_id,
-            default_timeout_seconds=STOCK_DAILY_SNAPSHOT_TIMEOUT_SECONDS,
-            min_timeout_seconds=STOCK_DAILY_SNAPSHOT_TIMEOUT_SECONDS,
-            max_timeout_seconds=STOCK_DAILY_SNAPSHOT_TIMEOUT_SECONDS,
             sample_window_size=TIMEOUT_SAMPLE_WINDOW_SIZE,
             min_sample_count=TIMEOUT_MIN_SAMPLE_COUNT,
         )

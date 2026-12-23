@@ -15,7 +15,6 @@ from psycopg.rows import dict_row
 
 from quotemux.infra.db.availability_gate import DbAvailabilityGate
 from quotemux.infra.db.config import DB_CONNECT_TIMEOUT, DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER
-from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 from quotemux.infra.provider_runtime.core import call_provider_api
 from quotemux.strict_read import reject_in_strict_public_read
 
@@ -135,12 +134,10 @@ def _release_connection(connection: psycopg.Connection) -> None:
     try:
         _POOL.put_nowait(connection)
     except Exception:
-        try:
-            connection.close()
-        finally:
-            with _POOL_LOCK:
-                _POOL_CREATED -= 1
-                _POOL_DROPPED += 1
+        connection.close()
+        with _POOL_LOCK:
+            _POOL_CREATED -= 1
+            _POOL_DROPPED += 1
 
 
 def _drop_connection(connection: psycopg.Connection) -> None:
@@ -236,7 +233,11 @@ def _query_dataframe_once(query: str, params: tuple[object, ...]) -> pd.DataFram
         with connection.cursor() as cursor:
             statement_timeout_ms = _int_env("MHK_DB_STATEMENT_TIMEOUT_MS", 0)
             if statement_timeout_ms > 0:
-                cursor.execute("set local statement_timeout = %s", (statement_timeout_ms,))
+                # PostgreSQL utility statements do not accept bind parameters
+                # for the timeout value. The value has already been parsed as
+                # an integer, so interpolating it here is safe and keeps the
+                # statement local to this transaction.
+                cursor.execute(f"set local statement_timeout = {statement_timeout_ms}")
             cursor.execute(query, params)
             rows = cursor.fetchall()
         connection.rollback()
@@ -287,17 +288,10 @@ def execute_sql(query: str, params: tuple[object, ...] = ()) -> bool:
         return False
 
 
-def _execute_many_once(
-    query: str,
-    params_list: list[tuple[object, ...]],
-    *,
-    lock_stock_publication: bool = False,
-) -> bool:
+def _execute_many_once(query: str, params_list: list[tuple[object, ...]]) -> bool:
     connection = _acquire_connection()
     try:
         with connection.cursor() as cursor:
-            if lock_stock_publication:
-                acquire_stock_fact_publication_lock(cursor)
             cursor.executemany(query, params_list)
         connection.commit()
         return True
@@ -308,22 +302,14 @@ def _execute_many_once(
         _release_connection(connection)
 
 
-def execute_many(
-    query: str,
-    params_list: list[tuple[object, ...]],
-    *,
-    lock_stock_publication: bool = False,
-) -> bool:
+def execute_many(query: str, params_list: list[tuple[object, ...]]) -> bool:
     reject_in_strict_public_read("sql_write:execute_many")
     if not params_list:
         return True
     if not _db_available_for_attempt():
         return False
     try:
-        return call_provider_api(
-            "store_db", "execute_many", _execute_many_once, query, params_list,
-            lock_stock_publication=lock_stock_publication,
-        )
+        return call_provider_api("store_db", "execute_many", _execute_many_once, query, params_list)
     except Exception as exc:
         _mark_db_unavailable()
         print(f"store db batch execute failed: {exc}")
@@ -405,24 +391,6 @@ def enable_explicit_range_journaling(cursor: Any) -> None:
     cursor.execute("set local markethub.explicit_range_journal = 'on'")
 
 
-def write_journaled_fact_batch(
-    cursor: Any,
-    query: str,
-    params_list: list[tuple[object, ...]],
-    fact_table: str,
-    bar_time_index: int,
-) -> None:
-    """Write facts and migration ranges using the caller's transaction."""
-    if not params_list:
-        return
-    journal_state = discover_migration_range_journals(cursor, fact_table)
-    if journal_state.has_active_journal:
-        enable_explicit_range_journaling(cursor)
-    cursor.executemany(query, params_list)
-    if journal_state.has_active_journal:
-        append_migration_range_journals(cursor, journal_state, [params[bar_time_index] for params in params_list])
-
-
 def _execute_many_with_migration_journal_once(
     query: str,
     params_list: list[tuple[object, ...]],
@@ -432,7 +400,15 @@ def _execute_many_with_migration_journal_once(
     connection = _acquire_connection()
     try:
         with connection.cursor() as cursor:
-            write_journaled_fact_batch(cursor, query, params_list, fact_table, bar_time_index)
+            journal_state = discover_migration_range_journals(cursor, fact_table)
+            if journal_state.has_active_journal:
+                enable_explicit_range_journaling(cursor)
+            cursor.executemany(query, params_list)
+            append_migration_range_journals(
+                cursor,
+                journal_state,
+                [params[bar_time_index] for params in params_list],
+            )
         connection.commit()
         return True
     except Exception:

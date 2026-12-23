@@ -1,32 +1,17 @@
 from __future__ import annotations
 
-import hashlib
-import json
-import re
-from collections.abc import Callable, Iterable, Sequence
-from datetime import date
-from itertools import chain
-from math import isfinite
+from collections.abc import Callable, Sequence
 
-from psycopg import Cursor
 from pydantic import BaseModel
 
-from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptMoneyFlowItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
+from platform_models import BoardCatalogItem, BoardMemberHistoryItem, BoardQuoteItem, ConceptCatalogItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptQuoteItem, EtfCatalogItem, EtfDailyQuoteItem, IndexCatalogItem, IndexQuoteItem, NameHistoryItem, StockBasicInfo, StockQuoteItem, TradingCalendarItem
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
-from quotemux.concepts import is_concept_id
-from quotemux.index_scope import index_item_in_scope, is_bse_market, concept_member_in_scope
-from quotemux.stock_scope import dated_concept_stock_condition, invalid_daily_volume, scoped_stock_code, scoped_stock_item_code, stock_in_scope, stock_market_condition
 from quotemux.infra.common import format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, stock_market_name
-from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
+from quotemux.infra.db.client import _acquire_connection, _release_connection, execute_many, execute_many_with_migration_journal, execute_sql, query_dataframe
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
-from quotemux.infra.db.reference_reads import load_active_concept_member_aliases
-from quotemux.infra.provider_runtime.core import call_provider_api_once
 from quotemux.stock_reference_authority import ensure_stock_reference_authority_schema
+from quotemux.stock_scope import stock_in_scope
 from quotemux.strict_read import reject_in_strict_public_read
-
-
-CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION = "concept_member_observation_v1"
-CONCEPT_QUOTE_REPAIR_RECEIPT_VERSION = "concept_quote_facts_v1"
 
 
 KNOWN_INDEX_CATALOG: dict[str, IndexCatalogItem] = {
@@ -35,7 +20,6 @@ KNOWN_INDEX_CATALOG: dict[str, IndexCatalogItem] = {
     "000688": IndexCatalogItem(index_code="000688", index_name="科创50", category="broad_market", market="SHSE", publisher="SSE", status="active"),
     "000852": IndexCatalogItem(index_code="000852", index_name="中证1000", category="broad_market", market="A_SHARE", publisher="CSI", status="active"),
     "000905": IndexCatalogItem(index_code="000905", index_name="中证500", category="broad_market", market="A_SHARE", publisher="CSI", status="active"),
-    "000985": IndexCatalogItem(index_code="000985", index_name="中证全指", category="broad_market", market="A_SHARE", publisher="CSI", list_date="2011-08-02", status="active"),
     "399001": IndexCatalogItem(index_code="399001", index_name="深证成指", category="broad_market", market="SZSE", publisher="SZSE", status="active"),
     "399006": IndexCatalogItem(index_code="399006", index_name="创业板指", category="broad_market", market="SZSE", publisher="SZSE", status="active"),
     "899050": IndexCatalogItem(index_code="899050", index_name="北证50", category="broad_market", market="BJSE", publisher="BSE", status="active"),
@@ -172,13 +156,15 @@ def _fallback_index_market(index_code: str) -> str:
         return "SHSE"
     if index_code.startswith("3"):
         return "SZSE"
+    if index_code.startswith("8"):
+        return "BJSE"
     return ""
 
 
 def _index_catalog_from_quotes(items: Sequence[IndexQuoteItem]) -> list[IndexCatalogItem]:
     index_codes = []
     for item in items:
-        if item.freq != "1d" or not index_item_in_scope(item):
+        if item.freq != "1d":
             continue
         index_code = normalize_index_code(item.index_code)
         if index_code != "":
@@ -203,19 +189,16 @@ def _index_catalog_from_quotes(items: Sequence[IndexQuoteItem]) -> list[IndexCat
 
 
 def _upsert_stock_daily(items: Sequence[StockQuoteItem]) -> bool:
-    items = [item for item in items if item.freq == "1d" and stock_in_scope(item.code)]
-    if not items:
-        return True
-    if any(invalid_daily_volume(item) for item in items):
-        return False
     existing_columns = _existing_columns("fact", "stock_daily_1d")
     optional_columns = tuple(column_name for column_name in ("pre_close", "change", "pct_chg") if column_name in existing_columns)
     params: list[tuple[object, ...]] = []
     daily_codes: list[str] = []
     for item in items:
-        code = scoped_stock_code(item.code)
+        if item.freq != "1d":
+            continue
+        code = normalize_stock_code(item.code).zfill(6)
         trade_date = format_date_value(item.trade_time)
-        if code == "" or trade_date == "":
+        if code == "" or trade_date == "" or not stock_in_scope(code):
             continue
         daily_codes.append(code)
         optional_values = tuple(getattr(item, column_name) for column_name in optional_columns)
@@ -308,57 +291,50 @@ def _write_stock_daily_transaction(
             _release_connection(connection)
 
 
-_STOCK_ADJ_FACTOR_UPDATE_SQL = """
-    update fact.stock_daily_1d as daily_rows
-    set adj_factor = incoming.adj_factor, loaded_at = now()
-    from (values (%s, %s, %s::date, %s)) as incoming(market, code, trade_date, adj_factor)
-    where daily_rows.market = incoming.market
-      and daily_rows.code = incoming.code
-      and daily_rows.trade_date = incoming.trade_date
-      and daily_rows.adj_factor is null
-"""
-
-
-def _upsert_stock_adj_factors(items: Sequence[object], *, cursor: Cursor | None = None) -> bool:
-    """Fill missing positive factors, optionally as part of a caller's transaction."""
+def _upsert_stock_adj_factors(items: Sequence[object]) -> bool:
+    """仅把 provider 的有效复权因子填入事实表中的空值。"""
+    if not items:
+        return False
     params: list[tuple[object, ...]] = []
     for item in items:
-        if not stock_in_scope(getattr(item, "code", "")):
-            continue
-        code = scoped_stock_code(item.code)
+        code = normalize_stock_code(str(getattr(item, "code", ""))).zfill(6)
         trade_date = format_date_value(str(getattr(item, "trade_date", "")))
         factor = getattr(item, "adj_factor", None)
-        if code == "" or trade_date == "" or factor is None:
+        if code == "" or trade_date == "" or factor is None or not stock_in_scope(code):
             continue
         try:
             factor_value = float(factor)
-        except (TypeError, ValueError, OverflowError):
+        except (TypeError, ValueError):
             continue
-        if not isfinite(factor_value) or factor_value <= 0:
+        if factor_value <= 0:
             continue
-        code = code.zfill(6)
         params.append((_stock_market(code), code, trade_date, factor_value))
     if not params:
         return False
-    if cursor is not None:
-        reject_in_strict_public_read("stock_adj_factor_artifact_write")
-        cursor.executemany(_STOCK_ADJ_FACTOR_UPDATE_SQL, params)
-        return True
-    if "adj_factor" not in _existing_columns("fact", "stock_daily_1d"):
+    existing_columns = _existing_columns("fact", "stock_daily_1d")
+    if "adj_factor" not in existing_columns:
         return False
-    return execute_many(_STOCK_ADJ_FACTOR_UPDATE_SQL, params, lock_stock_publication=True)
+    return execute_many(
+        """
+        update fact.stock_daily_1d as daily_rows
+        set adj_factor = incoming.adj_factor, loaded_at = now()
+        from (values (%s, %s, %s::date, %s)) as incoming(market, code, trade_date, adj_factor)
+        where daily_rows.market = incoming.market
+          and daily_rows.code = incoming.code
+          and daily_rows.trade_date = incoming.trade_date
+          and daily_rows.adj_factor is null
+        """,
+        params,
+    )
 
 
 def _upsert_stock_money_flow_snapshot(items: Sequence[object]) -> bool:
     """Fill missing provider-native stock money-flow facts without replacing valid values."""
     params: list[tuple[object, ...]] = []
     for item in items:
-        try:
-            code = scoped_stock_item_code(item)
-        except ValueError:
-            continue
+        code = normalize_stock_code(str(getattr(item, "code", ""))).zfill(6)
         trade_date = format_date_value(str(getattr(item, "trade_date", "")))
-        if code == "" or trade_date == "":
+        if code == "" or trade_date == "" or not stock_in_scope(code):
             continue
         params.append(
             (
@@ -391,7 +367,7 @@ def _upsert_stock_money_flow_snapshot(items: Sequence[object]) -> bool:
     )
 
 
-_STOCK_LISTED_DATE_REPAIR_SQL = f"""
+_STOCK_LISTED_DATE_REPAIR_SQL = """
     with target_codes as (
         select unnest(%s::text[]) as code
     ),
@@ -399,7 +375,6 @@ _STOCK_LISTED_DATE_REPAIR_SQL = f"""
         select day_rows.market, day_rows.code, min(day_rows.trade_date) as listed_date
         from fact.stock_daily_1d day_rows
         join target_codes target on target.code = day_rows.code
-        where {stock_market_condition("day_rows")}
         group by day_rows.market, day_rows.code
     )
     update ref.stock stock_ref
@@ -419,7 +394,7 @@ def _repair_stock_listed_dates_from_daily(codes: Sequence[str]) -> bool:
     return execute_sql(_STOCK_LISTED_DATE_REPAIR_SQL, (list(codes),))
 
 
-_STOCK_DAILY_METRICS_REPAIR_SQL = f"""
+_STOCK_DAILY_METRICS_REPAIR_SQL = """
     with target_codes as (
         select unnest(%s::text[]) as code
     ),
@@ -434,7 +409,6 @@ _STOCK_DAILY_METRICS_REPAIR_SQL = f"""
             ) as previous_close
         from fact.stock_daily_1d daily_rows
         join target_codes target on target.code = daily_rows.code
-        where {stock_market_condition("daily_rows")}
     )
     update fact.stock_daily_1d target
     set pre_close = coalesce(target.pre_close, metric_rows.previous_close, metric_rows.close),
@@ -463,52 +437,42 @@ def _repair_stock_daily_metrics(codes: Sequence[str]) -> bool:
     return execute_sql(_STOCK_DAILY_METRICS_REPAIR_SQL, (list(codes),))
 
 
-def _complete_stock_1m_days(items: Sequence[StockQuoteItem]) -> dict[tuple[str, str], dict[str, StockQuoteItem]]:
+def _complete_stock_1m_items(items: Sequence[StockQuoteItem]) -> list[StockQuoteItem]:
     expected_times = set(EXPECTED_INTRADAY_BAR_TIMES["1m"])
     grouped: dict[tuple[str, str], dict[str, StockQuoteItem]] = {}
-    invalid_days: set[tuple[str, str]] = set()
     for item in items:
-        if item.freq != "1m" or not stock_in_scope(item.code):
+        if item.freq != "1m" or None in (item.open, item.high, item.low, item.close, item.amount):
             continue
-        code = scoped_stock_code(item.code)
+        code = normalize_stock_code(item.code).zfill(6)
         trade_time = format_datetime_value(item.trade_time, "1m")
-        if code == "" or len(trade_time) < 19:
+        if code == "" or len(trade_time) < 19 or not stock_in_scope(code):
             continue
         bar_time = trade_time[11:19]
         if bar_time not in expected_times:
             continue
-        key = (code.zfill(6), trade_time[:10])
-        if None in (item.open, item.high, item.low, item.close, item.amount):
-            invalid_days.add(key)
+        grouped.setdefault((code, trade_time[:10]), {})[bar_time] = item
+
+    complete_items: list[StockQuoteItem] = []
+    for key in sorted(grouped):
+        day_items = grouped[key]
+        if set(day_items) != expected_times:
             continue
-        grouped.setdefault(key, {})[bar_time] = item
-
-    # Every key admitted above is on the grid; a full key count means a full day.
-    return {key: day for key, day in grouped.items() if key not in invalid_days and len(day) == len(expected_times)}
-
-
-class StockIntradayCommitUnknown(RuntimeError):
-    def __init__(self, xid: str):
-        self.xid = xid
-        super().__init__(f"stock intraday commit outcome unknown: xid={xid}")
+        # 事实表只接收完整交易日，避免 provider 短暂失败留下分钟碎片。
+        complete_items.extend(day_items[bar_time] for bar_time in EXPECTED_INTRADAY_BAR_TIMES["1m"])
+    return complete_items
 
 
-def write_stock_intraday(items: Sequence[StockQuoteItem]) -> set[tuple[str, str]] | None:
-    """Return confirmed 1m keys or None on failure; raise when commit is unknown."""
-    reject_in_strict_public_read("fact_write:stocks.quotes.intraday")
-    complete_days = _complete_stock_1m_days(items)
+def _upsert_stock_intraday(items: Sequence[StockQuoteItem]) -> bool:
     params_1m: list[tuple[object, ...]] = []
     params_30m: list[tuple[object, ...]] = []
-    writable_items = chain(
-        (complete_days[key][bar_time] for key in sorted(complete_days) for bar_time in EXPECTED_INTRADAY_BAR_TIMES["1m"]),
-        (item for item in items if item.freq == "30m" and stock_in_scope(item.code)),
-    )
+    writable_items = _complete_stock_1m_items(items) + [item for item in items if item.freq == "30m"]
     for item in writable_items:
-        code = scoped_stock_code(item.code)
-        trade_time = format_datetime_value(item.trade_time, item.freq)
-        if code == "" or trade_time == "":
+        if item.freq not in {"1m", "30m"}:
             continue
-        code = code.zfill(6)
+        code = normalize_stock_code(item.code).zfill(6)
+        trade_time = format_datetime_value(item.trade_time, item.freq)
+        if code == "" or trade_time == "" or not stock_in_scope(code):
+            continue
         open_price, high_price, low_price, close_price = item.open, item.high, item.low, item.close
         if open_price is not None and high_price is not None and low_price is not None and close_price is not None:
             open_price, high_price, low_price, close_price = _normalized_ohlc(
@@ -546,78 +510,42 @@ def write_stock_intraday(items: Sequence[StockQuoteItem]) -> set[tuple[str, str]
             amount = excluded.amount,
             loaded_at = now()
     """
-    if not params_1m and not params_30m:
-        return set()
-    if not is_db_available():
-        return None
-
-    commit_xid: str | None = None
-    committed = False
-
-    def persist() -> None:
-        nonlocal commit_xid, committed
-        connection = _acquire_connection()
-        discard = False
-        try:
-            with connection.cursor() as cursor:
-                write_journaled_fact_batch(cursor, query_1m, params_1m, "stock_bar_1m", 2)
-                if params_30m:
-                    query_30m = query_1m.replace("fact.stock_bar_1m", "fact.stock_bar_30m")
-                    write_journaled_fact_batch(cursor, query_30m, params_30m, "stock_bar_30m", 2)
-                if params_1m:
-                    _refresh_stock_1m_daily_coverage(cursor, complete_days)
-                    bar_times = [str(params[2]) for params in params_1m]
-                    cursor.execute(
-                        """
-                        insert into audit.stock_bar_1m_write_event
-                          (source_semantics, min_bar_time, max_bar_time, row_count)
-                        values (%s, %s::timestamp, %s::timestamp, %s)
-                        """,
-                        ("quotemux.fact_ref_writer.complete_standard_grid", min(bar_times), max(bar_times), len(params_1m)),
-                    )
-                commit_xid = cursor.execute("select pg_current_xact_id()::text as xid").fetchone()["xid"]
-            connection.commit()
-            committed = True
-        except BaseException:
-            # A failed COMMIT acknowledgement cannot establish that it rolled back.
-            discard = commit_xid is not None
-            try:
-                connection.rollback()
-            except Exception as exc:
-                discard = True
-                print(f"stock intraday rollback failed: {exc}")
-            raise
-        finally:
-            if discard:
-                _drop_connection(connection)
-            else:
-                _release_connection(connection)
-
-    try:
-        call_provider_api_once("store_db", "write_stock_intraday", persist)
-    except Exception as exc:
-        print(f"stock intraday transaction or connection cleanup failed: {exc}")
-    if not committed and commit_xid is not None:
-        # Read the exact transaction, not the rows that a different batch could have written.
-        outcome = query_dataframe("select pg_xact_status(%s::xid8) as status", (commit_xid,))
-        status = outcome.iloc[0]["status"] if not outcome.empty else None
-        if status == "committed":
-            committed = True
-        elif status != "aborted":
-            raise StockIntradayCommitUnknown(commit_xid)
-    return set(complete_days) if committed else None
+    query_30m = query_1m.replace("fact.stock_bar_1m", "fact.stock_bar_30m")
+    if not execute_many_with_migration_journal(
+        query_1m,
+        params_1m,
+        fact_table="stock_bar_1m",
+        bar_time_index=2,
+    ) or not execute_many_with_migration_journal(
+        query_30m,
+        params_30m,
+        fact_table="stock_bar_30m",
+        bar_time_index=2,
+    ):
+        return False
+    if not params_1m:
+        return True
+    if not _refresh_stock_1m_daily_coverage(params_1m):
+        return False
+    bar_times = [str(params[2]) for params in params_1m]
+    return execute_many(
+        """
+        insert into audit.stock_bar_1m_write_event
+          (source_semantics, min_bar_time, max_bar_time, row_count)
+        values (%s, %s::timestamp, %s::timestamp, %s)
+        """,
+        [("quotemux.fact_ref_writer.complete_standard_grid", min(bar_times), max(bar_times), len(params_1m))],
+    )
 
 
-def _upsert_stock_intraday(items: Sequence[StockQuoteItem]) -> bool:
-    return write_stock_intraday(items) is not None
-
-
-def _refresh_stock_1m_daily_coverage(cursor, days: Iterable[tuple[str, str]]) -> None:
-    affected = sorted((_stock_market(code), code, trade_date) for code, trade_date in days)
+def _refresh_stock_1m_daily_coverage(params_1m: Sequence[tuple[object, ...]]) -> bool:
+    affected = sorted({(str(params[0]), str(params[1]), str(params[2])[:10]) for params in params_1m})
+    if not affected:
+        return True
     markets = [market for market, _code, _trade_date in affected]
     codes = [code for _market, code, _trade_date in affected]
     trade_dates = [trade_date for _market, _code, trade_date in affected]
-    cursor.execute(
+    return execute_sql(
         """
         with affected as (
             select market, code, trade_date
@@ -662,9 +590,6 @@ def _normalized_ohlc(open_price: float, high_price: float, low_price: float, clo
 
 
 def _upsert_index_daily(items: Sequence[IndexQuoteItem]) -> bool:
-    items = [item for item in items if item.freq == "1d" and index_item_in_scope(item)]
-    if not items:
-        return True
     existing_columns = _existing_columns("fact", "index_bar_1d")
     optional_columns = tuple(column_name for column_name in ("pre_close", "change", "pct_chg") if column_name in existing_columns)
     params: list[tuple[object, ...]] = []
@@ -814,104 +739,83 @@ def _upsert_board_catalog(items: Sequence[BoardCatalogItem]) -> bool:
     )
 
 
-def _board_membership_changes(
-    existing: dict[date, date | None], events: set[tuple[date, str]],
-) -> list[tuple[date, date | None]] | None:
-    intervals = existing.copy()
-    for day, action in sorted(events):
-        if action == "add":
-            # A history window can start within a membership that already exists.
-            if not any(start <= day and (end is None or day <= end) for start, end in intervals.items()):
-                intervals[day] = None
-        elif day not in intervals.values():
-            open_starts = [start for start, end in intervals.items() if start <= day and end is None]
-            if len(open_starts) != 1:
-                return None
-            intervals[open_starts[0]] = day
-
-    ordered = sorted(intervals.items())
-    if any(end is not None and end < start for start, end in ordered):
-        return None
-    if any(end is None or end >= next_start for (_, end), (next_start, _) in zip(ordered, ordered[1:])):
-        return None
-    return [(start, end) for start, end in ordered if start not in existing or existing[start] != end]
-
-
 def _upsert_board_member_history(items: Sequence[BoardMemberHistoryItem]) -> bool:
-    grouped: dict[tuple[str, str, str], set[tuple[date, str]]] = {}
-    actions = {"add": "add", "in": "add", "remove": "remove", "out": "remove"}
+    grouped: dict[tuple[str, str, str], list[BoardMemberHistoryItem]] = {}
     for item in items:
-        try:
-            if not concept_member_in_scope(item.code):
-                continue
-            code = scoped_stock_item_code(item)
-            effective_date = date.fromisoformat(format_date_value(item.effective_date))
-        except ValueError:
-            return False
-        if not item.board_code.strip() or item.action not in actions:
-            return False
+        code = normalize_stock_code(item.code).zfill(6)
+        if item.board_code == "" or code == "" or format_date_value(item.effective_date) == "":
+            continue
         key = (item.board_code, _stock_market(code), code)
-        grouped.setdefault(key, set()).add((effective_date, actions[item.action]))
-    if not grouped:
+        grouped.setdefault(key, []).append(item)
+    params: list[tuple[object, ...]] = []
+    for (board_code, market, code), events in grouped.items():
+        open_from = ""
+        for event in sorted(events, key=lambda value: (format_date_value(value.effective_date), value.action)):
+            effective_date = format_date_value(event.effective_date)
+            if event.action in {"remove", "out"}:
+                if open_from != "":
+                    params.append((board_code, market, code, open_from, effective_date))
+                    open_from = ""
+                continue
+            if open_from == "":
+                open_from = effective_date
+        if open_from != "":
+            params.append((board_code, market, code, open_from, ""))
+    if params == []:
         return True
-
-    connection = _acquire_connection()
-    try:
-        with connection.transaction(), connection.cursor() as cursor:
-            # Serialize membership writers across the read and the conditional upsert.
-            cursor.execute("lock table ref.board_stock_membership in share row exclusive mode")
-            cursor.execute(
-                """
-                select requested.board_code, requested.stock_market, requested.stock_code,
-                       stock_ref.listed_date, stock_ref.delisted_date,
-                       membership.valid_from, membership.valid_to
-                from unnest(%s::text[], %s::text[], %s::text[]) requested(board_code, stock_market, stock_code)
-                join ref.stock stock_ref
-                  on stock_ref.market = requested.stock_market and stock_ref.code = requested.stock_code
-                 and stock_ref.identity_status = 'authoritative' and stock_ref.listed_date is not null
-                left join ref.board_stock_membership membership
-                  on membership.board_code = requested.board_code
-                 and membership.stock_market = requested.stock_market
-                 and membership.stock_code = requested.stock_code
-                for share of stock_ref
-                """,
-                tuple(list(column) for column in zip(*grouped)),
-            )
-            existing: dict[tuple[str, str, str], dict[date, date | None]] = {}
-            for row in cursor.fetchall():
-                key = (row["board_code"], row["stock_market"], row["stock_code"])
-                if key not in existing:
-                    listed, delisted = row["listed_date"], row["delisted_date"]
-                    if any(day < listed or (delisted is not None and day > delisted) for day, _ in grouped[key]):
-                        return False
-                intervals = existing.setdefault(key, {})
-                if row["valid_from"] is not None:
-                    intervals[row["valid_from"]] = row["valid_to"]
-            if existing.keys() != grouped.keys():
-                return False
-
-            params = []
-            for key, events in grouped.items():
-                changes = _board_membership_changes(existing[key], events)
-                if changes is None:
-                    return False
-                params.extend((*key, start, end) for start, end in changes)
-            if params:
-                cursor.executemany(
-                    """
-                    insert into ref.board_stock_membership as membership
-                        (board_code, stock_market, stock_code, valid_from, valid_to)
-                    values (%s, %s, %s, %s, %s)
-                    on conflict (board_code, stock_market, stock_code, valid_from) do update set
-                        valid_to = excluded.valid_to,
-                        updated_at = now()
-                    where membership.valid_to is null and excluded.valid_to is not null
-                    """,
-                    params,
-                )
-    finally:
-        _release_connection(connection)
-    return True
+    board_codes = [str(item[0]) for item in params]
+    markets = [str(item[1]) for item in params]
+    codes = [str(item[2]) for item in params]
+    valid_froms = [str(item[3]) for item in params]
+    valid_tos = [str(item[4]) for item in params]
+    valid_frame = query_dataframe(
+        """
+        with incoming as (
+            select * from unnest(%s::text[], %s::text[], %s::text[], %s::date[], %s::text[])
+              as rows(board_code, stock_market, stock_code, valid_from, valid_to)
+        )
+        select incoming.board_code, incoming.stock_market, incoming.stock_code,
+               incoming.valid_from::text as valid_from, incoming.valid_to
+        from incoming
+        where exists (
+            select 1 from ref.stock stock_ref
+            where stock_ref.market = incoming.stock_market and stock_ref.code = incoming.stock_code
+        )
+        """,
+        (board_codes, markets, codes, valid_froms, valid_tos),
+    )
+    valid_params = [
+        (row["board_code"], row["stock_market"], row["stock_code"], row["valid_from"], row["valid_to"])
+        for row in valid_frame.to_dict("records")
+    ]
+    if valid_params == []:
+        return False
+    valid_board_codes = [str(item[0]) for item in valid_params]
+    valid_markets = [str(item[1]) for item in valid_params]
+    valid_codes = [str(item[2]) for item in valid_params]
+    valid_froms = [str(item[3]) for item in valid_params]
+    valid_tos = [str(item[4]) for item in valid_params]
+    return execute_sql(
+        """
+        with incoming as (
+            select * from unnest(%s::text[], %s::text[], %s::text[], %s::date[], %s::text[])
+              as rows(board_code, stock_market, stock_code, valid_from, valid_to)
+        ),
+        deleted as (
+            delete from ref.board_stock_membership existing
+            where existing.board_code in (select distinct board_code from incoming)
+            returning existing.board_code
+        )
+        insert into ref.board_stock_membership (board_code, stock_market, stock_code, valid_from, valid_to)
+        select incoming.board_code, incoming.stock_market, incoming.stock_code, incoming.valid_from, nullif(incoming.valid_to, '')::date
+        from incoming
+        left join (select count(*) as deleted_count from deleted) deletion_barrier on true
+        on conflict (board_code, stock_market, stock_code, valid_from) do update set
+            valid_to = excluded.valid_to,
+            updated_at = now()
+        """,
+        (valid_board_codes, valid_markets, valid_codes, valid_froms, valid_tos),
+    )
 
 
 def _upsert_trading_calendar(items: Sequence[TradingCalendarItem]) -> bool:
@@ -920,10 +824,7 @@ def _upsert_trading_calendar(items: Sequence[TradingCalendarItem]) -> bool:
         trade_date = format_date_value(item.trade_date)
         if trade_date == "":
             continue
-        if not is_bse_market(item.exchange):
-            params.append((_exchange_to_ref(item.exchange), trade_date, item.is_open))
-    if not params:
-        return True
+        params.append((_exchange_to_ref(item.exchange), trade_date, item.is_open))
     return execute_many(
         """
         insert into ref.trade_calendar (exchange, trade_date, is_open)
@@ -941,13 +842,10 @@ def _upsert_stock_catalog(items: Sequence[StockBasicInfo]) -> bool:
     has_board_type = "board_type" in existing_columns
     has_authority_lifecycle = {"identity_status", "identity_source"} <= existing_columns
     for item in items:
-        try:
-            code = scoped_stock_item_code(item)
-        except ValueError:
-            continue
+        code = normalize_stock_code(item.code).zfill(6)
         if code == "":
             continue
-        market = _stock_market(code)
+        market = _exchange_to_ref(item.exchange or item.market or _stock_market(code))
         listing_board = item.listing_board or item.market or _stock_catalog_listing_board(code, market)
         params.append((market, code, item.name, item.industry, listing_board, format_date_value(item.list_date), _stock_status_to_delisted_date(item), item.area))
     board_type_repair_params = [
@@ -1034,10 +932,7 @@ def _stock_catalog_listing_board(code: str, market: str) -> str:
 def _upsert_stock_name_history(items: Sequence[NameHistoryItem]) -> bool:
     params: list[tuple[object, ...]] = []
     for item in items:
-        try:
-            code = scoped_stock_item_code(item)
-        except ValueError:
-            continue
+        code = normalize_stock_code(item.code).zfill(6)
         valid_from = format_date_value(item.start_date)
         if code == "" or valid_from == "":
             continue
@@ -1076,479 +971,42 @@ def _upsert_concept_catalog(items: Sequence[ConceptCatalogItem]) -> bool:
     )
 
 
-_CONCEPT_DAILY_SHSZ_TABLE_SQL = """
-        create table if not exists derived.concept_daily_shsz_1d (
-            concept_id text not null,
-            trade_date date not null,
-            volume double precision not null,
-            amount double precision not null,
-            pct_chg double precision not null,
-            observed_at timestamptz not null default clock_timestamp(),
-            primary key (concept_id, trade_date)
-        )
-"""
-
-
-def write_scoped_concept_quotes(items: Sequence[ConceptQuoteItem]) -> bool:
-    """Materialize the derived daily lane without modifying provider concept facts."""
-    if not items:
-        return True
-    if not execute_sql("create schema if not exists derived"):
-        return False
-    if not execute_sql(_CONCEPT_DAILY_SHSZ_TABLE_SQL):
-        return False
-    return execute_many(
-        """
-        insert into derived.concept_daily_shsz_1d (concept_id, trade_date, volume, amount, pct_chg)
-        values (%s, %s::date, %s, %s, %s)
-        on conflict (concept_id, trade_date) do update set
-            volume = excluded.volume,
-            amount = excluded.amount,
-            pct_chg = excluded.pct_chg,
-            observed_at = clock_timestamp()
-        """,
-        [(item.concept_id, item.trade_time, item.volume, item.amount, item.pct_chg) for item in items],
-    )
-
-
-_ConceptQuoteFactKey = tuple[str, str]
-_ConceptQuoteFactRow = tuple[str, str, float, float, float]
-
-
-def _concept_quote_fact_key(value: object) -> _ConceptQuoteFactKey:
-    if not isinstance(value, (tuple, list)) or len(value) != 2:
-        raise ValueError("expected a concept quote fact key with trade date and concept ID")
-    day, concept_id = value
-    if not isinstance(day, str) or len(day) != 10 or date.fromisoformat(day).isoformat() != day:
-        raise ValueError("concept quote fact requires a canonical ISO trade date")
-    if not isinstance(concept_id, str) or concept_id != concept_id.strip() or not is_concept_id(concept_id):
-        raise ValueError("concept quote fact requires a canonical concept ID")
-    return day, concept_id
-
-
-def _concept_quote_fact_row(
-    key: _ConceptQuoteFactKey, volume: object, amount: object, pct_chg: object,
-) -> _ConceptQuoteFactRow:
-    values = (volume, amount, pct_chg)
-    if any(type(value) not in (int, float) or not isfinite(value) for value in values):
-        raise ValueError("concept quote fact requires finite volume, amount and pct_chg")
-    volume, amount, pct_chg = (float(value) for value in values)
-    if volume < 0 or amount <= 0:
-        raise ValueError("concept quote fact has invalid volume or amount")
-    return (*key, volume, amount, pct_chg)
-
-
-def scoped_concept_quote_values_sha256(rows: Sequence[_ConceptQuoteFactRow]) -> str:
-    """Hash the canonical date, concept and float8 values of scoped daily facts."""
-    payload = [
-        [day, concept_id, *((0.0 if value == 0 else value).hex() for value in values)]
-        for day, concept_id, *values in sorted(rows)
-    ]
-    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def _read_scoped_concept_quote_facts(
-    cursor: Cursor, keys: tuple[_ConceptQuoteFactKey, ...], *, lock_rows: bool = False,
-) -> list[_ConceptQuoteFactRow]:
-    lock_clause = "for share of fact" if lock_rows else ""
-    cursor.execute(
-        f"""
-        select fact.trade_date, fact.concept_id, fact.volume, fact.amount, fact.pct_chg
-        from unnest(%s::date[], %s::text[]) as expected(trade_date, concept_id)
-        join derived.concept_daily_shsz_1d fact using (trade_date, concept_id)
-        order by fact.trade_date, fact.concept_id
-        {lock_clause}
-        """,
-        tuple(list(column) for column in zip(*keys, strict=True)),
-    )
-    return sorted(
-        _concept_quote_fact_row(
-            (row["trade_date"].isoformat(), row["concept_id"]), row["volume"], row["amount"], row["pct_chg"],
-        )
-        for row in cursor.fetchall()
-    )
-
-
-def write_verified_concept_quote_repair(
-    items: Sequence[ConceptQuoteItem],
-    expected_keys: Sequence[_ConceptQuoteFactKey],
-    expected_values_sha256: str = "",
-) -> dict[str, object]:
-    """Commit only a complete batch whose SQL readback matches the repair scope."""
-    reject_in_strict_public_read("sql_write:verified_concept_quote_repair")
-    keys = tuple(sorted(_concept_quote_fact_key(key) for key in expected_keys))
-    if not keys or len(keys) != len(set(keys)):
-        raise ValueError("concept quote repair requires nonempty, unique fact keys")
-    rows = sorted(
-        _concept_quote_fact_row(
-            _concept_quote_fact_key((item.trade_time, item.concept_id)), item.volume, item.amount, item.pct_chg,
-        )
-        for item in items
-    )
-    if any(item.freq != "1d" for item in items) or tuple(row[:2] for row in rows) != keys:
-        raise ValueError("concept quote repair results do not cover the exact requested daily fact keys")
-    values_sha256 = scoped_concept_quote_values_sha256(rows)
-    if expected_values_sha256 and values_sha256 != expected_values_sha256:
-        raise ValueError("concept quote repair results do not match the expected values SHA-256")
-
-    connection = _acquire_connection()
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute("create schema if not exists derived")
-            cursor.execute(_CONCEPT_DAILY_SHSZ_TABLE_SQL)
-            cursor.execute(
-                """
-                insert into derived.concept_daily_shsz_1d as fact (trade_date, concept_id, volume, amount, pct_chg)
-                select * from unnest(%s::date[], %s::text[], %s::float8[], %s::float8[], %s::float8[])
-                as incoming(trade_date, concept_id, volume, amount, pct_chg)
-                order by trade_date, concept_id
-                on conflict (concept_id, trade_date) do update set
-                    volume = excluded.volume,
-                    amount = excluded.amount,
-                    pct_chg = excluded.pct_chg,
-                    observed_at = clock_timestamp()
-                where (fact.volume, fact.amount, fact.pct_chg)
-                    is distinct from (excluded.volume, excluded.amount, excluded.pct_chg)
-                returning trade_date, concept_id
-                """,
-                tuple(list(column) for column in zip(*rows, strict=True)),
-            )
-            written = {(row["trade_date"].isoformat(), row["concept_id"]) for row in cursor.fetchall()}
-            if written - set(keys):
-                raise RuntimeError("concept quote repair attempted to write an unexpected fact key")
-            if _read_scoped_concept_quote_facts(cursor, keys, lock_rows=True) != rows:
-                raise RuntimeError("persisted concept quote repair facts do not match the expected batch")
-        connection.commit()
-    except BaseException:
-        connection.rollback()
-        raise
-    finally:
-        _release_connection(connection)
-    return {
-        "version": CONCEPT_QUOTE_REPAIR_RECEIPT_VERSION,
-        "row_count": len(keys),
-        "keys": [list(key) for key in keys],
-        "values_sha256": values_sha256,
-    }
-
-
-def verify_concept_quote_repair_receipt(receipt: object) -> tuple[_ConceptQuoteFactKey, ...]:
-    """Validate an earlier repair's exact set of facts in a read-only transaction."""
-    if (
-        not isinstance(receipt, dict)
-        or set(receipt) != {"version", "row_count", "keys", "values_sha256"}
-        or receipt["version"] != CONCEPT_QUOTE_REPAIR_RECEIPT_VERSION
-    ):
-        raise ValueError("invalid concept quote repair receipt version or fields")
-    raw_keys = receipt["keys"]
-    row_count = receipt["row_count"]
-    values_sha256 = receipt["values_sha256"]
-    if (
-        not isinstance(raw_keys, list) or type(row_count) is not int or not 0 < row_count == len(raw_keys)
-        or not isinstance(values_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", values_sha256) is None
-    ):
-        raise ValueError("invalid concept quote repair receipt counts or SHA-256")
-    keys = tuple(_concept_quote_fact_key(key) for key in raw_keys)
-    if keys != tuple(sorted(set(keys))):
-        raise ValueError("concept quote repair receipt keys must be ordered and unique")
-
-    connection = _acquire_connection()
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute("set transaction read only")
-            rows = _read_scoped_concept_quote_facts(cursor, keys)
-            if tuple(row[:2] for row in rows) != keys or scoped_concept_quote_values_sha256(rows) != values_sha256:
-                raise RuntimeError("persisted concept quote facts no longer match the prior repair receipt")
-    finally:
-        try:
-            connection.rollback()
-        finally:
-            _release_connection(connection)
-    return keys
-
-
-def write_scoped_concept_money_flow(items: Sequence[ConceptMoneyFlowItem]) -> bool:
-    if not items:
-        return True
-    if not execute_sql("create schema if not exists derived"):
-        return False
-    if not execute_sql(
-        """
-        create table if not exists derived.concept_money_flow_shsz_1d (
-            concept_id text not null,
-            trade_date date not null,
-            inflow double precision not null,
-            outflow double precision not null,
-            net_inflow double precision not null,
-            observed_at timestamptz not null default clock_timestamp(),
-            primary key (concept_id, trade_date)
-        )
-        """
-    ):
-        return False
-    return execute_many(
-        """
-        insert into derived.concept_money_flow_shsz_1d (concept_id, trade_date, inflow, outflow, net_inflow)
-        values (%s, %s::date, %s, %s, %s)
-        on conflict (concept_id, trade_date) do update set
-            inflow = excluded.inflow,
-            outflow = excluded.outflow,
-            net_inflow = excluded.net_inflow,
-            observed_at = clock_timestamp()
-        """,
-        [(item.concept_id, item.trade_date, item.inflow, item.outflow, item.net_inflow) for item in items],
-    )
-
-
 def _upsert_concept_members(items: Sequence[ConceptMemberItem]) -> bool:
-    return bool(write_concept_member_observations(items))
-
-
-def write_concept_member_observations(items: Sequence[ConceptMemberItem]) -> list[ConceptMemberItem]:
     if not _ensure_concept_membership_table():
-        return []
-    observations: dict[tuple[str, str, str, str], ConceptMemberItem] = {}
+        return False
+    params: list[tuple[object, ...]] = []
+    stock_params: list[tuple[object, ...]] = []
     for item in items:
-        valid_from = format_date_value(item.join_date)
-        if not item.concept_id or not valid_from or not stock_in_scope(item.code):
+        code = normalize_stock_code(item.code).zfill(6)
+        if item.concept_id == "" or code == "":
             continue
-        code = scoped_stock_code(item.code)
         market = _stock_market(code)
-        observations.setdefault((item.concept_id, market, code, valid_from), item)
-    valid_params = _filter_concept_member_params([
-        (*identity, item.weight) for identity, item in observations.items()
-    ])
-    if not valid_params:
-        return []
-    valid_identities = {tuple(row[:4]) for row in valid_params}
-    accepted = [(identity, item) for identity, item in observations.items() if identity in valid_identities]
-    if not _fill_concept_stock_names([(key[1], key[2], item.name) for key, item in accepted if item.name]):
-        return []
-    # Scoped observations need not be a full snapshot. They cannot authorize a
-    # prune of the original membership or invalidate the underlying concept bars.
-    wrote = execute_many(
+        valid_from = format_date_value(item.join_date) or "1900-01-01"
+        params.append((item.concept_id, market, code, valid_from, item.weight))
+        if item.name != "":
+            stock_params.append((market, code, item.name))
+    names_ok = _fill_concept_stock_names(stock_params)
+    if not names_ok:
+        return False
+    valid_params = _filter_concept_member_params(params)
+    members_ok = execute_many(
         """
         insert into ref.concept_stock_membership (concept_id, stock_market, stock_code, valid_from, valid_to, weight)
         values (%s, %s, %s, %s::date, null, %s)
-        on conflict (concept_id, stock_market, stock_code, valid_from) do nothing
+        on conflict (concept_id, stock_market, stock_code, valid_from) do update set
+            valid_to = excluded.valid_to,
+            weight = excluded.weight,
+            updated_at = now()
         """,
         valid_params,
     )
-    return [item for _, item in accepted] if wrote else []
-
-
-# Bare source codes are resolved before this step. Each observation here is
-# matched against its exact SH/SZ authority and its own daily fact.
-_CONCEPT_MEMBER_REPAIR_STOCK_CONDITION = dated_concept_stock_condition(
-    "stock_ref", "incoming.valid_from", exclude_bse_competitors=True,
-)
-_CONCEPT_MEMBER_REPAIR_ELIGIBLE_SQL = f"""
-    with incoming as (
-        select %s::text as concept_id, %s::date as valid_from, incoming.*
-        from unnest(%s::text[], %s::text[], %s::double precision[])
-          as incoming(stock_market, stock_code, weight)
-    ), eligible as (
-        select incoming.*
-        from incoming
-        where exists (
-            select 1 from ref.stock stock_ref
-            where stock_ref.market = incoming.stock_market
-              and stock_ref.code = incoming.stock_code
-              and {_CONCEPT_MEMBER_REPAIR_STOCK_CONDITION}
-        )
-          and exists (
-              select 1 from fact.stock_daily_1d daily_rows
-              where daily_rows.market = incoming.stock_market
-                and daily_rows.code = incoming.stock_code
-                and daily_rows.trade_date = incoming.valid_from
-          )
+    if not members_ok:
+        return False
+    if not _prune_concept_member_snapshots(valid_params):
+        return False
+    return _invalidate_concept_daily_for_membership_changes(
+        tuple(sorted({(str(item[0]), str(item[3])) for item in valid_params}))
     )
-"""
-
-
-def _validate_concept_member_repair_scope(concept_id: str, trade_date: str) -> None:
-    if not is_concept_id(concept_id) or concept_id != concept_id.strip():
-        raise ValueError(f"invalid concept member repair concept: {concept_id}")
-    if date.fromisoformat(trade_date).isoformat() != trade_date:
-        raise ValueError(f"invalid concept member repair day: {trade_date}")
-
-
-def _concept_member_repair_weight(value: object) -> float | None:
-    if value is None:
-        return None
-    if type(value) not in (int, float) or not isfinite(value):
-        raise ValueError("concept member repair weight must be finite or null")
-    return float(value)
-
-
-def _require_persisted_concept_member_repair(
-    cursor: Cursor,
-    params: tuple[object, ...],
-    expected: Sequence[tuple[str, str, float | None]],
-    *,
-    lock_rows: bool = False,
-) -> None:
-    # The source observation owns its start date. An inclusive lifecycle end
-    # and a stored weight absent from the source are both compatible.
-    lock_clause = "for share of membership" if lock_rows else ""
-    cursor.execute(
-        _CONCEPT_MEMBER_REPAIR_ELIGIBLE_SQL + f"""
-        select membership.stock_market, membership.stock_code
-        from eligible
-        join ref.concept_stock_membership membership
-          on membership.concept_id = eligible.concept_id
-         and membership.stock_market = eligible.stock_market
-         and membership.stock_code = eligible.stock_code
-         and membership.valid_from = eligible.valid_from
-        where (membership.valid_to is null or membership.valid_to >= eligible.valid_from)
-          and (eligible.weight is null or membership.weight is not distinct from eligible.weight)
-        order by membership.stock_market, membership.stock_code
-        {lock_clause}
-        """,
-        params,
-    )
-    found = {(row["stock_market"], row["stock_code"]) for row in cursor.fetchall()}
-    missing = [(market, code) for market, code, _ in expected if (market, code) not in found]
-    if missing:
-        market, code = missing[0]
-        raise RuntimeError(
-            f"persisted concept member repair could not verify {len(missing)} of {len(expected)} "
-            f"observations for {params[0]} on {params[1]}, including {market}.{code}"
-        )
-
-
-def write_verified_concept_member_observations(
-    items: Sequence[ConceptMemberItem],
-    concept_id: str,
-    trade_date: str,
-    *,
-    approved_aliases: tuple[tuple[str, str], ...] | None = None,
-) -> tuple[list[ConceptMemberItem], dict[str, object]]:
-    """Commit an exact scoped observation batch and return its persisted coverage."""
-    reject_in_strict_public_read("sql_write:verified_concept_member_observations")
-    _validate_concept_member_repair_scope(concept_id, trade_date)
-    unique: dict[tuple[str, str], tuple[ConceptMemberItem, float | None]] = {}
-    for item in items:
-        if not concept_member_in_scope(item.code):
-            continue
-        if item.concept_id != concept_id or format_date_value(item.join_date) != trade_date:
-            raise ValueError("concept member observation is outside the repair concept and day")
-        code = scoped_stock_code(item.code)
-        identity = (_stock_market(code), code)
-        weight = _concept_member_repair_weight(item.weight)
-        existing = unique.get(identity)
-        if existing is None or existing[1] is None:
-            unique[identity] = (item, weight)
-        elif weight is not None and existing[1] != weight:
-            raise ValueError(f"conflicting concept member repair weights for {identity[0]}.{code}")
-    if not unique:
-        raise ValueError("concept member repair has no Shanghai or Shenzhen observations")
-    ordered = sorted(unique.items())
-    expected = [(market, code, value[1]) for (market, code), value in ordered]
-    params = (concept_id, trade_date, *(list(column) for column in zip(*expected, strict=True)))
-    if not _ensure_concept_membership_table():
-        raise RuntimeError("concept membership schema is unavailable")
-
-    connection = _acquire_connection()
-    try:
-        with connection.cursor() as cursor:
-            acquire_stock_fact_publication_lock(cursor)
-            if approved_aliases is not None:
-                # Prevent alias refreshes and catalog market changes until these facts commit.
-                cursor.execute(
-                    "lock table derived.concept_alias_members, derived.concept_alias_groups, ref.concept in share mode"
-                )
-                _require_approved_concept_member_aliases(cursor, concept_id, trade_date, approved_aliases)
-            cursor.execute(
-                _CONCEPT_MEMBER_REPAIR_ELIGIBLE_SQL + """
-                insert into ref.concept_stock_membership
-                  (concept_id, stock_market, stock_code, valid_from, weight)
-                select concept_id, stock_market, stock_code, valid_from, weight
-                from eligible
-                order by stock_market, stock_code
-                on conflict (concept_id, stock_market, stock_code, valid_from) do nothing
-                """,
-                params,
-            )
-            inserted_rows = cursor.rowcount
-            # A separate statement sees any concurrent row that won an insert conflict.
-            _require_persisted_concept_member_repair(cursor, params, expected, lock_rows=True)
-        connection.commit()
-    except BaseException:
-        connection.rollback()
-        raise
-    finally:
-        _release_connection(connection)
-    return [value[0] for _, value in ordered], {
-        "version": CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION,
-        "row_count": len(expected),
-        "inserted_rows": inserted_rows,
-        "observations": [list(row) for row in expected],
-    }
-
-
-def _require_approved_concept_member_aliases(
-    cursor: Cursor, concept_id: str, trade_date: str, aliases: tuple[tuple[str, str], ...],
-) -> None:
-    if load_active_concept_member_aliases(concept_id, trade_date, cursor=cursor) != aliases:
-        raise RuntimeError("成分原始清单与当前事实事务中的有效来源别名不符")
-
-
-def verify_concept_member_repair_receipt(
-    receipt: object,
-    concept_id: str,
-    trade_date: str,
-    *,
-    approved_aliases: tuple[tuple[str, str], ...] | None = None,
-) -> int:
-    """Recheck receipt identities against published facts without changing storage."""
-    _validate_concept_member_repair_scope(concept_id, trade_date)
-    if (
-        not isinstance(receipt, dict)
-        or set(receipt) != {"version", "row_count", "inserted_rows", "observations"}
-        or receipt["version"] != CONCEPT_MEMBER_REPAIR_RECEIPT_VERSION
-    ):
-        raise ValueError("invalid concept member repair receipt version or fields")
-    observations = receipt["observations"]
-    row_count = receipt["row_count"]
-    inserted_rows = receipt["inserted_rows"]
-    if (
-        type(row_count) is not int or type(inserted_rows) is not int
-        or not isinstance(observations, list) or not 0 < row_count == len(observations)
-        or not 0 <= inserted_rows <= row_count
-    ):
-        raise ValueError("invalid concept member repair receipt counts")
-
-    expected: list[tuple[str, str, float | None]] = []
-    previous = ("", "")
-    for row in observations:
-        if not isinstance(row, list) or len(row) != 3:
-            raise ValueError("invalid concept member repair receipt observation")
-        market, code, weight = row
-        if (
-            market not in ("SHSE", "SZSE") or not isinstance(code, str)
-            or scoped_stock_code(code, market) != code or (market, code) <= previous
-        ):
-            raise ValueError("invalid or duplicate concept member repair receipt identity")
-        previous = (market, code)
-        expected.append((market, code, _concept_member_repair_weight(weight)))
-
-    params = (concept_id, trade_date, *(list(column) for column in zip(*expected, strict=True)))
-    connection = _acquire_connection()
-    try:
-        with connection.cursor() as cursor:
-            if approved_aliases is None:
-                cursor.execute("set transaction read only")
-            else:
-                cursor.execute("set transaction isolation level repeatable read, read only")
-                _require_approved_concept_member_aliases(cursor, concept_id, trade_date, approved_aliases)
-            _require_persisted_concept_member_repair(cursor, params, expected)
-    finally:
-        try:
-            connection.rollback()
-        finally:
-            _release_connection(connection)
-    return row_count
 
 
 def _fill_concept_stock_names(
@@ -1617,7 +1075,7 @@ def _filter_concept_member_params(params: list[tuple[object, ...]]) -> list[tupl
     valid_froms = [str(item[3]) for item in params]
     weights = [item[4] for item in params]
     frame = query_dataframe(
-        f"""
+        """
         with incoming as (
             select *
             from unnest(%s::text[], %s::text[], %s::text[], %s::date[], %s::double precision[])
@@ -1634,14 +1092,16 @@ def _filter_concept_member_params(params: list[tuple[object, ...]]) -> list[tupl
             from ref.stock stock_ref
             where stock_ref.market = incoming.stock_market
               and stock_ref.code = incoming.stock_code
-              and {dated_concept_stock_condition('stock_ref', 'incoming.valid_from')}
         )
-          and exists (
-              select 1
-              from fact.stock_daily_1d daily_rows
-              where daily_rows.market = incoming.stock_market
-                and daily_rows.code = incoming.stock_code
-                and daily_rows.trade_date = incoming.valid_from
+          and (
+              incoming.valid_from = date '1900-01-01'
+              or exists (
+                  select 1
+                  from fact.stock_daily_1d daily_rows
+                  where daily_rows.market = incoming.stock_market
+                    and daily_rows.code = incoming.stock_code
+                    and daily_rows.trade_date = incoming.valid_from
+              )
           )
         """,
         (concept_ids, markets, codes, valid_froms, weights),
@@ -1654,19 +1114,76 @@ def _filter_concept_member_params(params: list[tuple[object, ...]]) -> list[tupl
     ]
 
 
+def _prune_concept_member_snapshots(params: list[tuple[object, ...]]) -> bool:
+    if params == []:
+        return True
+    concept_ids = [str(item[0]) for item in params]
+    markets = [str(item[1]) for item in params]
+    codes = [str(item[2]) for item in params]
+    valid_froms = [str(item[3]) for item in params]
+    return execute_sql(
+        """
+        with incoming as (
+            select distinct *
+            from unnest(%s::text[], %s::text[], %s::text[], %s::date[])
+              as rows(concept_id, stock_market, stock_code, valid_from)
+        ),
+        snapshots as (
+            select distinct concept_id, valid_from
+            from incoming
+        )
+        delete from ref.concept_stock_membership existing
+        using snapshots
+        where existing.concept_id = snapshots.concept_id
+          and existing.valid_from = snapshots.valid_from
+          and not exists (
+              select 1
+              from incoming
+              where incoming.concept_id = existing.concept_id
+                and incoming.stock_market = existing.stock_market
+                and incoming.stock_code = existing.stock_code
+                and incoming.valid_from = existing.valid_from
+          )
+        """,
+        (concept_ids, markets, codes, valid_froms),
+    )
+
+
+def _invalidate_concept_daily_for_membership_changes(changes: tuple[tuple[str, str], ...]) -> bool:
+    if changes == () or not _table_exists("fact", "concept_daily_1d"):
+        return True
+    return execute_many(
+        """
+        delete from fact.concept_daily_1d concept_rows
+        where concept_rows.concept_id = %s
+          and concept_rows.trade_date >= %s::date
+          and concept_rows.trade_date < coalesce(
+              (
+                  select min(next_snapshot.valid_from)
+                  from ref.concept_stock_membership next_snapshot
+                  where next_snapshot.concept_id = %s
+                    and next_snapshot.valid_from > %s::date
+              ),
+              date 'infinity'
+          )
+        """,
+        [(concept_id, valid_from, concept_id, valid_from) for concept_id, valid_from in changes],
+    )
+
+
 def _upsert_concept_member_history(items: Sequence[ConceptMemberHistoryItem]) -> bool:
     if not _ensure_concept_membership_table():
         return False
     in_params: list[tuple[object, ...]] = []
     out_params: list[tuple[object, ...]] = []
     for item in items:
+        code = normalize_stock_code(item.code).zfill(6)
         effective_date = format_date_value(item.effective_date)
-        if not item.concept_id or not effective_date or not stock_in_scope(item.code):
+        if item.concept_id == "" or code == "" or effective_date == "":
             continue
-        code = scoped_stock_code(item.code)
         if item.action == "out":
-            out_params.append((effective_date, item.concept_id, _stock_market(code), code, effective_date))
-        elif item.action == "in":
+            out_params.append((effective_date, item.concept_id, _stock_market(code), code))
+        else:
             in_params.append((item.concept_id, _stock_market(code), code, effective_date))
     insert_ok = execute_many(
         """
@@ -1684,26 +1201,24 @@ def _upsert_concept_member_history(items: Sequence[ConceptMemberHistoryItem]) ->
         where concept_id = %s
           and stock_market = %s
           and stock_code = %s
-          and valid_from <= %s::date
           and valid_to is null
         """,
         out_params,
     )
-    return insert_ok and update_ok
+    if not insert_ok or not update_ok:
+        return False
+    changes = tuple(sorted({(str(item[1]), str(item[0])) for item in out_params} | {(str(item[0]), str(item[3])) for item in in_params}))
+    return _invalidate_concept_daily_for_membership_changes(changes)
 
 
 def _upsert_index_catalog(items: Sequence[IndexCatalogItem]) -> bool:
     params: list[tuple[object, ...]] = []
     for item in items:
-        if not index_item_in_scope(item):
-            continue
         index_code = normalize_index_code(item.index_code)
         if index_code == "":
             continue
         stable_item = KNOWN_INDEX_CATALOG.get(index_code, item)
         params.append((index_code, stable_item.index_name, stable_item.category, stable_item.market, stable_item.publisher, format_date_value(stable_item.list_date), stable_item.status))
-    if not params:
-        return True
     return execute_many(
         """
         insert into ref.index (index_code, index_name, category, market, publisher, list_date, status)
@@ -1792,10 +1307,9 @@ def _upsert_etf_daily(items: Sequence[EtfDailyQuoteItem]) -> bool:
 
 
 def get_fact_ref_writer(capability_id: str) -> Callable[[list[BaseModel]], bool] | None:
-    if capability_id == "stocks.quotes.intraday":
-        return _upsert_stock_intraday
     writers: dict[str, Callable[[Sequence[object]], bool]] = {
         "stocks.quotes.daily": _upsert_stock_daily,
+        "stocks.quotes.intraday": _upsert_stock_intraday,
         "stocks.quotes.daily_snapshot": _upsert_stock_daily,
         "stocks.factors.adj": _upsert_stock_adj_factors,
         "stocks.indicators.money_flow.snapshot": _upsert_stock_money_flow_snapshot,

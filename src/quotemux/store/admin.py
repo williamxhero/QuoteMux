@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import time
-from pathlib import Path
 from typing import Callable
 
 from quotemux.capabilities import get_capability_config_root, is_known_capability_id
@@ -161,9 +160,6 @@ class QuoteMuxCaptureAdmin:
         root_capability_id = "" if capability_id == "" else get_capability_config_root(capability_id)
         return self._job.list_runs(root_capability_id, status, limit)
 
-    def get_due_concept_quote_run(self, run_id: int, due_owner: str) -> dict[str, object] | None:
-        return self._job.get_due_concept_quote_run(run_id, due_owner)
-
     def list_gaps(self, capability_id: str = "", status: str = "", limit: int = 500) -> tuple[dict[str, object], ...]:
         root_capability_id = "" if capability_id == "" else get_capability_config_root(capability_id)
         return self._job.list_gaps(root_capability_id, status, limit)
@@ -186,14 +182,8 @@ class QuoteMuxCaptureAdmin:
         scope: dict[str, object],
         dataset_version: str = "",
         locked_precondition: Callable[[], None] | None = None,
-        *,
-        member_source_bundle: str | Path | None = None,
     ) -> dict[str, object]:
         root_dataset = get_capability_config_root(dataset)
-        if member_source_bundle is not None:
-            return self._job.run_repair(
-                root_dataset, scope, dataset_version, locked_precondition, member_source_bundle=member_source_bundle,
-            )
         if locked_precondition is None:
             # Keep third-party/legacy job implementations on the original public
             # three-argument contract.
@@ -207,7 +197,5 @@ class QuoteMuxCaptureAdmin:
         """Attach MarketHub's verified dataset version to this exact catalog repair."""
         return self._job.finalize_catalog_repair_publication(run_id, publication)
 
-    def run_due_captures(self, *, due_owner: str | None = None) -> tuple[dict[str, object], ...]:
-        if due_owner is None:
-            return self._job.run_due_captures()
-        return self._job.run_due_captures(due_owner=due_owner)
+    def run_due_captures(self) -> tuple[dict[str, object], ...]:
+        return self._job.run_due_captures()

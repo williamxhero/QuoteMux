@@ -23,27 +23,13 @@ class QuoteMuxSettings:
     contract_source_orders: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def is_source_enabled(self, source_name: str) -> bool:
-        return source_name in self.list_enabled_sources()
-
-    def is_published_source_enabled(self, contract_name: str, package_id: str) -> bool:
-        """Check only the published source selection for a strict local path."""
-        if self.enabled_sources and package_id not in self.enabled_sources:
-            return False
-        explicit_order = self.contract_source_orders.get(get_capability_config_root(contract_name))
-        snapshot = get_config_runtime().read_published_contract_snapshot(contract_name)
-        if snapshot is None:
-            return package_id in DEFAULT_ENABLED_SOURCES and (
-                explicit_order is None or package_id in explicit_order
-            )
-        return any(
-            instance.package_id == package_id
-            and (
-                explicit_order is None
-                or instance.instance_id in explicit_order
-                or package_id in explicit_order
-            )
-            for instance in snapshot.get_contract_source_instances(contract_name, ())
-        )
+        if self.enabled_sources != ():
+            return source_name in self.enabled_sources
+        snapshot = get_config_runtime().get_active_snapshot()
+        enabled_packages = snapshot.list_enabled_package_ids()
+        if enabled_packages == ():
+            return source_name in DEFAULT_ENABLED_SOURCES
+        return source_name in enabled_packages
 
     def get_contract_source_order(self, contract_name: str, fallback: tuple[str, ...]) -> tuple[str, ...]:
         override = self.contract_source_orders.get(get_capability_config_root(contract_name))
@@ -90,6 +76,7 @@ class QuoteMuxSettings:
         if self.enabled_sources != ():
             return self.enabled_sources
         snapshot = get_config_runtime().get_active_snapshot()
-        if not snapshot.source_instances:
+        enabled_packages = snapshot.list_enabled_package_ids()
+        if enabled_packages == ():
             return DEFAULT_ENABLED_SOURCES
-        return snapshot.list_enabled_package_ids()
+        return enabled_packages

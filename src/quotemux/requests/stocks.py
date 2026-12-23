@@ -32,8 +32,10 @@ class StockQuotesRequest(BaseModel):
         items = value if isinstance(value, list) else [value]
         normalized: list[str] = []
         for item in items:
-            if str(item).strip():
-                normalized.append(scoped_stock_code(item))
+            text = str(item).strip()
+            if not text:
+                continue
+            normalized.append(scoped_stock_code(text))
         return list(dict.fromkeys(normalized))
 
 
