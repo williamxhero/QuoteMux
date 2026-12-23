@@ -4,7 +4,7 @@ import pandas as pd
 
 from quotemux.infra.common import stock_market_name
 from quotemux.infra.db.client import execute_many_with_migration_journal, query_dataframe
-from quotemux.stock_scope import daily_observation as _daily_observation, previous_close_fallback, stock_market_condition
+from quotemux.stock_scope import daily_observation as _daily_observation, previous_close_fallback, scoped_stock_item_code, stock_market_condition
 
 
 def _existing_columns(table_schema: str, table_name: str) -> set[str]:
@@ -387,7 +387,7 @@ def load_stock_intraday_frame(codes: list[str], start_time: object, end_time: ob
     if freq in {"5m", "30m"}:
         return _load_stock_aggregated_bar_frame(codes, start_time, end_time, freq)
     requested_codes = sorted(set(codes))
-    where_clauses = ["bars.code = any(%s::character(6)[])"]
+    where_clauses = ["bars.code = any(%s::character(6)[])", stock_market_condition("bars")]
     params: list[object] = [requested_codes]
     if start_time is not None:
         where_clauses.append("bars.bar_time >= %s::timestamp")
@@ -422,7 +422,7 @@ def _load_stock_aggregated_bar_frame(codes: list[str], start_time: object, end_t
     table_name = {"5m": "stock_bar_5m", "30m": "stock_bar_30m"}.get(freq, "")
     if table_name == "":
         return pd.DataFrame()
-    where_clauses = ["code = any(%s)"]
+    where_clauses = ["code = any(%s)", stock_market_condition("bars")]
     params: list[object] = [codes]
     if start_time is not None:
         where_clauses.append("bar_time >= %s")
@@ -440,7 +440,7 @@ def _load_stock_aggregated_bar_frame(codes: list[str], start_time: object, end_t
             close,
             volume,
             amount
-        from fact.{table_name}
+        from fact.{table_name} bars
         where {' and '.join(where_clauses)}
         order by code, bar_time
     """
@@ -454,7 +454,10 @@ def _stock_market(code: str) -> str:
 def upsert_stock_bar_30m_rows(rows: list[dict[str, object]]) -> bool:
     params: list[tuple[object, ...]] = []
     for row in rows:
-        code = str(row["code"])
+        try:
+            code = scoped_stock_item_code(row)
+        except ValueError:
+            continue
         params.append(
             (
                 _stock_market(code),

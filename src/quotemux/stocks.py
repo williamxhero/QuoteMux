@@ -5,7 +5,6 @@ import os
 
 from platform_models import AdjFactorItem, AuditItem, AuctionItem, BSECodeMappingItem, CcassHoldingDetailItem, CcassHoldingItem, ChipDistributionItem, ChipPerformanceItem, CorporateActionCoverage, DisclosureDateItem, DividendItem, DividendPage, ExpressItem, ForecastItem, HKConnectHoldingItem, HKConnectTargetItem, HLSignalItem, LimitOrderAmountItem, MainBusinessItem, ManagementRewardItem, NameHistoryItem, NineTurnItem, PledgeDetailItem, PledgeStatItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, RightsIssuePage, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockAHComparisonItem, StockArchiveItem, StockBasicInfo, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinancialPitRawItem, StockFinanceIndicatorItem, StockFinancialStatementItem, StockManagerItem, StockMarginItem, StockMoneyFlowItem, StockPremarketItem, StockProfileItem, StockQuoteCodeSummary, StockQuoteItem, StockQuotesMeta, StockQuotesQueryResult, StockRiskFlagItem, StockStrategyFactorItem, StockTransactionItem, SurveyItem, TechnicalFactorItem, UnlockScheduleItem
 from quotemux.infra.common import build_time_bounds, format_date_value, format_datetime_value, normalize_stock_code, parse_date_text
-from quotemux.stock_scope import scoped_stock_code
 from quotemux.infra.db.reference_reads import load_stock_active_codes_frame, load_stock_catalog_frame
 from quotemux.infra.db.market_reads import load_stock_suspension_history_frame
 from quotemux.runtime_core.executor import ProviderStep, SourceInstanceExecutor, run_fallback_chain_with_report
@@ -28,7 +27,7 @@ from quotemux.stock_reference_authority import (
     reconcile_stock_authority_input,
     record_rejected_stock_authority_input,
 )
-from quotemux.stock_scope import scoped_stock_code
+from quotemux.stock_scope import scoped_stock_code, scoped_stock_item_code
 from quotemux.store import load_store_result, store_result
 from quotemux.store.postgres import get_postgres_cache_store
 from quotemux.settings import QuoteMuxSettings
@@ -938,10 +937,20 @@ def _assert_daily_snapshot_coverage(trade_date: str, items: list[StockQuoteItem]
         raise RuntimeError(f"股票日线快照不完整：trade_date={trade_date} expected={expected_count} actual={actual_count}")
 
 
+def _accept_stock_bar(item: StockQuoteItem) -> bool:
+    if item.freq == "1d":
+        return accepts_stock_daily(item)
+    try:
+        scoped_stock_item_code(item)
+    except ValueError:
+        return False
+    return True
+
+
 def _query_stock_bars(package_id: str, handler: str, *args: object) -> list[StockQuoteItem]:
     # Remove placeholders before merging so a zero volume cannot mask a later trade.
     items = _source_package_call(package_id, handler, *args)
-    return [item for item in items if item.freq != "1d" or accepts_stock_daily(item)]
+    return [item for item in items if _accept_stock_bar(item)]
 
 
 def _build_steps(freq: str, request_freq: str, request_count: int | None, actual_adjust: str, settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
@@ -1174,11 +1183,12 @@ class QuoteMuxStocks:
             base_items = _drop_missing_daily_placeholders(local_items, local_missing_requests)
         else:
             local_items = get_local_stock_intraday_quotes(request.codes, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count)
-            base_items = local_items
+            base_items = [item for item in local_items if _accept_stock_bar(item)]
         merged_items, report = execute_capability_query(
             CapabilityQuerySpec(
                 capability_id=contract_name,
                 store_identity=store_identity,
+                accept_cached_item=_accept_stock_bar,
                 model_type=StockQuoteItem,
                 key_fields=("code", "trade_time", "freq"),
                 sort_fields=("code", "trade_time"),

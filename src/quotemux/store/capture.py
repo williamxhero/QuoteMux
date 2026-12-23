@@ -1363,8 +1363,9 @@ def _intraday_missing_stock_codes(trade_date: str) -> tuple[str, ...]:
               )
         ), standard_coverage as (
             select code, count(*) as bar_count
-            from fact.stock_bar_1m
+            from fact.stock_bar_1m bars
             where bar_time >= %s::date
+              and {stock_market_condition("bars")}
               and bar_time < %s::date + interval '1 day'
               and (
                     bar_time::time between time '09:31:00' and time '11:30:00'
@@ -1596,10 +1597,11 @@ def _complete_stock_daily_count(trade_date: str) -> int:
     if actual_trade_date == "":
         return 0
     frame = query_dataframe(
-        """
+        f"""
         select count(*) as row_count
-        from fact.stock_daily_1d
+        from fact.stock_daily_1d daily
         where trade_date = %s::date
+          and {stock_market_condition("daily")}
           and open is not null
           and high is not null
           and low is not null
@@ -1621,12 +1623,13 @@ def _recent_stock_daily_count(trade_date: str) -> int:
     if actual_trade_date == "":
         return 0
     frame = query_dataframe(
-        """
+        f"""
         select coalesce(max(day_count), 0) as row_count
         from (
             select count(*) as day_count
-            from fact.stock_daily_1d
+            from fact.stock_daily_1d daily
             where trade_date < %s::date
+              and {stock_market_condition("daily")}
               and trade_date >= %s::date - interval '45 days'
               and open is not null
               and high is not null
