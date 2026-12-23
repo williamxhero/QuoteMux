@@ -12,7 +12,7 @@ from quotemux.infra.common import format_date_value, format_datetime_value, norm
 from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 from quotemux.stock_reference_authority import ensure_stock_reference_authority_schema
-from quotemux.stock_scope import daily_observation, daily_trade_evidence, invalid_daily_volume, scoped_stock_item_code, stock_in_scope
+from quotemux.stock_scope import valid_stock_minute, daily_observation, daily_trade_evidence, invalid_daily_volume, scoped_stock_item_code, stock_in_scope
 from quotemux.strict_read import reject_in_strict_public_read
 
 
@@ -487,8 +487,15 @@ def _complete_stock_1m_days(items: Sequence[StockQuoteItem]) -> dict[tuple[str, 
         if item.freq != "1m" or not stock_in_scope(item.code):
             continue
         code = scoped_stock_item_code(item)
-        trade_time = format_datetime_value(item.trade_time, "1m")
-        if code == "" or len(trade_time) < 19:
+        # Preserve exact seconds even when a feed uses a zero fractional suffix.
+        timestamp = item.trade_time.strip()
+        if "." in timestamp or "," in timestamp:
+            timestamp, fraction = timestamp.replace(",", ".").split(".", 1)
+            if not fraction or fraction.strip("0"):
+                continue
+            item = item.model_copy(update={"trade_time": timestamp})
+        trade_time = format_datetime_value(timestamp, "1m")
+        if len(trade_time) != 19:
             continue
         bar_time = trade_time[11:19]
         if bar_time not in expected_times:
@@ -497,10 +504,18 @@ def _complete_stock_1m_days(items: Sequence[StockQuoteItem]) -> dict[tuple[str, 
         prices = (item.open, item.high, item.low, item.close)
         if (any(x is None or not isfinite(x) or x <= 0 for x in prices)
                 or any(x is None or not isfinite(x) or x < 0 for x in (item.volume, item.amount))
+                or not (item.low <= item.open <= item.high and item.low <= item.close <= item.high)
                 or item.adjust != "none"):
             invalid_days.add(key)
             continue
-        grouped.setdefault(key, {})[bar_time] = item
+        day = grouped.setdefault(key, {})
+        previous = day.get(bar_time)
+        if previous is not None and (
+            previous.open, previous.high, previous.low, previous.close, previous.volume, previous.amount
+        ) != (*prices, item.volume, item.amount):
+            invalid_days.add(key)
+            continue
+        day[bar_time] = item
 
     # Every key admitted above is on the grid; a full key count means a full day.
     return {key: day for key, day in grouped.items() if key not in invalid_days and len(day) == len(expected_times)}
@@ -642,7 +657,7 @@ def _refresh_stock_1m_daily_coverage(cursor, days: Iterable[tuple[str, str]]) ->
     codes = [code for _market, code, _trade_date in affected]
     trade_dates = [trade_date for _market, _code, trade_date in affected]
     cursor.execute(
-        """
+        f"""
         with affected as (
             select market, code, trade_date
             from unnest(%s::text[], %s::character(6)[], %s::date[])
@@ -661,14 +676,9 @@ def _refresh_stock_1m_daily_coverage(cursor, days: Iterable[tuple[str, str]]) ->
              and affected.code = bars.code
              and bars.bar_time >= affected.trade_date::timestamp
              and bars.bar_time < affected.trade_date::timestamp + interval '1 day'
+             and {valid_stock_minute("bars")}
             group by bars.market, bars.code, affected.trade_date
-            having count(distinct bars.bar_time::time) filter (
-                where bars.bar_time::time = any(%s::time[])
-                  and bars.low > 0 and bars.high < 'Infinity'::float8
-                  and bars.open between bars.low and bars.high
-                  and bars.close between bars.low and bars.high
-                  and bars.volume >= 0 and bars.amount >= 0 and bars.amount < 'Infinity'::float8
-            ) = 240
+            having count(distinct bars.bar_time) = 240
         )
         insert into readmodel.stock_bar_1m_daily_coverage
           (market, code, trade_date, row_count, first_bar_time, last_bar_time, updated_at)
@@ -681,7 +691,7 @@ def _refresh_stock_1m_daily_coverage(cursor, days: Iterable[tuple[str, str]]) ->
             last_bar_time = excluded.last_bar_time,
             updated_at = excluded.updated_at
         """,
-        (markets, codes, trade_dates, list(EXPECTED_INTRADAY_BAR_TIMES["1m"])),
+        (markets, codes, trade_dates),
     )
     if cursor.rowcount != len(affected):
         raise RuntimeError("stock minute daily coverage incomplete")

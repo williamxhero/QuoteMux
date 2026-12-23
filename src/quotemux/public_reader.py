@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from quotemux.infra.db.read_client import QueryBatch, ReadOnlyClient, StageCallback
 from quotemux.futures_partial_contract import DATASET_ID as _CONTRACT_PARTIAL_DATASET_ID, admitted_rows_cte
-from quotemux.stock_scope import daily_observation, previous_close_fallback, scoped_stock_code, stock_market_condition
+from quotemux.stock_scope import daily_observation, previous_close_fallback, scoped_stock_code, stock_market_condition, valid_stock_minute
 
 
 _CANONICAL_MARKET = stock_market_condition("day_rows")
@@ -95,6 +95,7 @@ _STOCK_1M_QUERY = f"""
     from fact.stock_bar_1m bars
     where bars.code = any(%s::character(6)[])
       and {stock_market_condition("bars")}
+      and {valid_stock_minute("bars")}
       and bars.bar_time >= %s::timestamp
       and bars.bar_time <= %s::timestamp
     order by bars.code, bars.bar_time
