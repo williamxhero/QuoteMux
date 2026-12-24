@@ -54,6 +54,7 @@ DAILY_QUOTE_SOURCE_ORDER = (
 )
 INTRADAY_QUOTE_SOURCE_ORDER = ("opentdx", "mootdx", "efinance", "akshare", "tushare")
 DAILY_SNAPSHOT_DIAGNOSTIC_LIMIT = 50
+DAILY_SNAPSHOT_DIAGNOSTIC_CODE_LENGTH_LIMIT = 32
 
 
 class StockDailySnapshotCoverageError(RuntimeError):
@@ -1003,7 +1004,11 @@ def _daily_snapshot_coverage_diagnostics(
         "groups": {
             name: {
                 "count": len(codes),
-                "codes": sorted(codes)[:DAILY_SNAPSHOT_DIAGNOSTIC_LIMIT],
+                "codes": [code[:DAILY_SNAPSHOT_DIAGNOSTIC_CODE_LENGTH_LIMIT] for code in sorted(codes)[:DAILY_SNAPSHOT_DIAGNOSTIC_LIMIT]],
+                "code_sha256": [
+                    hashlib.sha256(code.encode("utf-8")).hexdigest() if len(code) > DAILY_SNAPSHOT_DIAGNOSTIC_CODE_LENGTH_LIMIT else ""
+                    for code in sorted(codes)[:DAILY_SNAPSHOT_DIAGNOSTIC_LIMIT]
+                ],
                 "truncated": len(codes) > DAILY_SNAPSHOT_DIAGNOSTIC_LIMIT,
             }
             for name, codes in groups.items()

@@ -61,6 +61,7 @@ def test_snapshot_diagnostics_truncate_codes_but_keep_full_count(monkeypatch):
         stocks._assert_daily_snapshot_coverage("2026-12-23", items, 120, 0)
     except stocks.StockDailySnapshotCoverageError as exc:
         missing = exc.capture_diagnostics["groups"]["missing"]
+        digest = exc.capture_diagnostics["difference_sha256"]
     else:
         raise AssertionError("incomplete snapshot should fail")
 
@@ -69,6 +70,23 @@ def test_snapshot_diagnostics_truncate_codes_but_keep_full_count(monkeypatch):
     assert missing["codes"][0] == "000001"
     assert missing["codes"][-1] == "000050"
     assert missing["truncated"] is True
+    second = stocks._daily_snapshot_coverage_diagnostics(
+        "2026-12-23", codes, items, {f"{value:06d}" for value in range(61, 121)}
+    )
+    assert second["difference_sha256"] == digest
+
+
+def test_unknown_key_detail_is_bounded_and_keeps_full_key_digest():
+    long_code = "9" * 100_000
+    diagnostic = stocks._daily_snapshot_coverage_diagnostics(
+        "2026-12-23", ["000001"], [_quote(long_code)], set()
+    )
+    group = diagnostic["groups"]["unknown_or_scope_conflict"]
+    assert group["count"] == 1
+    assert group["codes"] == [long_code[: stocks.DAILY_SNAPSHOT_DIAGNOSTIC_CODE_LENGTH_LIMIT]]
+    assert len(group["codes"][0]) == stocks.DAILY_SNAPSHOT_DIAGNOSTIC_CODE_LENGTH_LIMIT
+    assert group["code_sha256"] == [__import__("hashlib").sha256(long_code.encode()).hexdigest()]
+    assert len(__import__("json").dumps(diagnostic)) < 5_000
 
 
 def test_snapshot_coverage_checks_requested_offset_page(monkeypatch):
