@@ -948,8 +948,9 @@ def _assert_daily_snapshot_coverage(trade_date: str, items: list[StockQuoteItem]
     if _has_market_wide_snapshot_placeholders(trade_date, items, len(active_frame)):
         raise RuntimeError(f"股票日线快照为全市场占位数据：trade_date={trade_date}")
     active_codes, actual_codes = _snapshot_complete_codes(active_frame, items, trade_date)
-    expected_codes = sorted(set(active_codes))[: offset + limit]
-    expected_count = min(len(active_codes), offset + limit)
+    ordered_codes = sorted(set(active_codes))
+    expected_codes = ordered_codes[offset : offset + limit]
+    expected_count = len(expected_codes)
     expected_code_set = set(expected_codes)
     actual_count = len(actual_codes & expected_code_set)
     if actual_count != expected_count:
