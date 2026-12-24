@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import pandas as pd
+
+from quotemux import stocks
+from platform_models import StockQuoteItem
+
+
+def _quote(code: str, *, close: float | None = 10.0, amount: float | None = 100.0) -> StockQuoteItem:
+    return StockQuoteItem(
+        code=code,
+        trade_time="2026-12-23",
+        freq="1d",
+        open=10.0,
+        high=10.0,
+        low=10.0,
+        close=close,
+        pre_close=9.0,
+        pct_chg=1.0,
+        volume=10.0,
+        amount=amount,
+    )
+
+
+def test_snapshot_coverage_error_reports_bounded_deterministic_key_groups(monkeypatch):
+    codes = [f"{value:06d}" for value in range(1, 56)]
+    active = pd.DataFrame([{"code": code} for code in codes])
+    monkeypatch.setattr(stocks, "load_stock_active_codes_frame", lambda trade_date: active)
+    items = [_quote(code) for code in codes if code not in {"000001", "000002", "000003", "000004"}]
+    items.extend([_quote("000003", close=None), _quote("000004"), _quote("000004"), _quote("900001")])
+
+    try:
+        stocks._assert_daily_snapshot_coverage("2026-12-23", items, 55, 0)
+    except stocks.StockDailySnapshotCoverageError as exc:
+        diagnostic = exc.capture_diagnostics
+    else:
+        raise AssertionError("incomplete snapshot should fail")
+
+    groups = diagnostic["groups"]
+    assert groups["missing"]["codes"] == ["000001", "000002"]
+    assert groups["invalid"]["codes"] == ["000003"]
+    assert groups["duplicate"]["codes"] == ["000004"]
+    assert groups["unknown_or_scope_conflict"]["codes"] == ["900001"]
+    assert groups["missing"]["count"] == 2
+    assert len(diagnostic["difference_sha256"]) == 64
+
+    second = stocks._daily_snapshot_coverage_diagnostics(
+        "2026-12-23", codes, items, {code for code in codes if code not in {"000001", "000002", "000003"}}
+    )
+    assert second["difference_sha256"] == diagnostic["difference_sha256"]
+
+
+def test_snapshot_diagnostics_truncate_codes_but_keep_full_count(monkeypatch):
+    codes = [f"{value:06d}" for value in range(1, 121)]
+    active = pd.DataFrame([{"code": code} for code in codes])
+    monkeypatch.setattr(stocks, "load_stock_active_codes_frame", lambda trade_date: active)
+    items = [_quote(code) for code in codes if code not in {f"{value:06d}" for value in range(1, 61)}]
+
+    try:
+        stocks._assert_daily_snapshot_coverage("2026-12-23", items, 120, 0)
+    except stocks.StockDailySnapshotCoverageError as exc:
+        missing = exc.capture_diagnostics["groups"]["missing"]
+    else:
+        raise AssertionError("incomplete snapshot should fail")
+
+    assert missing["count"] == 60
+    assert len(missing["codes"]) == 50
+    assert missing["codes"][0] == "000001"
+    assert missing["codes"][-1] == "000050"
+    assert missing["truncated"] is True
+
+
+def test_snapshot_coverage_checks_requested_offset_page(monkeypatch):
+    codes = [f"{value:06d}" for value in range(1, 6)]
+    active = pd.DataFrame([{"code": code} for code in codes])
+    monkeypatch.setattr(stocks, "load_stock_active_codes_frame", lambda trade_date: active)
+    items = [_quote(code) for code in codes if code != "000003"]
+
+    try:
+        stocks._assert_daily_snapshot_coverage("2026-12-23", items, 2, 2)
+    except stocks.StockDailySnapshotCoverageError as exc:
+        assert exc.capture_diagnostics["groups"]["missing"]["codes"] == ["000003"]
+    else:
+        raise AssertionError("requested page contains a missing key")
