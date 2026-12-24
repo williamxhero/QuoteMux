@@ -122,6 +122,7 @@ def test_snapshot_coverage_detects_equal_row_count_with_wrong_key(monkeypatch):
         raise AssertionError("equal row count with a substituted key should fail")
 
     assert len(items) == diagnostic["expected_count"] == 3
+    assert diagnostic["actual_count"] == 2
     assert diagnostic["groups"]["missing"]["codes"] == ["000003"]
     assert diagnostic["groups"]["unknown_or_scope_conflict"]["codes"] == ["900001"]
 
