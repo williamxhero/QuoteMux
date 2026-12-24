@@ -253,7 +253,7 @@ def load_derivable_concept_ids_frame(concept_ids: list[str], trade_date: str) ->
     if concept_ids == [] or trade_date == "":
         return pd.DataFrame()
     return query_dataframe(
-        """
+        f"""
         with snapshot_dates as (
             select
                 membership.concept_id,
@@ -287,10 +287,12 @@ def load_derivable_concept_ids_frame(concept_ids: list[str], trade_date: str) ->
           on stock_rows.market = member_rows.stock_market
          and stock_rows.code = member_rows.stock_code
          and stock_rows.trade_date = %s::date
+         and {stock_market_condition('stock_rows')}
         join fact.stock_daily_1d previous_rows
           on previous_rows.market = stock_rows.market
          and previous_rows.code = stock_rows.code
          and previous_rows.trade_date = (select trade_date from previous_trade_date)
+         and {stock_market_condition('previous_rows')}
         where coalesce(stock_rows.is_suspended, false) = false
           and coalesce(stock_rows.is_st, false) = false
           and stock_rows.close is not null
