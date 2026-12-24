@@ -3244,7 +3244,11 @@ class QuoteMuxCaptureJob:
                     trade_date = _intraday_start_day(request.request_identity)
                     for code in request.request_identity.get("codes", []):
                         self._gaps.record_system_failure(request.capability_id, str(code), trade_date, str(exc))
-                failed_batches.append({"request_identity": request.request_identity, "error": str(exc)})
+                failed_batch = {"request_identity": request.request_identity, "error": str(exc)}
+                diagnostics = getattr(exc, "capture_diagnostics", None)
+                if getattr(exc, "capture_diagnostics_version", None) == 1 and isinstance(diagnostics, dict):
+                    failed_batch["diagnostics"] = diagnostics
+                failed_batches.append(failed_batch)
             if on_progress is not None:
                 on_progress(completed, row_count, coverage_count, len(partial_batches), len(failed_batches))
         if policy.capability_id == "stocks.quotes.intraday" and requests != () and row_count == 0 and partial_batches == () and failed_batches == ():
