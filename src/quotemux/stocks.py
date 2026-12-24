@@ -957,7 +957,7 @@ def _assert_daily_snapshot_coverage(trade_date: str, items: list[StockQuoteItem]
     if actual_count != expected_count:
         raise StockDailySnapshotCoverageError(
             f"股票日线快照不完整：trade_date={trade_date} expected={expected_count} actual={actual_count}",
-            _daily_snapshot_coverage_diagnostics(trade_date, expected_codes, items, actual_codes),
+            _daily_snapshot_coverage_diagnostics(trade_date, expected_codes, items, actual_codes, active_codes),
         )
 
 
@@ -966,8 +966,10 @@ def _daily_snapshot_coverage_diagnostics(
     expected_codes: list[str],
     items: list[StockQuoteItem],
     actual_codes: set[str],
+    all_active_codes: list[str] | None = None,
 ) -> dict[str, object]:
     expected = set(expected_codes)
+    active = set(all_active_codes) if all_active_codes is not None else expected
     dated_items = [
         item for item in items
         if item.freq == "1d" and format_date_value(item.trade_time) == trade_date
@@ -984,11 +986,13 @@ def _daily_snapshot_coverage_diagnostics(
     }
     missing = (expected - actual_codes) - invalid
     duplicate = {code for code, rows in rows_by_code.items() if code in expected and len(rows) > 1}
-    unknown = set(rows_by_code) - expected
+    out_of_page = (set(rows_by_code) & active) - expected
+    unknown = set(rows_by_code) - active
     groups = {
         "missing": missing,
         "invalid": invalid,
         "duplicate": duplicate,
+        "out_of_page": out_of_page,
         "unknown_or_scope_conflict": unknown,
     }
     canonical_groups = {name: sorted(codes) for name, codes in groups.items()}
