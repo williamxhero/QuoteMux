@@ -103,6 +103,10 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     _policy("stocks.indicators.daily_valuation_pytdx_derived_candidate", False, "daily", 30),
     _policy("stocks.finance.pytdx_finance_info_source_native", False, "daily", 30),
     _policy("stocks.corporate_actions.pytdx_xdxr_source_native", False, "daily", 30),
+    # Source-native suspension candidates are explicit offline research input.
+    # Keep them disabled and short-lived in the policy catalog so capability
+    # discovery cannot accidentally schedule or persist them.
+    _policy("stocks.suspension_status.source_native", False, "daily", 30),
     _policy("stocks.indicators.margin.snapshot", False, "daily", 365),
     _policy("stocks.indicators.premarket", True, "daily", 30),
     _policy("stocks.indicators.risk_flags", True, "daily", 180),
