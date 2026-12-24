@@ -108,6 +108,24 @@ def test_snapshot_coverage_checks_requested_offset_page(monkeypatch):
         raise AssertionError("requested page contains a missing key")
 
 
+def test_snapshot_coverage_detects_equal_row_count_with_wrong_key(monkeypatch):
+    codes = ["000001", "000002", "000003"]
+    active = pd.DataFrame([{"code": code} for code in codes])
+    monkeypatch.setattr(stocks, "load_stock_active_codes_frame", lambda trade_date: active)
+    items = [_quote("000001"), _quote("000002"), _quote("900001")]
+
+    try:
+        stocks._assert_daily_snapshot_coverage("2026-12-23", items, 3, 0)
+    except stocks.StockDailySnapshotCoverageError as exc:
+        diagnostic = exc.capture_diagnostics
+    else:
+        raise AssertionError("equal row count with a substituted key should fail")
+
+    assert len(items) == diagnostic["expected_count"] == 3
+    assert diagnostic["groups"]["missing"]["codes"] == ["000003"]
+    assert diagnostic["groups"]["unknown_or_scope_conflict"]["codes"] == ["900001"]
+
+
 def test_capture_failed_batch_preserves_snapshot_diagnostics():
     job = capture.QuoteMuxCaptureJob.__new__(capture.QuoteMuxCaptureJob)
     diagnostic = {"schema": "stock-daily-snapshot-key-diagnostics-v1", "groups": {"missing": {"count": 1}}}
