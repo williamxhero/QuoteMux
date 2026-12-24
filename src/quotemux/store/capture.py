@@ -3246,7 +3246,11 @@ class QuoteMuxCaptureJob:
                         self._gaps.record_system_failure(request.capability_id, str(code), trade_date, str(exc))
                 failed_batch = {"request_identity": request.request_identity, "error": str(exc)}
                 diagnostics = getattr(exc, "capture_diagnostics", None)
-                if getattr(exc, "capture_diagnostics_version", None) == 1 and isinstance(diagnostics, dict):
+                if (
+                    request.capability_id == "stocks.quotes.daily_snapshot"
+                    and getattr(exc, "capture_diagnostics_version", None) == 1
+                    and isinstance(diagnostics, dict)
+                ):
                     failed_batch["diagnostics"] = diagnostics
                 failed_batches.append(failed_batch)
             if on_progress is not None:

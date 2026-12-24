@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+
 import pandas as pd
 
 from quotemux import stocks
@@ -61,6 +64,7 @@ def test_snapshot_diagnostics_truncate_codes_but_keep_full_count(monkeypatch):
         stocks._assert_daily_snapshot_coverage("2026-12-23", items, 120, 0)
     except stocks.StockDailySnapshotCoverageError as exc:
         missing = exc.capture_diagnostics["groups"]["missing"]
+        digest = exc.capture_diagnostics["difference_sha256"]
     else:
         raise AssertionError("incomplete snapshot should fail")
 
@@ -69,6 +73,23 @@ def test_snapshot_diagnostics_truncate_codes_but_keep_full_count(monkeypatch):
     assert missing["codes"][0] == "000001"
     assert missing["codes"][-1] == "000050"
     assert missing["truncated"] is True
+    second = stocks._daily_snapshot_coverage_diagnostics(
+        "2026-12-23", codes, items, {f"{value:06d}" for value in range(61, 121)}, codes
+    )
+    assert second["difference_sha256"] == digest
+
+
+def test_unknown_key_detail_is_bounded_and_keeps_full_key_digest():
+    long_code = "9" * 100_000
+    diagnostic = stocks._daily_snapshot_coverage_diagnostics(
+        "2026-12-23", ["000001"], [_quote(long_code)], set()
+    )
+    group = diagnostic["groups"]["unknown_or_scope_conflict"]
+    assert group["count"] == 1
+    assert group["codes"] == [long_code[: stocks.DAILY_SNAPSHOT_DIAGNOSTIC_CODE_LENGTH_LIMIT]]
+    assert len(group["codes"][0]) == stocks.DAILY_SNAPSHOT_DIAGNOSTIC_CODE_LENGTH_LIMIT
+    assert group["code_sha256"] == [hashlib.sha256(long_code.encode()).hexdigest()]
+    assert len(json.dumps(diagnostic)) < 5_000
 
 
 def test_snapshot_coverage_checks_requested_offset_page(monkeypatch):
@@ -81,8 +102,29 @@ def test_snapshot_coverage_checks_requested_offset_page(monkeypatch):
         stocks._assert_daily_snapshot_coverage("2026-12-23", items, 2, 2)
     except stocks.StockDailySnapshotCoverageError as exc:
         assert exc.capture_diagnostics["groups"]["missing"]["codes"] == ["000003"]
+        assert exc.capture_diagnostics["groups"]["out_of_page"]["codes"] == ["000001", "000002", "000005"]
+        assert exc.capture_diagnostics["groups"]["unknown_or_scope_conflict"]["count"] == 0
     else:
         raise AssertionError("requested page contains a missing key")
+
+
+def test_snapshot_coverage_detects_equal_row_count_with_wrong_key(monkeypatch):
+    codes = ["000001", "000002", "000003"]
+    active = pd.DataFrame([{"code": code} for code in codes])
+    monkeypatch.setattr(stocks, "load_stock_active_codes_frame", lambda trade_date: active)
+    items = [_quote("000001"), _quote("000002"), _quote("900001")]
+
+    try:
+        stocks._assert_daily_snapshot_coverage("2026-12-23", items, 3, 0)
+    except stocks.StockDailySnapshotCoverageError as exc:
+        diagnostic = exc.capture_diagnostics
+    else:
+        raise AssertionError("equal row count with a substituted key should fail")
+
+    assert len(items) == diagnostic["expected_count"] == 3
+    assert diagnostic["actual_count"] == 2
+    assert diagnostic["groups"]["missing"]["codes"] == ["000003"]
+    assert diagnostic["groups"]["unknown_or_scope_conflict"]["codes"] == ["900001"]
 
 
 def test_capture_failed_batch_preserves_snapshot_diagnostics():
@@ -108,3 +150,30 @@ def test_capture_failed_batch_preserves_snapshot_diagnostics():
     result = job._execute_requests(policy, (capture.CaptureRequest(policy.capability_id, {"trade_date": "2026-12-23"}),))
 
     assert result.failed_batches[0]["diagnostics"] == diagnostic
+
+
+def test_capture_ignores_diagnostics_from_another_capability():
+    job = capture.QuoteMuxCaptureJob.__new__(capture.QuoteMuxCaptureJob)
+    error = RuntimeError("ordinary failure")
+    error.capture_diagnostics_version = 1
+    error.capture_diagnostics = {"unbounded": "x" * 100_000}
+    job._run_capture_batch = lambda request: (_ for _ in ()).throw(error)
+    request = capture.CaptureRequest("stocks.quotes.intraday", {})
+    policy = capture.CapturePolicy(
+        capability_id=request.capability_id,
+        enabled=True,
+        cadence="daily",
+        run_time=__import__("datetime").time(0),
+        timezone="UTC",
+        weekday=None,
+        month=None,
+        month_day=None,
+        scope_profile="stocks",
+        window_count=1,
+        batch_size=1,
+        notes="",
+    )
+
+    result = job._execute_requests(policy, (request,))
+
+    assert result.failed_batches[0] == {"request_identity": {}, "error": "ordinary failure"}
