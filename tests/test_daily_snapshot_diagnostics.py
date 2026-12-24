@@ -131,3 +131,30 @@ def test_capture_failed_batch_preserves_snapshot_diagnostics():
     result = job._execute_requests(policy, (capture.CaptureRequest(policy.capability_id, {"trade_date": "2026-12-23"}),))
 
     assert result.failed_batches[0]["diagnostics"] == diagnostic
+
+
+def test_capture_ignores_diagnostics_from_another_capability():
+    job = capture.QuoteMuxCaptureJob.__new__(capture.QuoteMuxCaptureJob)
+    error = RuntimeError("ordinary failure")
+    error.capture_diagnostics_version = 1
+    error.capture_diagnostics = {"unbounded": "x" * 100_000}
+    job._run_capture_batch = lambda request: (_ for _ in ()).throw(error)
+    request = capture.CaptureRequest("stocks.quotes.intraday", {})
+    policy = capture.CapturePolicy(
+        capability_id=request.capability_id,
+        enabled=True,
+        cadence="daily",
+        run_time=__import__("datetime").time(0),
+        timezone="UTC",
+        weekday=None,
+        month=None,
+        month_day=None,
+        scope_profile="stocks",
+        window_count=1,
+        batch_size=1,
+        notes="",
+    )
+
+    result = job._execute_requests(policy, (request,))
+
+    assert result.failed_batches[0] == {"request_identity": {}, "error": "ordinary failure"}
