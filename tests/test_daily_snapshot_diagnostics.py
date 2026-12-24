@@ -3,6 +3,7 @@ from __future__ import annotations
 import pandas as pd
 
 from quotemux import stocks
+from quotemux.store import capture
 from platform_models import StockQuoteItem
 
 
@@ -82,3 +83,28 @@ def test_snapshot_coverage_checks_requested_offset_page(monkeypatch):
         assert exc.capture_diagnostics["groups"]["missing"]["codes"] == ["000003"]
     else:
         raise AssertionError("requested page contains a missing key")
+
+
+def test_capture_failed_batch_preserves_snapshot_diagnostics():
+    job = capture.QuoteMuxCaptureJob.__new__(capture.QuoteMuxCaptureJob)
+    diagnostic = {"schema": "stock-daily-snapshot-key-diagnostics-v1", "groups": {"missing": {"count": 1}}}
+    error = stocks.StockDailySnapshotCoverageError("incomplete", diagnostic)
+    job._run_capture_batch = lambda request: (_ for _ in ()).throw(error)
+    policy = capture.CapturePolicy(
+        capability_id="stocks.quotes.daily_snapshot",
+        enabled=True,
+        cadence="daily",
+        run_time=__import__("datetime").time(0),
+        timezone="UTC",
+        weekday=None,
+        month=None,
+        month_day=None,
+        scope_profile="stocks",
+        window_count=1,
+        batch_size=1,
+        notes="",
+    )
+
+    result = job._execute_requests(policy, (capture.CaptureRequest(policy.capability_id, {"trade_date": "2026-12-23"}),))
+
+    assert result.failed_batches[0]["diagnostics"] == diagnostic
