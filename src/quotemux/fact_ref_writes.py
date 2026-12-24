@@ -1086,7 +1086,8 @@ def _stock_catalog_listing_board(code: str, market: str) -> str:
     if normalized_market == "BJSE":
         return "北交所"
     if (normalized_market == "SHSE" and normalized_code.startswith("900")) or (
-        normalized_market == "SZSE" and normalized_code.startswith("200")
+        normalized_market == "SZSE"
+        and normalized_code.startswith(("200", "201"))
     ):
         return "B股"
     return ""
