@@ -884,6 +884,7 @@ def _has_scheduled_concept_quote_failure(run: CaptureRun) -> bool:
     outcomes: dict[str, set[str]] = {}
     proof_rows = 0
     proof_coverage = 0
+    aggregate_failure_seen = False
 
     def add_identity(value: object, kind: str) -> bool:
         try:
@@ -924,9 +925,11 @@ def _has_scheduled_concept_quote_failure(run: CaptureRun) -> bool:
             if identity == {}:
                 if (
                     not is_failure
+                    or aggregate_failure_seen
                     or (run.row_count > 0 and run.coverage_count > 0)
                 ):
                     return False
+                aggregate_failure_seen = True
                 continue
             if not add_identity(identity, "partial" if not is_failure else "failed"):
                 return False
