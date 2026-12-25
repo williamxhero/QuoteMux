@@ -842,6 +842,105 @@ def _has_scheduled_concept_quote_coverage(run: CaptureRun) -> bool:
     return True
 
 
+def _has_scheduled_concept_quote_failure(run: CaptureRun) -> bool:
+    """Check that a failed scheduled run has a complete, partitioned request window."""
+    detail = run.detail_json
+    count = detail.get("request_total")
+    counts = (
+        count,
+        detail.get("request_start_index"),
+        detail.get("request_next_index"),
+        detail.get("completed_request_count"),
+        run.row_count,
+        run.coverage_count,
+    )
+    if (
+        run.capability_id != "concepts.quotes.daily"
+        or run.status != CAPTURE_FAILED
+        or detail.get("mode") != "scheduled"
+        or detail.get("market_scope") != CONCEPT_VALUE_MARKET_SCOPE
+        or not _has_terminal_checkpoint_result(run)
+        or not isinstance(run.error_message, str)
+        or run.error_message == ""
+        or not all(type(value) is int and value >= 0 for value in counts)
+        or count == 0
+        or detail["request_start_index"] != 0
+        or detail["request_next_index"] != count
+        or detail["completed_request_count"] != count
+    ):
+        return False
+
+    receipts = detail.get("snapshot_receipts", [])
+    partial = detail.get("partial_batches")
+    failed = detail.get("failed_batches")
+    if (
+        not isinstance(receipts, list)
+        or not isinstance(partial, list)
+        or not isinstance(failed, list)
+        or not failed
+    ):
+        return False
+
+    outcomes: dict[str, set[str]] = {}
+    proof_rows = 0
+    proof_coverage = 0
+    aggregate_failure_seen = False
+
+    def add_identity(value: object, kind: str) -> bool:
+        try:
+            day = _scheduled_concept_quote_day(value)
+        except CaptureCheckpointError:
+            return False
+        kinds = outcomes.setdefault(day, set())
+        if kinds:
+            return False
+        kinds.add(kind)
+        return True
+
+    for receipt in receipts:
+        if not isinstance(receipt, dict) or "scheduled_concept_quote_coverage" not in receipt:
+            return False
+        proof = receipt["scheduled_concept_quote_coverage"]
+        if (
+            not isinstance(proof, dict)
+            or set(proof) != {"version", "row_count", "coverage_count"}
+            or proof.get("version") != _SCHEDULED_CONCEPT_QUOTE_COVERAGE_VERSION
+            or type(proof.get("row_count")) is not int
+            or proof["row_count"] <= 0
+            or type(proof.get("coverage_count")) is not int
+            or proof["coverage_count"] <= 0
+            or not add_identity(receipt.get("request_identity"), "success")
+        ):
+            return False
+        proof_rows += proof["row_count"]
+        proof_coverage += proof["coverage_count"]
+
+    for batches, is_failure in ((partial, False), (failed, True)):
+        for batch in batches:
+            if not isinstance(batch, dict) or not isinstance(batch.get("error"), str) or batch["error"] == "":
+                return False
+            identity = batch.get("request_identity")
+            # An empty identity is an aggregate failure emitted after every request
+            # completed. It does not count as a request outcome.
+            if identity == {}:
+                if (
+                    not is_failure
+                    or aggregate_failure_seen
+                    or (run.row_count > 0 and run.coverage_count > 0)
+                ):
+                    return False
+                aggregate_failure_seen = True
+                continue
+            if not add_identity(identity, "partial" if not is_failure else "failed"):
+                return False
+
+    return (
+        len(outcomes) == count
+        and proof_rows == run.row_count
+        and proof_coverage == run.coverage_count
+    )
+
+
 class CaptureRunRepository:
     def get_by_id(self, run_id: int, *, initialize_schema: bool = True) -> CaptureRun | None:
         statement = """
@@ -870,6 +969,36 @@ class CaptureRunRepository:
         if _is_empty_dataframe(frame):
             return None
         return _run_from_row(frame.iloc[0].to_dict())
+
+    def list_due_concept_quote_runs(self, due_owner: str) -> tuple[CaptureRun, ...]:
+        """Read at most two runs for one owner so duplicate owner bindings fail closed."""
+        _validate_due_capture_owner(due_owner)
+        try:
+            with psycopg.connect(
+                host=DB_HOST,
+                port=DB_PORT,
+                dbname=DB_NAME,
+                user=DB_USER,
+                password=DB_PASSWORD,
+                connect_timeout=DB_CONNECT_TIMEOUT,
+                row_factory=dict_row,
+            ) as connection, connection.cursor() as cursor:
+                cursor.execute("set transaction read only")
+                cursor.execute("set local statement_timeout = '5s'")
+                rows = cursor.execute(
+                    """
+                    select id, capability_id, status, planned_time, started_at, finished_at,
+                           row_count, coverage_count, error_message, detail_json
+                    from capability_capture_runs
+                    where detail_json ->> 'due_capture_owner' = %s
+                    order by started_at desc, id desc
+                    limit 2
+                    """,
+                    (due_owner,),
+                ).fetchall()
+        except psycopg.Error:
+            return ()
+        return tuple(_run_from_row(row) for row in rows)
 
     def list(self, capability_id: str = "", status: str = "", limit: int = 100) -> tuple[CaptureRun, ...]:
         if not _ensure_capture_schema():
@@ -2628,6 +2757,39 @@ class QuoteMuxCaptureJob:
             return self._run_to_dict(run) if _has_scheduled_concept_quote_coverage(run) else None
         except CaptureCheckpointError:
             return None
+
+    def get_due_concept_quote_failure(
+        self, run_id: int, due_owner: str, planned_time: datetime
+    ) -> dict[str, object] | None:
+        _validate_due_capture_owner(due_owner)
+        if type(run_id) is not int or not 0 < run_id < 2**63:
+            raise ValueError("invalid scheduled capture run id")
+        if not isinstance(planned_time, datetime):
+            raise ValueError("invalid scheduled capture planned time")
+        matches = self._runs.list_due_concept_quote_runs(due_owner)
+        if len(matches) != 1:
+            return None
+        run = matches[0]
+        if (
+            run.id != run_id
+            or run.detail_json.get("due_capture_owner") != due_owner
+            or run.planned_time != planned_time
+            or not _has_scheduled_concept_quote_failure(run)
+        ):
+            return None
+        return self._run_to_dict(run)
+
+    def get_due_concept_quote_failure_for_owner(
+        self, due_owner: str
+    ) -> dict[str, object] | None:
+        _validate_due_capture_owner(due_owner)
+        matches = self._runs.list_due_concept_quote_runs(due_owner)
+        if len(matches) != 1:
+            return None
+        run = matches[0]
+        if run.detail_json.get("due_capture_owner") != due_owner or not _has_scheduled_concept_quote_failure(run):
+            return None
+        return self._run_to_dict(run)
 
     def list_gaps(self, capability_id: str = "", status: str = "", limit: int = 500) -> tuple[dict[str, object], ...]:
         return self._gaps.list(capability_id, status, limit)
