@@ -891,7 +891,7 @@ def _has_scheduled_concept_quote_failure(run: CaptureRun) -> bool:
         except CaptureCheckpointError:
             return False
         kinds = outcomes.setdefault(day, set())
-        if kind in kinds or (kind == "failed" and kinds) or "failed" in kinds:
+        if kinds:
             return False
         kinds.add(kind)
         return True
