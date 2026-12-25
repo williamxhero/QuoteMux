@@ -882,6 +882,8 @@ def _has_scheduled_concept_quote_failure(run: CaptureRun) -> bool:
         return False
 
     outcomes: dict[str, set[str]] = {}
+    proof_rows = 0
+    proof_coverage = 0
 
     def add_identity(value: object, kind: str) -> bool:
         try:
@@ -896,7 +898,7 @@ def _has_scheduled_concept_quote_failure(run: CaptureRun) -> bool:
 
     for receipt in receipts:
         if not isinstance(receipt, dict) or "scheduled_concept_quote_coverage" not in receipt:
-            continue
+            return False
         proof = receipt["scheduled_concept_quote_coverage"]
         if (
             not isinstance(proof, dict)
@@ -909,6 +911,8 @@ def _has_scheduled_concept_quote_failure(run: CaptureRun) -> bool:
             or not add_identity(receipt.get("request_identity"), "success")
         ):
             return False
+        proof_rows += proof["row_count"]
+        proof_coverage += proof["coverage_count"]
 
     for batches, is_failure in ((partial, False), (failed, True)):
         for batch in batches:
@@ -927,7 +931,11 @@ def _has_scheduled_concept_quote_failure(run: CaptureRun) -> bool:
             if not add_identity(identity, "partial" if not is_failure else "failed"):
                 return False
 
-    return len(outcomes) == count
+    return (
+        len(outcomes) == count
+        and proof_rows == run.row_count
+        and proof_coverage == run.coverage_count
+    )
 
 
 class CaptureRunRepository:
@@ -979,8 +987,7 @@ class CaptureRunRepository:
                     select id, capability_id, status, planned_time, started_at, finished_at,
                            row_count, coverage_count, error_message, detail_json
                     from capability_capture_runs
-                    where capability_id = 'concepts.quotes.daily'
-                      and detail_json ->> 'due_capture_owner' = %s
+                    where detail_json ->> 'due_capture_owner' = %s
                     order by started_at desc, id desc
                     limit 2
                     """,
