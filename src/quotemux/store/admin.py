@@ -163,6 +163,14 @@ class QuoteMuxCaptureAdmin:
     def get_due_concept_quote_run(self, run_id: int, due_owner: str) -> dict[str, object] | None:
         return self._job.get_due_concept_quote_run(run_id, due_owner)
 
+    def get_due_concept_quote_failure(
+        self, run_id: int, due_owner: str
+    ) -> dict[str, object] | None:
+        return self._job.get_due_concept_quote_failure(run_id, due_owner)
+
+    def get_due_concept_quote_failure_for_owner(self, due_owner: str) -> dict[str, object] | None:
+        return self._job.get_due_concept_quote_failure_for_owner(due_owner)
+
     def list_gaps(self, capability_id: str = "", status: str = "", limit: int = 500) -> tuple[dict[str, object], ...]:
         root_capability_id = "" if capability_id == "" else get_capability_config_root(capability_id)
         return self._job.list_gaps(root_capability_id, status, limit)
