@@ -164,7 +164,7 @@ class QuoteMuxCaptureAdmin:
         return self._job.get_due_concept_quote_run(run_id, due_owner)
 
     def get_due_concept_quote_failure(
-        self, run_id: int, due_owner: str, planned_time: datetime | None = None
+        self, run_id: int, due_owner: str, planned_time: datetime
     ) -> dict[str, object] | None:
         return self._job.get_due_concept_quote_failure(run_id, due_owner, planned_time)
 

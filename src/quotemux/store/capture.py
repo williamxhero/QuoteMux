@@ -2756,12 +2756,12 @@ class QuoteMuxCaptureJob:
             return None
 
     def get_due_concept_quote_failure(
-        self, run_id: int, due_owner: str, planned_time: datetime | None = None
+        self, run_id: int, due_owner: str, planned_time: datetime
     ) -> dict[str, object] | None:
         _validate_due_capture_owner(due_owner)
         if type(run_id) is not int or not 0 < run_id < 2**63:
             raise ValueError("invalid scheduled capture run id")
-        if planned_time is not None and not isinstance(planned_time, datetime):
+        if not isinstance(planned_time, datetime):
             raise ValueError("invalid scheduled capture planned time")
         matches = self._runs.list_due_concept_quote_runs(due_owner)
         if len(matches) != 1:
@@ -2770,7 +2770,7 @@ class QuoteMuxCaptureJob:
         if (
             run.id != run_id
             or run.detail_json.get("due_capture_owner") != due_owner
-            or (planned_time is not None and run.planned_time != planned_time)
+            or run.planned_time != planned_time
             or not _has_scheduled_concept_quote_failure(run)
         ):
             return None
