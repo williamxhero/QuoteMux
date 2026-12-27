@@ -123,9 +123,11 @@ def read_fallback_summary(day_text: str = "") -> dict[str, object]:
                 "filled_field_count": 0,
                 "conflict_count": 0,
                 "unverified_merge_requests": 0,
+                "budget_skipped_request_count": 0,
             },
         )
         instance_entry["event_count"] = int(instance_entry["event_count"]) + 1
+        instance_entry["budget_skipped_request_count"] += int(detail_dict.get("budget_skipped_request_count", 0))
         # New batches carry exact counts. Old batches only logged a separate
         # error per failed call. Conflict notices repeat the batch size.
         if status in {"success", "error"} and "request_count" in detail_dict:
