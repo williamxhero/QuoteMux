@@ -2469,6 +2469,17 @@ class QuoteMuxStocks:
             lambda: self._source_list("stocks.reference.hk_connect_targets", handlers, ("tushare",), ("code", "direction", "effective_date")),
         )
 
+    def _capture_market_auctions(self, session: str, start_date: str, end_date: str) -> list[AuctionItem]:
+        """Fetch a scheduled range. Capture owns membership checks and the sole cache write."""
+        handlers = {
+            "get_auctions": lambda instance: lambda: _source_package_call(
+                instance.package_id, "get_auctions", "", session, "", start_date, end_date
+            ),
+        }
+        return self._source_list(
+            "stocks.quotes.auctions", handlers, ("akshare", "tushare"), ("code", "trade_date", "auction_time", "session")
+        )
+
     def get_auctions(self, code: str, session: str, trade_date: str, start_date: str, end_date: str) -> list[AuctionItem]:
         code = _strict_stock_code(code)
         store_identity = {"code": code, "session": session, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
