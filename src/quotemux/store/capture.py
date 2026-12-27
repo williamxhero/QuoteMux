@@ -2238,10 +2238,13 @@ def _catalog_snapshot_requests(policy: CapturePolicy, capability_id: str, now: d
 def _single_entity_snapshot_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
     start_date, end_date = _date_window(policy, now)
     if capability_id.startswith("stocks.profile."):
-        if capability_id == "stocks.profile.name_history":
-            return (CaptureRequest(capability_id, {"code": "", "start_date": "", "end_date": ""}),)
         trading_days = _recent_trading_days(1, now)
         codes = _active_stock_codes(trading_days[-1]) if trading_days != () else ()
+        if capability_id == "stocks.profile.name_history":
+            return tuple(
+                CaptureRequest(capability_id, {"code": code, "start_date": "", "end_date": ""})
+                for code in codes
+            )
         if capability_id == "stocks.profile.basic":
             return tuple(CaptureRequest(capability_id, {"code": code}) for code in codes)
         if capability_id == "stocks.profile.company":
