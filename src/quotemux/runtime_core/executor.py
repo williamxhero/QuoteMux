@@ -317,6 +317,7 @@ def _fetch_step_requests(contract_name: str, step: ProviderStep[T], requests: li
                 "error",
                 {
                     "request": list(request),
+                    "request_diagnostic": True,
                     "error": str(exc),
                     "profile_id": snapshot.profile_id,
                     "profile_version": snapshot.version,
@@ -362,15 +363,19 @@ def _run_consensus_race_internal(
         report = FallbackReport(contract_name=contract_name, profile_id=snapshot.profile_id, profile_version=snapshot.version, steps=())
         _record_capability_timeout_result(contract_name, budget, (), 0)
         return [item.model_copy(deep=True) for item in base_items], report
+    merge_counts: list[tuple[int, int, int]] = []
     if merge_strategy in {MERGE_STRATEGY_FIRST_SUCCESS, MERGE_STRATEGY_FRESHEST_WINS, MERGE_STRATEGY_RAW_PASSTHROUGH}:
         best_result = _select_best_result(results, merge_strategy)
         merged_items = [item.model_copy(deep=True) for item in base_items]
         conflict_count = 0
+        added = filled = 0
         if best_result is not None:
-            merged_items, _, _, conflict_count = _merge_model_lists(merged_items, list(best_result.items), key_fields)
-            adopted_step_ids = {best_result.step.step_id}
-        else:
-            adopted_step_ids = set()
+            merged_items, added, filled, conflict_count = _merge_model_lists(merged_items, list(best_result.items), key_fields)
+
+        merge_counts = [
+            (added, filled, conflict_count) if result is best_result else (0, 0, 0)
+            for result in results
+        ]
     elif merge_strategy == MERGE_STRATEGY_FIELD_CONSENSUS:
         consensus_items, conflict_count = _merge_consensus_items(results, key_fields, merge_strategy)
         merged_items, _, _, base_conflict_count = _merge_model_lists([item.model_copy(deep=True) for item in base_items], consensus_items, key_fields)
@@ -378,18 +383,19 @@ def _run_consensus_race_internal(
         adopted_step_ids = {result.step.step_id for result in results if result.fetched_row_count > 0}
     elif merge_strategy == MERGE_STRATEGY_APPEND_DEDUPE:
         merged_items = [item.model_copy(deep=True) for item in base_items]
-        conflict_count = 0
-        adopted_step_ids: set[str] = set()
         for result in results:
-            merged_items, _, _, current_conflict_count = _merge_model_lists(merged_items, list(result.items), key_fields)
-            conflict_count += current_conflict_count
-            if result.fetched_row_count > 0:
-                adopted_step_ids.add(result.step.step_id)
+            merged_items, added, filled, conflicts = _merge_model_lists(merged_items, result.items, key_fields)
+            merge_counts.append((added, filled, conflicts))
     else:
         return _run_fallback_chain_internal(contract_name, base_items, key_fields, request_builder, steps, source_order)
     reports: list[ProviderMergeStats] = []
-    for result in results:
-        adopted = result.step.step_id in adopted_step_ids
+    for index, result in enumerate(results):
+        # Consensus values can combine several sources without a single row owner.
+        if merge_counts:
+            added, filled, conflicts = merge_counts[index]
+        else:
+            adopted = result.step.step_id in adopted_step_ids
+            added, filled, conflicts = (result.fetched_row_count, 0, conflict_count) if adopted else (0, 0, 0)
         skipped = result.request_count == 0
         record_provider_event(
             contract_name,
@@ -399,7 +405,9 @@ def _run_consensus_race_internal(
                 "reason": "request_builder_empty" if skipped else "",
                 "request_count": result.request_count,
                 "fetched_row_count": result.fetched_row_count,
-                "provider_hit": adopted and result.fetched_row_count > 0,
+                "provider_hit": (added + filled) > 0,
+                "request_error_count": result.error_count,
+                **({"added_count": added, "filled_field_count": filled, "conflict_count": conflicts} if merge_counts else {}),
                 "merge_strategy": merge_strategy,
                 "elapsed_ms": result.elapsed_ms,
                 "profile_id": snapshot.profile_id,
@@ -417,9 +425,9 @@ def _run_consensus_race_internal(
                 handler=result.step.handler,
                 request_count=result.request_count,
                 fetched_row_count=result.fetched_row_count,
-                added_count=result.fetched_row_count if adopted else 0,
-                filled_field_count=0,
-                conflict_count=conflict_count if adopted else 0,
+                added_count=added,
+                filled_field_count=filled,
+                conflict_count=conflicts,
                 skipped_count=int(skipped),
                 error_count=result.error_count,
                 elapsed_ms=result.elapsed_ms,
@@ -512,6 +520,7 @@ def _run_fallback_chain_internal(
                     "error",
                     {
                         "request": list(request),
+                        "request_diagnostic": True,
                         "error": str(exc),
                         "profile_id": snapshot.profile_id,
                         "profile_version": snapshot.version,
@@ -534,9 +543,10 @@ def _run_fallback_chain_internal(
         record_provider_event(
             contract_name,
             step.name,
-            "success",
+            "success" if error_count < len(requests) else "error",
             {
                 "request_count": len(requests),
+                "request_error_count": error_count,
                 "fetched_row_count": fetched_row_count,
                 "added_count": added_count,
                 "filled_field_count": filled_field_count,
