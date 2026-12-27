@@ -2996,21 +2996,19 @@ class QuoteMuxCaptureJob:
                     "error_type": type(exc).__name__,
                 })
                 continue
-            if (
-                latest is not None
-                and _has_pending_request_checkpoint(latest)
-            ):
-                due_policies.append((policy, latest.planned_time))
-                continue
             try:
-                planned_time = _scheduled_time(policy, now)
-                if planned_time is None or not is_capture_due(policy, self._runs, now):
-                    continue
-                previous = self._runs.latest_for_planned_time(policy.capability_id, planned_time)
-                if previous is not None and previous.status == CAPTURE_FAILED:
+                if latest is not None and _has_pending_request_checkpoint(latest):
+                    planned_time = latest.planned_time
+                else:
+                    planned_time = _scheduled_time(policy, now)
+                    if planned_time is None or not is_capture_due(policy, self._runs, now):
+                        continue
+                # The cap applies across planned times. Exclude exhausted policies
+                # before dispatch so a previous run cannot become this pass's receipt.
+                count_failed = getattr(self._runs, "count_failed_for_retry_day", None)
+                if callable(count_failed):
                     retry_day = _policy_local_now(policy, now).date().isoformat()
-                    count_failed = getattr(self._runs, "count_failed_for_retry_day", None)
-                    if callable(count_failed) and count_failed(policy.capability_id, retry_day, planned_time) >= 2:
+                    if count_failed(policy.capability_id, retry_day, planned_time) >= 2:
                         continue
                 due_policies.append((policy, planned_time))
             except Exception as exc:
