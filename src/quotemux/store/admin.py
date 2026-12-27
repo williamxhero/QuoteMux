@@ -208,7 +208,7 @@ class QuoteMuxCaptureAdmin:
         """Attach MarketHub's verified dataset version to this exact catalog repair."""
         return self._job.finalize_catalog_repair_publication(run_id, publication)
 
-    def run_due_captures(self, *, due_owner: str | None = None) -> tuple[dict[str, object], ...]:
-        if due_owner is None:
-            return self._job.run_due_captures()
-        return self._job.run_due_captures(due_owner=due_owner)
+    def run_due_captures(
+        self, *, due_owner: str | None = None, max_duration_seconds: float = 900.0,
+    ) -> tuple[dict[str, object], ...]:
+        return self._job.run_due_captures(due_owner=due_owner, max_duration_seconds=max_duration_seconds)
