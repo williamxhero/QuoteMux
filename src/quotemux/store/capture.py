@@ -1087,7 +1087,18 @@ class CaptureRunRepository:
             """
             select count(*) as run_count
             from capability_capture_runs
-            where capability_id = %s and status = 'failed'
+            where capability_id = %s and status in ('failed', 'partial')
+              and not (
+                status = 'partial'
+                and detail_json -> 'partial_batches' -> 0 ->> 'checkpoint' = 'pending'
+                and case when detail_json ->> 'request_next_index' ~ '^[0-9]{1,9}$'
+                         and detail_json ->> 'request_total' ~ '^[0-9]{1,9}$'
+                    then (detail_json ->> 'request_next_index')::integer < (detail_json ->> 'request_total')::integer
+                    else false end
+                and case when jsonb_typeof(detail_json -> 'failed_batches') = 'array'
+                    then jsonb_array_length(detail_json -> 'failed_batches') = 0
+                    else detail_json -> 'failed_batches' is null end
+              )
               and (detail_json ->> 'retry_day' = %s or (planned_time = %s and detail_json ->> 'retry_day' is null))
             """,
             (get_capability_config_root(capability_id), retry_day, planned_time),
@@ -2664,12 +2675,31 @@ def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datet
             return not _has_scheduled_concept_quote_coverage(previous)
         except CaptureCheckpointError:
             return True
-    if previous is not None and previous.status == CAPTURE_FAILED:
+    if previous is not None and previous.status in {CAPTURE_FAILED, CAPTURE_PARTIAL} and not _has_pending_request_checkpoint(previous):
         retry_day = _policy_local_now(policy, now).date().isoformat()
         count_failed = getattr(runs, "count_failed_for_retry_day", None)
         if callable(count_failed) and count_failed(policy.capability_id, retry_day, planned_time) >= 2:
             return False
     return previous is None or previous.status in {CAPTURE_PARTIAL, CAPTURE_FAILED, CAPTURE_SKIPPED}
+
+
+def _has_pending_request_checkpoint(run: CaptureRun) -> bool:
+    detail = run.detail_json
+    partial_batches = detail.get("partial_batches")
+    return (
+        run.status == CAPTURE_PARTIAL
+        and detail.get("mode") == "scheduled"
+        and isinstance(detail.get("request_manifest_sha256"), str)
+        and type(detail.get("request_total")) is int
+        and type(detail.get("request_next_index")) is int
+        and 0 <= detail["request_next_index"] < detail["request_total"]
+        and isinstance(partial_batches, list)
+        and len(partial_batches) == 1
+        and isinstance(partial_batches[0], dict)
+        and partial_batches[0].get("checkpoint") == "pending"
+        and partial_batches[0].get("next_request_index") == detail["request_next_index"]
+        and not detail.get("failed_batches")
+    )
 
 
 CAPTURE_DUE_PRIORITY: dict[str, int] = {
@@ -2961,9 +2991,7 @@ class QuoteMuxCaptureJob:
                 continue
             if (
                 latest is not None
-                and latest.status == CAPTURE_PARTIAL
-                and latest.detail_json.get("mode") == "scheduled"
-                and isinstance(latest.detail_json.get("request_manifest_sha256"), str)
+                and _has_pending_request_checkpoint(latest)
             ):
                 due_policies.append((policy, latest.planned_time))
                 continue
