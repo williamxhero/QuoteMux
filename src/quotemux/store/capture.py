@@ -1088,17 +1088,23 @@ class CaptureRunRepository:
             select count(*) as run_count
             from capability_capture_runs
             where capability_id = %s and status in ('failed', 'partial')
-              and not (
+              -- Match _has_pending_request_checkpoint. Missing evidence counts as failure.
+              and (
                 status = 'partial'
-                and detail_json -> 'partial_batches' -> 0 ->> 'checkpoint' = 'pending'
-                and case when detail_json ->> 'request_next_index' ~ '^[0-9]{1,9}$'
-                         and detail_json ->> 'request_total' ~ '^[0-9]{1,9}$'
-                    then (detail_json ->> 'request_next_index')::integer < (detail_json ->> 'request_total')::integer
-                    else false end
-                and case when jsonb_typeof(detail_json -> 'failed_batches') = 'array'
-                    then jsonb_array_length(detail_json -> 'failed_batches') = 0
-                    else detail_json -> 'failed_batches' is null end
-              )
+                and detail_json ->> 'mode' = 'scheduled'
+                and jsonb_typeof(detail_json -> 'request_manifest_sha256') = 'string'
+                and jsonb_typeof(detail_json -> 'request_next_index') = 'number'
+                and jsonb_typeof(detail_json -> 'request_total') = 'number'
+                and detail_json ->> 'request_next_index' ~ '^[0-9]+$'
+                and detail_json ->> 'request_total' ~ '^[0-9]+$'
+                and (detail_json -> 'request_next_index') < (detail_json -> 'request_total')
+                and jsonb_typeof(detail_json -> 'partial_batches') = 'array'
+                and detail_json -> 'partial_batches' -> 1 is null
+                and detail_json #>> '{partial_batches,0,checkpoint}' = 'pending'
+                and jsonb_typeof(detail_json #> '{partial_batches,0,next_request_index}') = 'number'
+                and detail_json #>> '{partial_batches,0,next_request_index}' = detail_json ->> 'request_next_index'
+                and coalesce(detail_json -> 'failed_batches', '[]'::jsonb) = '[]'::jsonb
+              ) is not true
               and (detail_json ->> 'retry_day' = %s or (planned_time = %s and detail_json ->> 'retry_day' is null))
             """,
             (get_capability_config_root(capability_id), retry_day, planned_time),
@@ -2697,8 +2703,9 @@ def _has_pending_request_checkpoint(run: CaptureRun) -> bool:
         and len(partial_batches) == 1
         and isinstance(partial_batches[0], dict)
         and partial_batches[0].get("checkpoint") == "pending"
-        and partial_batches[0].get("next_request_index") == detail["request_next_index"]
-        and not detail.get("failed_batches")
+        and type(partial_batches[0].get("next_request_index")) is int
+        and partial_batches[0]["next_request_index"] == detail["request_next_index"]
+        and detail.get("failed_batches", []) == []
     )
 
 
