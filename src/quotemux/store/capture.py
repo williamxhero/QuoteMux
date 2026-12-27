@@ -44,7 +44,7 @@ from quotemux.infra.db.reference_reads import (
     load_trade_calendar_frame,
 )
 from quotemux.reports import ContractReport
-from quotemux.stock_scope import CONCEPT_VALUE_MARKET_SCOPE
+from quotemux.stock_scope import CONCEPT_VALUE_MARKET_SCOPE, scoped_stock_item_code
 from quotemux.requests.indexes import IndexMembersRequest, IndexQuotesRequest
 from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
@@ -1693,6 +1693,9 @@ def _scope_identities(capability_id: str, request_identity: dict[str, object]) -
         return ("",)
     if policy.request_scope_fields == ():
         return ("",)
+    if capability_id == "stocks.quotes.auctions" and request_identity.get("code") == "" and not request_identity.get("codes"):
+        # PostgreSQL retains empty fields in the market-wide scope key.
+        return (build_scope_identity(request_identity, policy.request_scope_fields),)
     scope_ids: list[str] = [""]
     for field in policy.request_scope_fields:
         next_scope_ids: list[str] = []
@@ -2304,6 +2307,16 @@ def _market_recent_trading_day_requests(policy: CapturePolicy, capability_id: st
 def _stock_trading_day_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
     start_date, end_date = _date_window(policy, now)
     recent_days = _recent_trading_days(policy.window_count, now)
+    if capability_id == "stocks.quotes.auctions":
+        # Tushare's auction endpoints are market-wide per trade date. Splitting
+        # them by stock multiplied one 30-day refresh into thousands of identical
+        # source requests and kept the scheduled capture lock for hours.
+        request_identity = {"code": "", "session": "", "trade_date": "", "start_date": start_date, "end_date": end_date}
+        if recent_days == ():
+            return (CaptureRequest(capability_id, request_identity),)
+        requests: list[CaptureRequest] = []
+        _append_missing_range_requests(requests, capability_id, request_identity, recent_days)
+        return tuple(requests)
     active_days = _recent_trading_days(1, now)
     codes = _active_stock_codes(active_days[-1]) if active_days != () else ()
     if codes == ():
@@ -2316,16 +2329,6 @@ def _stock_trading_day_requests(policy: CapturePolicy, capability_id: str, now: 
             CaptureRequest(capability_id, {**request_identity, "start_date": missing_start, "end_date": missing_end})
             for missing_start, missing_end in _date_missing_ranges(capability_id, request_identity, recent_days)
         )
-    if capability_id == "stocks.quotes.auctions":
-        # Tushare's auction endpoints are market-wide per trade date. Splitting
-        # them by stock multiplied one 30-day refresh into thousands of identical
-        # source requests and kept the scheduled capture lock for hours.
-        request_identity = {"code": "", "session": "", "trade_date": "", "start_date": start_date, "end_date": end_date}
-        if recent_days == ():
-            return (CaptureRequest(capability_id, request_identity),)
-        requests: list[CaptureRequest] = []
-        _append_missing_range_requests(requests, capability_id, request_identity, recent_days)
-        return tuple(requests)
     batch_requests = {
         "stocks.indicators.daily_basic": lambda batch: {"code": "", "codes": ",".join(batch), "trade_date": "", "start_date": start_date, "end_date": end_date},
         "stocks.indicators.daily_valuation": lambda batch: {"code": "", "codes": ",".join(batch), "trade_date": "", "start_date": start_date, "end_date": end_date},
@@ -3953,7 +3956,49 @@ class QuoteMuxCaptureJob:
         issue = f"股票 1m 覆盖不完整或未写入: incomplete_codes={len(unverified) + len(missing_summaries)} sample={sample_codes}"
         return _CaptureBatchResult(tuple(result.items), write_count, (issue,))
 
+    def _run_market_auction_range(self, request: CaptureRequest):
+        identity = request.request_identity
+        session = identity.get("session")
+        if session not in ("", "open") or identity.get("trade_date") != "":
+            raise ValueError("invalid market auction range")
+        start = date.fromisoformat(identity["start_date"])
+        end = date.fromisoformat(identity["end_date"])
+        if start > end:
+            raise ValueError("reversed market auction range")
+        rows = self._runtime.stocks._capture_market_auctions(session or "open", start.isoformat(), end.isoformat())
+        members: dict[date, set[str]] = {}
+        by_day: dict[date, list[object]] = {}
+        for row in rows:
+            try:
+                day = date.fromisoformat(row.trade_date)
+                code = scoped_stock_item_code(row)
+            except (TypeError, ValueError):
+                continue
+            if not start <= day <= end or row.session != (session or "open") or row.code != code:
+                continue
+            if day not in members:
+                members[day] = set(_active_stock_codes(day.isoformat()))
+                if not members[day]:
+                    raise RuntimeError(f"missing market auction roster for {day}")
+            if code in members[day]:
+                by_day.setdefault(day, []).append(row)
+        if not by_day:
+            raise RuntimeError("no eligible market auction rows")
+        # Generic quote coverage spans the first and last row. Keep gaps refillable.
+        items = []
+        coverage_count = 0
+        for day, daily_rows in sorted(by_day.items()):
+            daily_identity = {**identity, "start_date": day.isoformat(), "end_date": day.isoformat()}
+            result = store_result(request.capability_id, daily_identity, daily_rows, ContractReport(contract_name=request.capability_id))
+            if result.status != "write" or result.coverage_count <= 0 or result.row_count != len(daily_rows):
+                raise RuntimeError(f"incomplete market auction cache write for {day}")
+            items.extend(daily_rows)
+            coverage_count += result.coverage_count
+        return items, _CaptureRuntimeReport(request.capability_id, coverage_count)
+
     def _run_runtime_request(self, request: CaptureRequest):
+        if request.capability_id == "stocks.quotes.auctions" and request.request_identity.get("code") == "":
+            return self._run_market_auction_range(request)
         if request.capability_id == "indexes.catalog":
             return self._run_index_catalog_observation(request)
         if request.capability_id == "stocks.quotes.daily":
