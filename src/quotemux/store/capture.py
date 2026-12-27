@@ -225,6 +225,7 @@ class CaptureExecutionResult:
     snapshot_receipts: tuple[dict[str, object], ...] = ()
     deferred_batches: tuple[dict[str, object], ...] = ()
     completed_request_count: int | None = None
+    deferred_request_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -626,6 +627,21 @@ def _request_manifest(
 def _request_manifest_sha256(manifest: dict[str, object]) -> str:
     payload = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _prioritize_recent_requests(requests: Sequence[CaptureRequest]) -> tuple[CaptureRequest, ...]:
+    def request_date(request: CaptureRequest) -> str:
+        identity = request.request_identity
+        for key in ("trade_date", "end_date", "report_period", "announcement_date"):
+            value = identity.get(key)
+            if isinstance(value, (date, datetime)):
+                return value.isoformat()
+            if isinstance(value, str) and value:
+                return value
+        return ""
+
+    # Stable sorting keeps the provider's order within the same date.
+    return tuple(sorted(requests, key=request_date, reverse=True))
 
 
 def _requests_from_manifest(
@@ -1046,6 +1062,49 @@ class CaptureRunRepository:
         if _is_empty_dataframe(frame):
             return None
         return _run_from_row(frame.iloc[0].to_dict())
+
+    def latest_for_capability(self, capability_id: str) -> CaptureRun | None:
+        if not _ensure_capture_schema():
+            return None
+        frame = query_dataframe(
+            """
+            select id, capability_id, status, planned_time, started_at, finished_at,
+                   row_count, coverage_count, error_message, detail_json
+            from capability_capture_runs
+            where capability_id = %s
+            order by started_at desc, id desc
+            limit 1
+            """,
+            (get_capability_config_root(capability_id),),
+        )
+        return None if _is_empty_dataframe(frame) else _run_from_row(frame.iloc[0].to_dict())
+
+    def count_failed_for_retry_day(self, capability_id: str, retry_day: str, planned_time: datetime) -> int:
+        if not _ensure_capture_schema():
+            return 0
+        frame = query_dataframe(
+            """
+            select count(*) as run_count
+            from capability_capture_runs
+            where capability_id = %s and status in ('failed', 'partial')
+              and not (
+                status = 'partial'
+                and detail_json -> 'partial_batches' -> 0 ->> 'checkpoint' = 'pending'
+                and case when detail_json ->> 'request_next_index' ~ '^[0-9]{1,9}$'
+                         and detail_json ->> 'request_total' ~ '^[0-9]{1,9}$'
+                    then (detail_json ->> 'request_next_index')::integer < (detail_json ->> 'request_total')::integer
+                    else false end
+                and case when jsonb_typeof(detail_json -> 'failed_batches') = 'array'
+                    then jsonb_array_length(detail_json -> 'failed_batches') = 0
+                    else detail_json -> 'failed_batches' is null end
+              )
+              and (detail_json ->> 'retry_day' = %s or (planned_time = %s and detail_json ->> 'retry_day' is null))
+            """,
+            (get_capability_config_root(capability_id), retry_day, planned_time),
+        )
+        if _is_empty_dataframe(frame):
+            return 0
+        return int(frame.iloc[0].to_dict().get("run_count", 0) or 0)
 
     def latest_success_for_repair_fingerprint(self, capability_id: str, fingerprint: str) -> CaptureRun | None:
         if not _ensure_capture_schema():
@@ -2565,7 +2624,31 @@ def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datet
             return not _has_scheduled_concept_quote_coverage(previous)
         except CaptureCheckpointError:
             return True
+    if previous is not None and previous.status in {CAPTURE_FAILED, CAPTURE_PARTIAL} and not _has_pending_request_checkpoint(previous):
+        retry_day = _policy_local_now(policy, now).date().isoformat()
+        count_failed = getattr(runs, "count_failed_for_retry_day", None)
+        if callable(count_failed) and count_failed(policy.capability_id, retry_day, planned_time) >= 2:
+            return False
     return previous is None or previous.status in {CAPTURE_PARTIAL, CAPTURE_FAILED, CAPTURE_SKIPPED}
+
+
+def _has_pending_request_checkpoint(run: CaptureRun) -> bool:
+    detail = run.detail_json
+    partial_batches = detail.get("partial_batches")
+    return (
+        run.status == CAPTURE_PARTIAL
+        and detail.get("mode") == "scheduled"
+        and isinstance(detail.get("request_manifest_sha256"), str)
+        and type(detail.get("request_total")) is int
+        and type(detail.get("request_next_index")) is int
+        and 0 <= detail["request_next_index"] < detail["request_total"]
+        and isinstance(partial_batches, list)
+        and len(partial_batches) == 1
+        and isinstance(partial_batches[0], dict)
+        and partial_batches[0].get("checkpoint") == "pending"
+        and partial_batches[0].get("next_request_index") == detail["request_next_index"]
+        and not detail.get("failed_batches")
+    )
 
 
 CAPTURE_DUE_PRIORITY: dict[str, int] = {
@@ -2829,39 +2912,106 @@ class QuoteMuxCaptureJob:
             "resolved_trade_dates": resolved_trade_dates,
         }
 
-    def run_due_captures(self, *, due_owner: str | None = None) -> tuple[dict[str, object], ...]:
+    def run_due_captures(
+        self, *, due_owner: str | None = None, max_duration_seconds: float = 900.0,
+    ) -> tuple[dict[str, object], ...]:
         if due_owner is not None:
             _validate_due_capture_owner(due_owner)
+        if max_duration_seconds <= 0:
+            raise ValueError("due capture duration must be positive")
+        deadline = time_module.monotonic() + max_duration_seconds
         now = self._now_provider()
         runs: list[dict[str, object]] = []
         due_policies: list[tuple[CapturePolicy, datetime]] = []
         for policy in self._policies.list():
-            planned_time = _scheduled_time(policy, now)
-            if planned_time is None or not is_capture_due(policy, self._runs, now):
+            if not policy.enabled:
                 continue
-            due_policies.append((policy, planned_time))
+            latest_for_capability = getattr(self._runs, "latest_for_capability", None)
+            try:
+                latest = latest_for_capability(policy.capability_id) if callable(latest_for_capability) else None
+            except Exception as exc:
+                runs.append({
+                    "capability_id": policy.capability_id,
+                    "planned_time": "",
+                    "status": CAPTURE_FAILED,
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                })
+                continue
+            if (
+                latest is not None
+                and _has_pending_request_checkpoint(latest)
+            ):
+                due_policies.append((policy, latest.planned_time))
+                continue
+            try:
+                planned_time = _scheduled_time(policy, now)
+                if planned_time is None or not is_capture_due(policy, self._runs, now):
+                    continue
+                previous = self._runs.latest_for_planned_time(policy.capability_id, planned_time)
+                if previous is not None and previous.status == CAPTURE_FAILED:
+                    retry_day = _policy_local_now(policy, now).date().isoformat()
+                    count_failed = getattr(self._runs, "count_failed_for_retry_day", None)
+                    if callable(count_failed) and count_failed(policy.capability_id, retry_day, planned_time) >= 2:
+                        continue
+                due_policies.append((policy, planned_time))
+            except Exception as exc:
+                runs.append({
+                    "capability_id": policy.capability_id,
+                    "planned_time": "",
+                    "status": CAPTURE_FAILED,
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                })
         for policy, planned_time in sorted(due_policies, key=lambda item: _due_policy_sort_key(item[0])):
+            if time_module.monotonic() >= deadline:
+                runs.append({
+                    "capability_id": policy.capability_id,
+                    "planned_time": planned_time.isoformat(),
+                    "status": CAPTURE_PARTIAL,
+                    "reason": "due_pass_budget_exhausted",
+                })
+                continue
             try:
                 if due_owner is not None and policy.capability_id == "concepts.quotes.daily":
-                    runs.append(self.run_capture(policy.capability_id, planned_time, due_owner=due_owner))
+                    runs.append(self.run_capture(policy.capability_id, planned_time, due_owner=due_owner, deadline_monotonic=deadline, automatic_retry=True))
                 else:
-                    runs.append(self.run_capture(policy.capability_id, planned_time))
+                    runs.append(self.run_capture(policy.capability_id, planned_time, deadline_monotonic=deadline, automatic_retry=True))
             except BaseException as exc:
                 runs.append({"capability_id": policy.capability_id, "status": "failed", "error": str(exc), "error_type": type(exc).__name__})
         return tuple(runs)
 
     def run_capture(
         self, capability_id: str, planned_time: datetime | None = None, *, due_owner: str | None = None,
+        deadline_monotonic: float | None = None, automatic_retry: bool = False,
     ) -> dict[str, object]:
         root_capability_id = get_capability_config_root(capability_id)
+        policy = self._get_policy(root_capability_id)
         detail = {"mode": "scheduled"}
         if due_owner is not None:
             _validate_due_capture_owner(due_owner)
             if root_capability_id != "concepts.quotes.daily" or planned_time is None:
                 raise ValueError("capture owner is only supported for scheduled concept daily quotes")
             detail["due_capture_owner"] = due_owner
-        policy = self._get_policy(root_capability_id)
         actual_planned_time = planned_time or self._now_provider().replace(tzinfo=None)
+        retry_day = _policy_local_now(policy, self._now_provider()).date().isoformat()
+        if automatic_retry:
+            detail["automatic_retry"] = True
+            detail["retry_day"] = retry_day
+        if automatic_retry:
+            count_failed = getattr(self._runs, "count_failed_for_retry_day", None)
+            if callable(count_failed) and count_failed(root_capability_id, retry_day, actual_planned_time) >= 2:
+                latest_for_capability = getattr(self._runs, "latest_for_capability", None)
+                previous = latest_for_capability(root_capability_id) if callable(latest_for_capability) else None
+                if previous is not None and previous.status == CAPTURE_FAILED:
+                    return self._run_to_dict(previous)
+                return {
+                    "capability_id": root_capability_id,
+                    "status": CAPTURE_FAILED,
+                    "planned_time": actual_planned_time.isoformat(),
+                    "error_message": "该 capability 今日自动重试次数已用完",
+                    "detail_json": {**detail, "reason": "daily_retry_limit_reached"},
+                }
         skipped = self._precheck_skip(policy, actual_planned_time)
         if skipped is not None:
             return self._run_to_dict(skipped)
@@ -2870,7 +3020,7 @@ class QuoteMuxCaptureJob:
             run = self._create_finished_run(policy, actual_planned_time, CAPTURE_SKIPPED, 0, 0, "", {"reason": "advisory_lock_busy"})
             return self._run_to_dict(run)
         try:
-            if root_capability_id == "concepts.members":
+            if root_capability_id == "concepts.members" and deadline_monotonic is None:
                 previous = self._runs.latest_for_planned_time(root_capability_id, actual_planned_time)
                 if (
                     previous is not None
@@ -2881,12 +3031,10 @@ class QuoteMuxCaptureJob:
         except Exception:
             lock.release()
             raise
-        return self._run_capture_requests(policy, None, detail, actual_planned_time, lock)
+        return self._run_capture_requests(policy, None, detail, actual_planned_time, lock, deadline_monotonic=deadline_monotonic)
 
     def resume_capture_checkpoint(self, capability_id: str, source_run_id: int) -> dict[str, object]:
         root_capability_id = get_capability_config_root(capability_id)
-        if root_capability_id != "concepts.members":
-            raise CaptureCheckpointError("checkpoint resume is only supported for concepts.members")
         lock = self._locks.create(root_capability_id)
         if not lock.acquire():
             raise CaptureCheckpointError("capture checkpoint capability lock is busy")
@@ -2895,6 +3043,8 @@ class QuoteMuxCaptureJob:
             source_run = self._runs.get_by_id(source_run_id)
             if source_run is None or source_run.capability_id != root_capability_id:
                 raise CaptureCheckpointError("source run does not exist for this capability")
+            if source_run.detail_json.get("request_manifest_sha256") is None:
+                raise CaptureCheckpointError("source run has no immutable request manifest")
             if source_run.status != CAPTURE_PARTIAL or source_run.detail_json.get("mode") != "scheduled":
                 raise CaptureCheckpointError("source run is not a scheduled partial checkpoint")
             latest = self._runs.latest_for_planned_time(root_capability_id, source_run.planned_time)
@@ -3085,6 +3235,7 @@ class QuoteMuxCaptureJob:
         run_detail: dict[str, object],
         planned_time: datetime | None = None,
         acquired_lock: object | None = None,
+        *, deadline_monotonic: float | None = None,
     ) -> dict[str, object]:
         actual_planned_time = planned_time or self._now_provider().replace(tzinfo=None)
         scheduled_official_calendar = (
@@ -3113,11 +3264,17 @@ class QuoteMuxCaptureJob:
                         # Keep the original receipt intact and run a fresh scoped window.
                         pass
             planning_time = actual_planned_time if scheduled_official_calendar else self._now_provider()
-            all_requests = build_capture_requests(policy, _policy_local_now(policy, planning_time)) if requests is None else tuple(requests)
+            all_requests: tuple[CaptureRequest, ...]
+            if requests is not None:
+                all_requests = tuple(requests)
+            else:
+                all_requests = ()
+            plan: CaptureRequestPlan | None = None
             if scheduled_official_calendar or (
-                policy.capability_id == "concepts.members"
-                and run_detail.get("mode") == "scheduled"
+                run_detail.get("mode") == "scheduled"
                 and run_detail.get("checkpoint_window") is not True
+                and requests is None
+                and (deadline_monotonic is not None or policy.capability_id == "concepts.members")
             ):
                 plan = self._request_plans.get(policy.capability_id, actual_planned_time)
                 if scheduled_official_calendar:
@@ -3129,10 +3286,16 @@ class QuoteMuxCaptureJob:
                         ):
                             raise CaptureCheckpointError("previous calendar capture has no immutable official request manifest")
                 if plan is None:
+                    all_requests = build_capture_requests(policy, _policy_local_now(policy, planning_time)) if requests is None else tuple(requests)
+                    all_requests = _prioritize_recent_requests(all_requests)
                     manifest = _request_manifest(
                         policy.capability_id,
                         actual_planned_time,
-                        policy.batch_size,
+                        (
+                            MAX_INTRADAY_CAPTURE_REQUESTS_PER_RUN
+                            if policy.capability_id == "stocks.quotes.intraday"
+                            else policy.batch_size
+                        ),
                         all_requests,
                     )
                     plan = self._request_plans.create_if_absent(
@@ -3149,6 +3312,10 @@ class QuoteMuxCaptureJob:
                     plan.manifest,
                     plan.manifest_sha256,
                 )
+                if not scheduled_official_calendar:
+                    previous = self._runs.latest_for_planned_time(policy.capability_id, actual_planned_time)
+                    if previous is not None and previous.status == CAPTURE_SUCCESS and plan is not None and previous.detail_json.get("request_manifest_sha256") != plan.manifest_sha256:
+                        raise CaptureCheckpointError("capture success does not match its request plan")
                 if scheduled_official_calendar:
                     years = calendar_year_requests(tuple(request.request_identity for request in all_requests))
                     year = _policy_local_now(policy, actual_planned_time).astimezone(ZoneInfo("Asia/Shanghai")).year
@@ -3175,13 +3342,16 @@ class QuoteMuxCaptureJob:
                 if checkpoint.get("request_next_index", 0) - checkpoint.get("request_start_index", 0) != len(actual_requests):
                     raise CaptureCheckpointError("explicit checkpoint window length does not match its indexes")
             else:
+                if requests is None and plan is None:
+                    all_requests = build_capture_requests(policy, _policy_local_now(policy, planning_time))
                 actual_requests, checkpoint = self._request_checkpoint_window(
                     policy,
                     actual_planned_time,
                     all_requests,
                     request_limit=(
                         int(plan.manifest["request_limit"])
-                        if policy.capability_id == "concepts.members" and run_detail.get("mode") == "scheduled"
+                        if plan is not None and run_detail.get("mode") == "scheduled" and requests is None
+                        and policy.capability_id not in {"markets.calendar.trading", "concepts.members"}
                         else None
                     ),
                 )
@@ -3204,11 +3374,30 @@ class QuoteMuxCaptureJob:
                     },
                 )
 
-            if scheduled_concept_quotes:
-                result = self._execute_requests(policy, actual_requests, persist_progress, scheduled_concept_quotes=True)
+            if deadline_monotonic is None:
+                result = self._execute_requests(
+                    policy, actual_requests, persist_progress,
+                    scheduled_concept_quotes=scheduled_concept_quotes,
+                ) if scheduled_concept_quotes else self._execute_requests(policy, actual_requests, persist_progress)
+            elif scheduled_concept_quotes:
+                result = self._execute_requests(
+                    policy, actual_requests, persist_progress, scheduled_concept_quotes=True,
+                    deadline_monotonic=deadline_monotonic,
+                    request_start_index=int(checkpoint.get("request_start_index", 0)),
+                )
             else:
-                result = self._execute_requests(policy, actual_requests, persist_progress)
-            if checkpoint.get("request_next_index", 0) < checkpoint.get("request_total", 0) and result.failed_batches == ():
+                result = self._execute_requests(
+                    policy, actual_requests, persist_progress,
+                    deadline_monotonic=deadline_monotonic,
+                    request_start_index=int(checkpoint.get("request_start_index", 0)),
+                )
+            if result.deferred_request_index is not None:
+                checkpoint = {**checkpoint, "request_next_index": result.deferred_request_index}
+                starting_detail = {**starting_detail, **checkpoint}
+            if (
+                checkpoint.get("request_next_index", 0) < checkpoint.get("request_total", 0)
+                and not result.failed_batches
+            ):
                 next_index = int(checkpoint["request_next_index"])
                 result = CaptureExecutionResult(
                     result.row_count,
@@ -3217,6 +3406,8 @@ class QuoteMuxCaptureJob:
                     result.failed_batches,
                     result.publication,
                     result.snapshot_receipts,
+                    completed_request_count=result.completed_request_count,
+                    deferred_request_index=result.deferred_request_index,
                 )
             if run_detail.get("mode") == "repair":
                 result = self._require_repair_write_result(result, actual_requests)
@@ -3230,7 +3421,7 @@ class QuoteMuxCaptureJob:
                 "phase": "后处理",
                 **run_detail,
                 **checkpoint,
-                "completed_request_count": len(actual_requests),
+                "completed_request_count": result.completed_request_count if result.completed_request_count is not None else len(actual_requests),
                 "partial_batches": list(result.partial_batches),
                 "failed_batches": list(result.failed_batches),
             }
@@ -3268,6 +3459,7 @@ class QuoteMuxCaptureJob:
                 return self._run_to_dict(self._runs.finish_running(
                     run, CAPTURE_FAILED, 0, 0, error_message, {**run_detail, **detail_json},
                 ))
+            detail_json = {**run_detail, **detail_json}
             self._runs.finish(run.id, CAPTURE_FAILED, 0, 0, error_message, detail_json)
             return self._run_to_dict(self._merge_finished_run(run, CAPTURE_FAILED, 0, 0, error_message, detail_json))
         finally:
@@ -3288,7 +3480,7 @@ class QuoteMuxCaptureJob:
     ) -> tuple[tuple[CaptureRequest, ...], dict[str, int]]:
         """Bound long captures; minute gaps are rebuilt from facts on each retry."""
         all_requests = tuple(requests)
-        if policy.capability_id == "stocks.quotes.intraday":
+        if policy.capability_id == "stocks.quotes.intraday" and request_limit is None:
             selected = all_requests[:MAX_INTRADAY_CAPTURE_REQUESTS_PER_RUN]
             return selected, {
                 "request_total": len(all_requests),
@@ -3296,7 +3488,9 @@ class QuoteMuxCaptureJob:
                 "request_next_index": len(selected),
                 "request_limit": MAX_INTRADAY_CAPTURE_REQUESTS_PER_RUN,
             }
-        if policy.capability_id != "concepts.members":
+        if policy.capability_id == "markets.calendar.trading" or (
+            policy.capability_id != "concepts.members" and request_limit is None
+        ):
             return all_requests, {"request_total": len(all_requests), "request_start_index": 0, "request_next_index": len(all_requests)}
         previous = self._runs.latest_for_planned_time(policy.capability_id, planned_time)
         previous_detail = previous.detail_json if previous is not None and previous.status == CAPTURE_PARTIAL else {}
@@ -3348,6 +3542,8 @@ class QuoteMuxCaptureJob:
         requests: Sequence[CaptureRequest],
         on_progress: Callable[[int, int, int, int, int], None] | None = None,
         *, scheduled_concept_quotes: bool = False,
+        deadline_monotonic: float | None = None,
+        request_start_index: int = 0,
     ) -> CaptureExecutionResult:
         if policy.capability_id == "markets.calendar.trading" and (
             not requests or any(CALENDAR_AUTHORITY_KEY in request.request_identity for request in requests)
@@ -3359,10 +3555,14 @@ class QuoteMuxCaptureJob:
         failed_batches: list[dict[str, object]] = []
         publication: dict[str, object] | None = None
         snapshot_receipts: list[dict[str, object]] = []
+        deferred_request_index: int | None = None
         if scheduled_concept_quotes and not requests:
             partial_batches.append({"request_identity": {}, "error": "概念日线定时任务没有已知沪深交易日"})
         seen_concept_days = set()
         for completed, request in enumerate(requests, start=1):
+            if deadline_monotonic is not None and time_module.monotonic() >= deadline_monotonic:
+                deferred_request_index = request_start_index + completed - 1
+                break
             try:
                 if scheduled_concept_quotes:
                     day = _scheduled_concept_quote_day(request.request_identity)
@@ -3427,7 +3627,12 @@ class QuoteMuxCaptureJob:
             failed_batches.append({"request_identity": {}, "error": f"{policy.capability_id} 本轮未获取到任何数据"})
         if policy.capability_id in {"concepts.quotes.daily", "boards.quotes.daily"} and row_count > 0 and coverage_count == 0:
             failed_batches.append({"request_identity": {}, "error": f"{policy.capability_id} 本轮未写入事实表"})
-        return CaptureExecutionResult(row_count, coverage_count, tuple(partial_batches), tuple(failed_batches), publication, tuple(snapshot_receipts))
+        completed_count = completed - 1 if deferred_request_index is not None else len(requests)
+        return CaptureExecutionResult(
+            row_count, coverage_count, tuple(partial_batches), tuple(failed_batches), publication,
+            tuple(snapshot_receipts), completed_request_count=completed_count,
+            deferred_request_index=deferred_request_index,
+        )
 
     def _execute_official_calendar_requests(
         self,
