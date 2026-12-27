@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
+from math import isfinite
 
 import pandas as pd
 
@@ -120,13 +121,25 @@ def get_local_stock_hl_signal(code: str, trade_date: str, start_date: str, end_d
     if frame.empty:
         return []
     items: list[HLSignalItem] = []
-    for _, row in frame.iterrows():
-        high_time = str(row["h_time"]) if pd.notna(row["h_time"]) else ""
-        low_time = str(row["l_time"]) if pd.notna(row["l_time"]) else ""
-        if high_time and low_time and high_time < low_time:
+    for row in frame.to_dict("records"):
+        if row.get("is_suspended") is not False:
+            continue
+        try:
+            if not all(isfinite(row[k]) and row[k] > 0 for k in ("volume", "amount")):
+                continue
+            day = format_date_value(row["trade_date"])
+            high_time, low_time = str(row["h_time"]), str(row["l_time"])
+            high, low = (datetime.fromisoformat(t) for t in (high_time, low_time))
+            if high.date().isoformat() != day or low.date().isoformat() != day:
+                continue
+            if min(len(high_time), len(low_time)) < 19 or high.tzinfo != low.tzinfo:
+                continue
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+        if high < low:
             first_extreme = "high"
             signal = "high_first"
-        elif high_time and low_time and low_time < high_time:
+        elif low < high:
             first_extreme = "low"
             signal = "low_first"
         else:
@@ -135,7 +148,7 @@ def get_local_stock_hl_signal(code: str, trade_date: str, start_date: str, end_d
         items.append(
             HLSignalItem(
                 code=actual_code,
-                trade_date=format_date_value(row["trade_date"]),
+                trade_date=day,
                 first_extreme=first_extreme,
                 high_time=high_time,
                 low_time=low_time,

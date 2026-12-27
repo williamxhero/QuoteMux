@@ -158,10 +158,12 @@ def load_stock_hl_frame(code: str, trade_date: str, start_date: str, end_date: s
         select
             code,
             trade_date::text as trade_date,
+            volume, amount, is_suspended,
             h_time::text as h_time,
             l_time::text as l_time
-        from fact.stock_daily_1d
+        from fact.stock_daily_1d d
         where {' and '.join(where_clauses)}
+          and {stock_market_condition('d')}
         order by trade_date
     """
     return query_dataframe(query, tuple(params))
