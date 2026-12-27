@@ -663,6 +663,8 @@ def _requests_from_manifest(
     rows = manifest.get("requests")
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise CaptureCheckpointError("request manifest has invalid requests")
+    if capability_id == "stocks.profile.name_history" and not rows:
+        raise CaptureCheckpointError("更名历史请求清单为空")
     request_limit = manifest.get("request_limit")
     if not isinstance(request_limit, int) or isinstance(request_limit, bool) or request_limit < 1:
         raise CaptureCheckpointError("request manifest has invalid request_limit")
@@ -672,6 +674,8 @@ def _requests_from_manifest(
         request_identity = row.get("request_identity")
         if row.get("capability_id") != get_capability_config_root(capability_id) or not isinstance(request_identity, dict):
             raise CaptureCheckpointError("request manifest request identity mismatch")
+        if capability_id == "stocks.profile.name_history" and not stock_in_scope(request_identity.get("code")):
+            raise CaptureCheckpointError("更名历史旧清单缺少有效沪深股票代码，请使用新计划")
         identity_key = json.dumps(request_identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if identity_key in seen_identities:
             raise CaptureCheckpointError("request manifest contains duplicate request identities")
@@ -2238,10 +2242,13 @@ def _catalog_snapshot_requests(policy: CapturePolicy, capability_id: str, now: d
 def _single_entity_snapshot_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
     start_date, end_date = _date_window(policy, now)
     if capability_id.startswith("stocks.profile."):
-        if capability_id == "stocks.profile.name_history":
-            return (CaptureRequest(capability_id, {"code": "", "start_date": "", "end_date": ""}),)
         trading_days = _recent_trading_days(1, now)
         codes = _active_stock_codes(trading_days[-1]) if trading_days != () else ()
+        if capability_id == "stocks.profile.name_history":
+            return tuple(
+                CaptureRequest(capability_id, {"code": code, "start_date": "", "end_date": ""})
+                for code in codes
+            )
         if capability_id == "stocks.profile.basic":
             return tuple(CaptureRequest(capability_id, {"code": code}) for code in codes)
         if capability_id == "stocks.profile.company":
@@ -2603,7 +2610,10 @@ def build_capture_requests(policy: CapturePolicy, now: datetime) -> tuple[Captur
     if policy.scope_profile == PROFILE_CATALOG_SNAPSHOT:
         return _catalog_snapshot_requests(policy, policy.capability_id, now)
     if policy.scope_profile == PROFILE_SINGLE_ENTITY_SNAPSHOT:
-        return _single_entity_snapshot_requests(policy, policy.capability_id, now)
+        requests = _single_entity_snapshot_requests(policy, policy.capability_id, now)
+        if policy.capability_id == "stocks.profile.name_history" and not requests:
+            raise CaptureCheckpointError("更名历史缺少交易日或有效沪深股票名单")
+        return requests
     if policy.scope_profile == PROFILE_MARKET_RECENT_TRADING_DAYS:
         return _market_recent_trading_day_requests(policy, policy.capability_id, now)
     if policy.scope_profile == PROFILE_ACTIVE_STOCKS_RECENT_REPORT_PERIODS:
