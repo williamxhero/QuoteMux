@@ -96,6 +96,7 @@ class ProviderFetchResult(Generic[T]):
     request_count: int
     error_count: int
     elapsed_ms: float
+    budget_skipped_request_count: int = 0
 
     @property
     def fetched_row_count(self) -> int:
@@ -288,12 +289,24 @@ def _merge_consensus_items(results: Sequence[ProviderFetchResult[T]], key_fields
     return merged_items, conflict_count
 
 
-def _fetch_step_requests(contract_name: str, step: ProviderStep[T], requests: list[tuple[object, ...]], snapshot, budget: CapabilityTimeoutBudget) -> ProviderFetchResult[T]:
+def _fetch_step_requests(contract_name: str, step: ProviderStep[T], requests: list[tuple[object, ...]], snapshot, budget: CapabilityTimeoutBudget, *, remaining_sources: int = 0) -> ProviderFetchResult[T]:
     fetched_items: list[T] = []
     error_count = 0
     elapsed_ms = 0.0
     source_instance = next((item for item in snapshot.source_instances if item.instance_id == step.step_id), None)
+    # Hold back a share of the original deadline for each later source.
+    # Recompute on entry to each source so unused time rolls forward.
+    reserve = 0.0
+    if remaining_sources > 1:
+        remaining = max(0.0, budget.remaining_seconds())
+        reserve = remaining - remaining / remaining_sources
+    attempted = 0
     for request in requests:
+        remaining = budget.remaining_seconds() - reserve
+        # Subtracting the reserve can leave a sub-nanosecond residue.
+        if remaining_sources and remaining < 1e-9:
+            break
+        attempted += 1
         started_at = time.perf_counter()
         try:
             request_items = run_provider_request(
@@ -303,7 +316,7 @@ def _fetch_step_requests(contract_name: str, step: ProviderStep[T], requests: li
                 step.handler,
                 source_instance,
                 lambda request=request: step.fetcher(*request),
-                budget.remaining_seconds(),
+                remaining,
             )
             fetched_items.extend(request_items)
         except StrictReadViolation:
@@ -328,7 +341,11 @@ def _fetch_step_requests(contract_name: str, step: ProviderStep[T], requests: li
             )
             continue
         elapsed_ms += (time.perf_counter() - started_at) * 1000
-    return ProviderFetchResult(step=step, items=tuple(fetched_items), request_count=len(requests), error_count=error_count, elapsed_ms=round(elapsed_ms, 3))
+    return ProviderFetchResult(
+        step=step, items=tuple(fetched_items), request_count=attempted,
+        error_count=error_count, elapsed_ms=round(elapsed_ms, 3),
+        budget_skipped_request_count=len(requests) - attempted,
+    )
 
 
 def _run_consensus_race_internal(
@@ -346,12 +363,20 @@ def _run_consensus_race_internal(
     results: list[ProviderFetchResult[T]] = []
     merge_strategy = normalize_merge_strategy(merge_strategy)
     merged_probe_items = [item.model_copy(deep=True) for item in base_items]
-    for step in ordered_steps:
+    for index, step in enumerate(ordered_steps):
         requests = request_builder(merged_probe_items)
         if requests == []:
             results.append(ProviderFetchResult(step=step, items=(), request_count=0, error_count=0, elapsed_ms=0.0))
             break
-        result = _fetch_step_requests(contract_name, step, requests, snapshot, budget)
+        share_deadline = (
+            contract_name == "stocks.quotes.daily"
+            and merge_strategy == MERGE_STRATEGY_APPEND_DEDUPE
+            and len(requests) > 1
+        )
+        result = _fetch_step_requests(
+            contract_name, step, requests, snapshot, budget,
+            remaining_sources=len(ordered_steps) - index if share_deadline else 0,
+        )
         results.append(result)
         if merge_strategy in {MERGE_STRATEGY_FIRST_SUCCESS, MERGE_STRATEGY_RAW_PASSTHROUGH} and result.fetched_row_count > 0:
             break
@@ -402,7 +427,8 @@ def _run_consensus_race_internal(
             result.step.name,
             "skipped" if skipped else ("success" if result.error_count < result.request_count else "error"),
             {
-                "reason": "request_builder_empty" if skipped else "",
+                "reason": "source_budget_exhausted" if result.budget_skipped_request_count else ("request_builder_empty" if skipped else ""),
+                "budget_skipped_request_count": result.budget_skipped_request_count,
                 "request_count": result.request_count,
                 "fetched_row_count": result.fetched_row_count,
                 "provider_hit": (added + filled) > 0,
