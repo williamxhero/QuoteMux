@@ -78,6 +78,9 @@ def read_fallback_summary(day_text: str = "") -> dict[str, object]:
     source_instance_counts: dict[str, dict[str, object]] = {}
     contract_counts: dict[str, dict[str, int]] = {}
     store_counts = {"hit": 0, "miss": 0, "write": 0}
+    legacy_requests: dict[str, int] = defaultdict(int)
+    legacy_failures: dict[str, int] = defaultdict(int)
+    legacy_failed_batches: dict[str, int] = defaultdict(int)
     for raw_line in path.read_text(encoding="utf-8").splitlines():
         if raw_line == "":
             continue
@@ -116,14 +119,31 @@ def read_fallback_summary(day_text: str = "") -> dict[str, object]:
                 "success_count": 0,
                 "error_count": 0,
                 "elapsed_ms": 0.0,
+                "added_count": 0,
+                "filled_field_count": 0,
+                "conflict_count": 0,
+                "unverified_merge_requests": 0,
             },
         )
         instance_entry["event_count"] = int(instance_entry["event_count"]) + 1
-        instance_entry["request_count"] = int(instance_entry["request_count"]) + int(detail_dict.get("request_count", 0))
-        if status == "success":
-            instance_entry["success_count"] = int(instance_entry["success_count"]) + int(detail_dict.get("request_count", 0))
-        if status == "error":
-            instance_entry["error_count"] = int(instance_entry["error_count"]) + 1
+        # New batches carry exact counts. Old batches only logged a separate
+        # error per failed call. Conflict notices repeat the batch size.
+        if status in {"success", "error"} and "request_count" in detail_dict:
+            requests = int(detail_dict["request_count"])
+            instance_entry["request_count"] += requests
+            if "request_error_count" in detail_dict:
+                instance_entry["error_count"] += int(detail_dict["request_error_count"])
+            else:
+                legacy_requests[instance_key] += requests
+                if status == "error":
+                    legacy_failed_batches[instance_key] += requests
+            if "added_count" in detail_dict and "filled_field_count" in detail_dict:
+                for field in ("added_count", "filled_field_count", "conflict_count"):
+                    instance_entry[field] += int(detail_dict.get(field, 0))
+            else:
+                instance_entry["unverified_merge_requests"] += requests
+        elif status == "error" and not detail_dict.get("request_diagnostic"):
+            legacy_failures[instance_key] += 1
         instance_entry["elapsed_ms"] = round(float(instance_entry["elapsed_ms"]) + float(detail_dict.get("elapsed_ms", 0.0)), 3)
         contract_entry = contract_counts.setdefault(contract_name, defaultdict(int))
         contract_entry["event_count"] += 1
@@ -137,6 +157,12 @@ def read_fallback_summary(day_text: str = "") -> dict[str, object]:
         if status == "store_write":
             store_counts["write"] += 1
 
+    for key, entry in source_instance_counts.items():
+        # A fully failed legacy batch can survive without all its diagnostic lines.
+        failures = max(legacy_failures[key], legacy_failed_batches[key])
+        entry["unmatched_error_count"] = max(0, failures - legacy_requests[key])
+        entry["error_count"] += min(failures, legacy_requests[key])
+        entry["success_count"] = max(0, int(entry["request_count"]) - int(entry["error_count"]))
     summary["event_count"] = int(sum(status_counts.values()))
     summary["status_counts"] = dict(status_counts)
     summary["provider_counts"] = {
