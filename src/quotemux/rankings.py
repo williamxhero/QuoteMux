@@ -5,6 +5,7 @@ from datetime import date, timedelta
 from functools import partial
 
 from platform_models import RankingBrokerPickItem, RankingResearchReportItem
+from quotemux.capabilities.inventory import package_orders
 from pydantic import BaseModel
 from quotemux.reports import ContractReport
 from quotemux.research_rankings import (
@@ -77,8 +78,9 @@ class QuoteMuxRankings:
                 handlers[name] = lambda instance, handler=name: partial(
                     _fetch_sample, instance.package_id, handler, capability_id, identity, model_type,
                 )
+        declared, _ = package_orders(tuple(registry.list_packages())).get(capability_id, ((), ()))
         steps = SourceInstanceExecutor(self._settings).build_steps(
-            capability_id, handlers, self._settings.enabled_sources,
+            capability_id, handlers, declared or self._settings.enabled_sources,
         )
         steps = tuple(
             step for step in steps

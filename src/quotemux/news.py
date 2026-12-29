@@ -6,6 +6,7 @@ import pandas as pd
 import psycopg
 
 from platform_models import NewsEventItem, NewsEventQueryResult, NewsEventSourceItem
+from quotemux.capabilities.inventory import package_orders
 from quotemux.infra.common import format_date_value
 from quotemux.infra.db.news_reads import load_news_event_frame, load_news_event_source_frame
 from quotemux.news_scope import (
@@ -246,8 +247,9 @@ class QuoteMuxNews:
             handlers[name] = lambda instance, handler=name: partial(
                 _fetch_provider_page, instance.package_id, handler, identity,
             )
+        declared, _ = package_orders(tuple(registry.list_packages())).get(NEWS_CAPABILITY, ((), ()))
         steps = SourceInstanceExecutor(self._settings).build_steps(
-            NEWS_CAPABILITY, handlers, self._settings.enabled_sources,
+            NEWS_CAPABILITY, handlers, declared or self._settings.enabled_sources,
         )
         steps = tuple(
             step for step in steps
