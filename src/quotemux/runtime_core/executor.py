@@ -199,18 +199,18 @@ def _merge_model_lists(
         for field_name, value in item.model_dump().items():
             if field_name in key_fields:
                 continue
-            if payload[field_name] in {None, ""} and value not in {None, ""}:
+            if _is_empty_value(payload[field_name]) and not _is_empty_value(value):
                 payload[field_name] = value
                 filled_field_count += 1
                 continue
-            if payload[field_name] not in {None, ""} and value not in {None, ""} and payload[field_name] != value:
+            if not _is_empty_value(payload[field_name]) and not _is_empty_value(value) and payload[field_name] != value:
                 conflict_count += 1
         merged[index_map[key]] = type(current)(**payload)
     return merged, added_count, filled_field_count, conflict_count
 
 
 def _is_empty_value(value: object) -> bool:
-    return value in {None, ""}
+    return value is None or value == ""
 
 
 def _is_number(value: object) -> bool:

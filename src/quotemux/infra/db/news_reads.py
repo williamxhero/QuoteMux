@@ -1,8 +1,11 @@
 ﻿from __future__ import annotations
 
+from contextlib import closing
+
 import pandas as pd
 
-from quotemux.infra.db.client import query_dataframe
+from quotemux.infra.db.client import stream_query_batches
+from quotemux.news_scope import news_stock_bindings, news_stock_code
 
 
 def _coalesce_row_text(row_alias: str, alias: str, field_names: list[str], fallback_sql: str = "''") -> str:
@@ -23,8 +26,9 @@ def load_news_event_frame(
     offset: int,
     include_content_text: bool,
 ) -> pd.DataFrame:
-    if trade_date == "":
+    if not trade_date or not limit:
         return pd.DataFrame()
+    stock_code = news_stock_code(stock_code) if stock_code else ""
     announcement_time_sql = _coalesce_row_text(
         "source_row",
         "announcement_time",
@@ -57,14 +61,13 @@ def load_news_event_frame(
         "mentioned_stock_codes",
         "mentioned_stock_names",
         "mentioned_board_names as mentioned_concept_names",
+        "jsonb_build_array(to_jsonb(source_row)->>'exchange', to_jsonb(source_row)->>'stock_market',"
+        " to_jsonb(source_row)->>'market', to_jsonb(source_row)->>'venue') as _stock_venues",
     ]
     if include_content_text:
         select_columns.insert(7, "content_text")
     where_clauses = ["source_row.trade_date = %s"]
     params: list[object] = [trade_date]
-    if stock_code != "":
-        where_clauses.append("%s = any(related_stock_codes)")
-        params.append(stock_code)
     if event_type != "":
         where_clauses.append("event_type = %s")
         params.append(event_type)
@@ -81,7 +84,7 @@ def load_news_event_frame(
     order_by = "nullif(announcement_time, '') desc, importance_score desc, event_id desc"
     if sort_by == "crawl_time":
         order_by = "nullif(crawl_time, '') desc, nullif(announcement_time, '') desc, importance_score desc, event_id desc"
-    params.extend([limit, offset])
+    order_by += ", primary_detail_url, title, related_stock_codes, mentioned_stock_codes"
     outer_where_sql = ""
     if outer_where_clauses != []:
         outer_where_sql = f"where {' and '.join(outer_where_clauses)}"
@@ -96,10 +99,29 @@ def load_news_event_frame(
         from base
         {outer_where_sql}
         order by {order_by}
-        limit %s
-        offset %s
     """
-    return query_dataframe(query, tuple(params))
+    # Scope the two stock arrays on a single ordered business-day snapshot.
+    # Discarded articles and later copies of an eligible event do not consume a page slot.
+    page = []
+    seen: set[str] = set()
+    accepted = 0
+    with closing(stream_query_batches(query, tuple(params), batch_size=min(limit, 128))) as batches:
+        for batch in batches:
+            for row in batch:
+                event_id = row["event_id"]
+                if not event_id or event_id in seen:
+                    continue
+                bindings = news_stock_bindings(row)
+                if bindings is None or (stock_code and stock_code not in bindings["related_stock_codes"]):
+                    continue
+                seen.add(event_id)
+                if accepted >= offset:
+                    row.pop("_stock_venues", None)
+                    page.append({**row, **bindings})
+                    if len(page) == limit:
+                        return pd.DataFrame.from_records(page)
+                accepted += 1
+    return pd.DataFrame.from_records(page)
 
 
 def load_news_event_source_frame(event_ids: list[str]) -> pd.DataFrame:
@@ -132,7 +154,10 @@ def load_news_event_source_frame(event_ids: list[str]) -> pd.DataFrame:
     query += """
         from fact.news_event_source as source_row
         where event_id = any(%s)
-        order by event_id, nullif(announcement_time, '') desc, source_table, source_record_id
+        order by event_id, announcement_time desc, source_table, source_record_id
     """
-    return query_dataframe(query, (event_ids,))
+    # A failed source lookup must not replace a complete page with empty
+    # source lists. The streaming API propagates DB errors to the capture job.
+    with closing(stream_query_batches(query, (event_ids,), batch_size=512)) as batches:
+        return pd.DataFrame.from_records([row for batch in batches for row in batch])
 

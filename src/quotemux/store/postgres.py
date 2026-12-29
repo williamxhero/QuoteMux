@@ -11,6 +11,15 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
 from quotemux.capabilities import get_capability_config_root, get_capability_definition, is_independently_configurable_capability_id, list_capability_definitions
+from quotemux.news_scope import (
+    NEWS_CAPABILITY,
+    NEWS_FACT_SOURCE,
+    news_event_matches,
+    news_page_digest,
+    news_page_scope,
+    news_request_identity,
+    news_stock_bindings,
+)
 from quotemux.reports import ContractReport
 from quotemux.store.cache_db import execute_many, execute_sql, query_dataframe
 from quotemux.store.default_update_policy import cache_enabled_from_ttl_days, get_capability_update_policy_default, ttl_seconds_from_days
@@ -942,6 +951,8 @@ class CacheRowRepository:
         time_end: datetime,
         never_expires: bool,
         identity_prefix: str = "",
+        *,
+        source_sha256: str = "",
     ) -> tuple[dict[str, object], ...]:
         if not _ensure_schema():
             return ()
@@ -956,6 +967,9 @@ class CacheRowRepository:
         if identity_prefix != "":
             clauses.append("(identity_value = %s or identity_value like %s escape '\\')")
             params.extend((identity_prefix, _sql_like_descendant_prefix(identity_prefix)))
+        if source_sha256:
+            clauses.append("source_sha256 = %s")
+            params.append(source_sha256)
         frame = query_dataframe(
             f"""
             select payload_sha256, payload_path, source_sha256, source_path
@@ -1319,6 +1333,34 @@ def _index_catalog_observation_receipt(payloads: Sequence[dict[str, object]], ob
     }
 
 
+def _news_page_identity(request_identity: dict[str, object]) -> dict[str, object] | None:
+    filters = dict(request_identity)
+    if filters.pop("news_page_source", NEWS_FACT_SOURCE) != NEWS_FACT_SOURCE:
+        return None
+    return news_request_identity(filters)
+
+
+def _news_page_valid(payloads: Sequence[dict[str, object]], identity: dict[str, object]) -> bool:
+    if not 0 < len(payloads) <= identity["limit"]:
+        return False
+    seen = set()
+    for payload in payloads:
+        event_id = payload.get("event_id")
+        if not isinstance(event_id, str) or not event_id or event_id in seen:
+            return False
+        seen.add(event_id)
+        bindings = news_stock_bindings(payload)
+        if bindings is None or any(payload.get(key) != value for key, value in bindings.items()):
+            return False
+        if not news_event_matches(payload, identity):
+            return False
+        if (not identity["include_sources"] and payload.get("sources")) or (
+            not identity["include_content_text"] and payload.get("content_text")
+        ):
+            return False
+    return True
+
+
 class UnifiedPostgresCacheStore:
     def __init__(self) -> None:
         self.policies = CachePolicyRepository()
@@ -1336,6 +1378,8 @@ class UnifiedPostgresCacheStore:
             return self._read_index_catalog_observation(policy, request_identity)
         if capability_id == "indexes.members":
             return self._read_audited_index_members(policy, request_identity)
+        if capability_id == NEWS_CAPABILITY:
+            return self._read_news_page(policy, request_identity)
         scopes = _request_scopes(policy, request_identity)
         now = datetime.now()
         full_coverages: list[tuple[CacheScope, CacheCoverage]] = []
@@ -1369,6 +1413,79 @@ class UnifiedPostgresCacheStore:
         self.audit.write(capability_id, event_type, scope_identity, first_scope.time_start, first_scope.time_end, {"stale_count": stale_count})
         status = CACHE_STALE if stale_count else CACHE_MISS
         return CacheReadResult(status, (), scope_identity, first_scope.time_start, first_scope.time_end, {"stale_count": stale_count})
+
+    def _read_news_page(self, policy: CachePolicy, request_identity: dict[str, object]) -> CacheReadResult:
+        identity = _news_page_identity(request_identity)
+        if identity is None or not identity["trade_date"] or not identity["limit"]:
+            return CacheReadResult(CACHE_MISS, (), "", None, None, {})
+        key = news_page_scope(identity, NEWS_FACT_SOURCE)
+        day = datetime.fromisoformat(identity["trade_date"])
+        miss = CacheReadResult(CACHE_MISS, (), key, day, day, {})
+        entries = [
+            entry for entry in self.coverage.find_for_scope(NEWS_CAPABILITY, key)
+            if entry.scope_identity == key and entry.time_start == day and entry.time_end == day
+        ]
+        if len(entries) != 1:
+            return miss
+        entry = entries[0]
+        if not _is_fresh(policy, entry.fresh_until, datetime.now()) or not 0 < entry.row_count <= identity["limit"]:
+            return miss
+        digest = entry.source_json.get("rowset_sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            return miss
+        receipt = {"source": NEWS_FACT_SOURCE, "request": identity, "row_count": entry.row_count, "rowset_sha256": digest}
+        if entry.source_json != receipt:
+            return miss
+        items = self.rows.read(
+            NEWS_CAPABILITY, day, day, _policy_ignores_ttl(policy), f"{key}|rows={digest}",
+            source_sha256=news_page_digest(receipt),
+        )
+        if len(items) != entry.row_count or not _news_page_valid(items, identity):
+            return miss
+        try:
+            if news_page_digest(items) != digest:
+                return miss
+        except (TypeError, ValueError):
+            return miss
+        return CacheReadResult(CACHE_HIT, items, key, day, day, {"news_page": receipt})
+
+    def _write_news_page(
+        self, policy: CachePolicy, request_identity: dict[str, object], items: Sequence[object], report: ContractReport,
+    ) -> CacheWriteResult:
+        skip = CacheWriteResult(CACHE_SKIP, 0, 0)
+        identity = _news_page_identity(request_identity)
+        if (
+            not policy.enabled or identity is None or not identity["trade_date"]
+            or report.contract_name != NEWS_CAPABILITY
+            or report.source_hit_counts != {NEWS_FACT_SOURCE: 1}
+            or report.source_request_counts != {NEWS_FACT_SOURCE: 1}
+        ):
+            return skip
+        # Preserve the SDK fields, including the original timestamp strings.
+        payloads = tuple(
+            BaseModel.model_dump(item) if isinstance(item, BaseModel) else _serialize_value(item)
+            for item in items
+        )
+        if not all(isinstance(item, dict) for item in payloads) or not _news_page_valid(payloads, identity):
+            return skip
+        try:
+            digest = news_page_digest(payloads)
+        except (TypeError, ValueError):
+            return skip
+        day = datetime.fromisoformat(identity["trade_date"])
+        key = news_page_scope(identity, NEWS_FACT_SOURCE)
+        receipt = {"source": NEWS_FACT_SOURCE, "request": identity, "row_count": len(payloads), "rowset_sha256": digest}
+        fresh_until = _fresh_until_from_ttl(datetime.now(), policy.ttl_seconds)
+        # Distinct content and ordinals keep retained versions apart and preserve page order.
+        rows = [
+            (day, f"{key}|rows={digest}|position={position:018d}", payload, receipt, fresh_until)
+            for position, payload in enumerate(payloads)
+        ]
+        if not self.rows.upsert_many(NEWS_CAPABILITY, rows):
+            return skip
+        scope = CacheScope(key, {}, day, day)
+        coverage_ok = self.coverage.upsert_many(NEWS_CAPABILITY, ((scope, len(rows), fresh_until, receipt),))
+        return CacheWriteResult("write" if coverage_ok else CACHE_SKIP, len(rows), int(coverage_ok))
 
     def _read_audited_index_members(self, policy: CachePolicy, request_identity: dict[str, object]) -> CacheReadResult:
         from quotemux.index_member_capture import AUDIT_NAMESPACE, is_audited_policy, snapshot_receipt
@@ -1463,6 +1580,8 @@ class UnifiedPostgresCacheStore:
         if policy is None or not policy.write_enabled:
             self.audit.write(capability_id, "cache_skip", "", None, None, {"reason": "policy_disabled"})
             return CacheWriteResult(CACHE_SKIP, 0, 0)
+        if capability_id == NEWS_CAPABILITY:
+            return self._write_news_page(policy, request_identity, items, report)
         written_at = datetime.now()
         fresh_until = _fresh_until_from_ttl(written_at, policy.ttl_seconds)
         source_json = _source_json(report)
