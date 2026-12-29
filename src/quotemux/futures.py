@@ -1,15 +1,23 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 import hashlib
 import json
-from threading import Lock
 import time as time_module
-from typing import Iterable
+from collections.abc import Iterable
+from datetime import datetime, timedelta
+from threading import Lock
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from platform_models import FutureBar1mItem, FutureContractCatalogItem, FutureContractRealtimeQuoteItem, FutureMainContractMappingItem, FutureRealtimeQuoteItem, FutureSeriesCoverageItem
+from platform_models import (
+    FutureBar1mItem,
+    FutureContractCatalogItem,
+    FutureContractRealtimeQuoteItem,
+    FutureMainContractMappingItem,
+    FutureRealtimeQuoteItem,
+    FutureSeriesCoverageItem,
+)
+from quotemux.capabilities.inventory import package_orders
 from quotemux.infra.db.client import (
     _acquire_connection,
     _release_connection,
@@ -22,7 +30,6 @@ from quotemux.infra.db.client import (
 from quotemux.settings import QuoteMuxSettings
 from quotemux.source_packages.instance_context import use_source_instance
 from quotemux.source_packages.registry import get_default_source_package_registry
-
 
 SERIES_BACK_ADJUSTED_CONTINUOUS = "back_adjusted_continuous"
 SERIES_MAIN_CONTINUOUS = "main_continuous"
@@ -1037,7 +1044,23 @@ class QuoteMuxFutures:
     def update_main_continuous(self, overlap_days: int = 2) -> dict[str, object]:
         ensure_future_schema()
         coverage = {(item.product_code, item.series_type): item for item in self.list_coverage()}
-        handler = get_default_source_package_registry().get_handler("shinny_edb", "get_future_main_continuous_1m")
+        registry = get_default_source_package_registry()
+        manifests = tuple(registry.list_packages())
+        declared_order, _ = package_orders(manifests).get(MAIN_CONTINUOUS_CAPABILITY_ID, ((), ()))
+        providers = []
+        for instance in self._settings.get_contract_source_instances(MAIN_CONTINUOUS_CAPABILITY_ID, declared_order):
+            if not instance.enabled:
+                continue
+            try:
+                manifest = registry.get_manifest(instance.package_id)
+                handler_name = manifest.get_handler_name_for_capability(MAIN_CONTINUOUS_CAPABILITY_ID)
+                if not handler_name:
+                    continue
+                providers.append((instance, registry.get_handler(instance.package_id, handler_name)))
+            except KeyError:
+                continue
+        if not providers:
+            raise RuntimeError("futures.quotes.main_continuous.1m has no enabled configured source handler")
         # EDB 的 start_time/end_time 都按中国市场本地时间解释，不能依赖服务器系统时区。
         now = _china_market_now()
         free_window_start = now - timedelta(days=364)
@@ -1058,21 +1081,35 @@ class QuoteMuxFutures:
                 skipped_products.append({"product_code": product_code, "reason": "outside_free_window"})
                 continue
             start_time = max(free_window_start, last_time - timedelta(days=max(1, overlap_days)))
+            provider_errors: list[str] = []
+            items: list[FutureBar1mItem] = []
+            source_key = ""
+            for instance, handler in providers:
+                try:
+                    with use_source_instance(instance):
+                        items = list(
+                            _call_provider_with_retry(
+                                handler,
+                                product_code,
+                                exchange,
+                                start_time.strftime("%Y-%m-%d %H:%M:%S"),
+                                now.strftime("%Y-%m-%d %H:%M:%S"),
+                            )
+                        )
+                    if items:
+                        source_key = instance.package_id
+                        break
+                except Exception as exc:  # noqa: BLE001 - provider failures trigger the next configured source
+                    provider_errors.append(f"{instance.package_id}: {type(exc).__name__}: {exc}")
             try:
-                items = list(
-                    _call_provider_with_retry(
-                        handler,
-                        product_code,
-                        exchange,
-                        start_time.strftime("%Y-%m-%d %H:%M:%S"),
-                        now.strftime("%Y-%m-%d %H:%M:%S"),
-                    )
-                )
                 fetched_rows += len(items)
                 if items == []:
-                    skipped_products.append({"product_code": product_code, "reason": "provider_empty"})
+                    if provider_errors:
+                        errors.append({"product_code": product_code, "error": "; ".join(provider_errors)})
+                    else:
+                        skipped_products.append({"product_code": product_code, "reason": "provider_empty"})
                     continue
-                written_rows += self._upsert_main_continuous(items)
+                written_rows += self._upsert_main_continuous(items, source_key)
                 updated_products += 1
             except Exception as exc:
                 errors.append({"product_code": product_code, "error": f"{type(exc).__name__}: {exc}"})
@@ -1085,7 +1122,7 @@ class QuoteMuxFutures:
             "errors": errors,
         }
 
-    def _upsert_main_continuous(self, items: list[FutureBar1mItem]) -> int:
+    def _upsert_main_continuous(self, items: list[FutureBar1mItem], source_key: str) -> int:
         if items == []:
             return 0
         first = items[0]
@@ -1127,7 +1164,7 @@ class QuoteMuxFutures:
                                 item.volume,
                                 item.open_interest,
                                 None,
-                                "shinny_edb",
+                                source_key,
                             )
                         )
                 cursor.execute(
