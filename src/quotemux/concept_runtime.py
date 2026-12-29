@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from collections import Counter
+from time import perf_counter
 from typing import Literal
 from datetime import timedelta
 
-from platform_models import BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, ConceptCatalogItem, ConceptCategoryItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptMoneyFlowItem, ConceptQuoteItem, StockMoneyFlowItem
+from platform_models import BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, ConceptCatalogItem, ConceptCategoryItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptMoneyFlowItem, ConceptQuoteItem
 from quotemux.infra.common import format_date_value, parse_date_text
 from quotemux.infra.db.reference_reads import load_derivable_concept_ids_frame
 from quotemux.common import MARKET_DAILY_SNAPSHOT_LIMIT, build_missing_expected_date_ranges, ensure_limit, has_enough_stock_quote_rows, trim_items_per_key
@@ -17,7 +19,8 @@ from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query
 from quotemux.runtime_core.executor import SourceInstanceExecutor
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.settings import QuoteMuxSettings
-from quotemux.reports import ContractReport
+from quotemux.config_runtime.models import SourceInstanceConfig
+from quotemux.reports import ContractReport, SourceInstanceReport
 from quotemux.store import load_store_result, store_result
 
 
@@ -50,6 +53,98 @@ def _timed_source_package_call(settings: QuoteMuxSettings, capability_id: str, p
         lambda: handler(*args),
         None,
     )
+
+
+def _flow_instances(settings: QuoteMuxSettings, capability: str, fallback: tuple[str, ...]):
+    seen: set[str] = set()
+    for instance in settings.get_contract_source_instances(capability, fallback):
+        if not instance.enabled or not instance.instance_id or instance.instance_id in seen:
+            continue
+        seen.add(instance.instance_id)
+        try:
+            manifest = get_default_source_package_registry().get_manifest(instance.package_id)
+            handler = manifest.get_handler_name_for_capability(capability)
+        except KeyError:
+            continue
+        if handler:
+            yield instance, handler
+
+
+def _flow_call(settings: QuoteMuxSettings, capability: str, fallback: tuple[str, ...],
+               planned: SourceInstanceConfig, handler_name: str, *args: object) -> object:
+    registry = get_default_source_package_registry()
+    handler = registry.get_handler(planned.package_id, handler_name)
+
+    def binding() -> SourceInstanceConfig:
+        current = next((item for item in settings.get_contract_source_instances(capability, fallback)
+                        if item.enabled and item.instance_id == planned.instance_id
+                        and item.package_id == planned.package_id), None)
+        if current is None or current != planned:
+            raise ScopedConceptReportUnavailable(f"{capability}: source binding changed")
+        return current
+
+    def fetch():
+        # Timeout resolution and worker startup may cross a configuration reload.
+        binding()
+        return handler(*args)
+
+    current = binding()
+    return run_provider_request(
+        capability, current.package_id, current.instance_id, handler_name, current,
+        fetch, None,
+    )
+
+
+class _FlowRun:
+    """Keep provider attempts and the write receipt local to a single request."""
+
+    def __init__(self, capability: str, capture: bool = False) -> None:
+        self.capability = capability
+        self.capture = capture
+        self.written = 0
+        self.attempts: dict[str, SourceInstanceReport] = {}
+        self.hits: Counter[str] = Counter()
+
+    def fetch(self, settings: QuoteMuxSettings, fallback: tuple[str, ...],
+              instance: SourceInstanceConfig, handler: str, *args: object) -> object:
+        start = perf_counter()
+        failed = 0
+        try:
+            rows = _flow_call(settings, self.capability, fallback, instance, handler, *args)
+            if isinstance(rows, list) and any(isinstance(row, BoardMoneyFlowItem) and _has_flow_amount(row) for row in rows):
+                self.hits[instance.package_id] += 1
+            return rows
+        except (TimeoutError, ConnectionError):
+            failed = 1
+            raise
+        finally:
+            previous = self.attempts.get(instance.instance_id)
+            count = 1 + (previous.request_count if previous else 0)
+            errors = failed + (previous.error_count if previous else 0)
+            elapsed = (perf_counter() - start) * 1000 + (previous.elapsed_ms if previous else 0)
+            self.attempts[instance.instance_id] = SourceInstanceReport(
+                instance.package_id, instance.instance_id, handler, count, count - errors, errors, round(elapsed, 3)
+            )
+
+    def persist(self, identity: dict[str, object], items: list[ConceptMoneyFlowItem]) -> None:
+        if not items:
+            return
+        requests: Counter[str] = Counter()
+        errors = 0
+        for attempt in self.attempts.values():
+            requests[attempt.package_id] += attempt.request_count
+            errors += attempt.error_count
+        report = ContractReport(
+            contract_name=self.capability, source_request_counts=dict(requests),
+            source_instance_reports=tuple(self.attempts.values()), source_hit_counts=dict(self.hits),
+            source_error_count=errors, degraded=bool(errors),
+        )
+        receipt = store_result(self.capability, identity, items, report)
+        if self.capture:
+            if (receipt is None or receipt.status != "write" or receipt.row_count != len(items)
+                    or receipt.coverage_count <= 0):
+                raise ScopedConceptReportUnavailable(f"{self.capability}: incomplete cache write")
+            self.written = receipt.coverage_count
 
 
 def require_complete_concept_report(report: ScopedConceptReport) -> None:
@@ -229,6 +324,10 @@ def _build_concept_member_requests(current_items: list[ConceptMemberItem]) -> li
     return []
 
 
+def _has_flow_amount(item: BoardMoneyFlowItem | ConceptMoneyFlowItem) -> bool:
+    return any(value is not None for value in (item.inflow, item.outflow, item.net_inflow))
+
+
 def _load_money_flow_snapshot_item(concept_id: str, trade_date: str, scope: str) -> list[ConceptMoneyFlowItem]:
     actual_trade_date = format_date_value(trade_date)
     if concept_id == "" or actual_trade_date == "":
@@ -241,7 +340,7 @@ def _load_money_flow_snapshot_item(concept_id: str, trade_date: str, scope: str)
     if not read_result.hit and not read_result.partial_hit:
         return []
     normalized_concept_id = concept_id.upper()
-    return [item for item in items if item.concept_id.upper() == normalized_concept_id and item.trade_date == actual_trade_date and item.scope == scope]
+    return [item for item in items if item.concept_id.upper() == normalized_concept_id and item.trade_date == actual_trade_date and item.scope == scope and _has_flow_amount(item)]
 
 
 def _load_money_flow_snapshot_range_items(concept_id: str, start_date: str, end_date: str, scope: str) -> list[ConceptMoneyFlowItem]:
@@ -281,28 +380,6 @@ def _money_flow_date_values(trade_date: str, start_date: str, end_date: str) -> 
         values.append(current_day.strftime("%Y-%m-%d"))
         current_day += timedelta(days=1)
     return values
-
-
-def _sum_money_flow_values(values: list[float | None]) -> float | None:
-    present_values = [value for value in values if value is not None]
-    if present_values == []:
-        return None
-    return float(sum(present_values))
-
-
-def _money_flow_yuan_to_yi(value: float | None) -> float | None:
-    if value is None:
-        return None
-    return float(value) / 100000000.0
-
-
-def _aggregate_concept_money_flow_item(concept_id: str, trade_date: str, scope: str, items: list[StockMoneyFlowItem]) -> ConceptMoneyFlowItem | None:
-    inflow = _sum_money_flow_values([item.main_inflow for item in items])
-    outflow = _sum_money_flow_values([item.main_outflow for item in items])
-    net_inflow = _sum_money_flow_values([item.net_inflow for item in items])
-    if inflow is None and outflow is None and net_inflow is None:
-        return None
-    return ConceptMoneyFlowItem(concept_id=concept_id.upper(), trade_date=trade_date, scope=scope, inflow=_money_flow_yuan_to_yi(inflow), outflow=_money_flow_yuan_to_yi(outflow), net_inflow=_money_flow_yuan_to_yi(net_inflow))
 
 
 def _concept_scope_for_provider(scope: str, alias: ConceptBoardAlias) -> str:
@@ -615,63 +692,6 @@ class QuoteMuxConceptRuntime:
                     return sorted(items, key=lambda item: (item.effective_date, item.code, item.action))
         return get_local_concept_member_history(concept_id, start_date, end_date)
 
-    def _get_concept_money_flow_from_stock_flows(self, concept_id: str, trade_date: str, start_date: str, end_date: str, scope: str) -> list[ConceptMoneyFlowItem]:
-        if scope != "concept":
-            return []
-        date_values = _money_flow_date_values(trade_date, start_date, end_date)
-        if date_values == []:
-            return []
-        from quotemux.stocks import QuoteMuxStocks
-
-        stock_client = QuoteMuxStocks(self._settings)
-        rows: list[ConceptMoneyFlowItem] = []
-        member_items = self.get_members(concept_id, date_values[-1])
-        member_codes = [item.code for item in member_items if item.code != ""]
-        member_codes = list(dict.fromkeys(member_codes))
-        if member_codes == []:
-            return []
-        for date_value in date_values:
-            if member_codes == []:
-                continue
-            flow_items = stock_client.get_money_flow_batch(",".join(member_codes), date_value, "main")
-            filtered_items = [item for item in flow_items if item.code in member_codes and item.trade_date == date_value and item.view == "main"]
-            item = _aggregate_concept_money_flow_item(concept_id, date_value, scope, filtered_items)
-            if item is not None:
-                rows.append(item)
-        return sorted(rows, key=lambda item: (item.concept_id, item.trade_date))
-
-    def _get_tushare_concept_members(self, concept_id: str, trade_date: str) -> list[ConceptMemberItem]:
-        aliases = self._concept_aliases(concept_id, trade_date, "concepts.members", CONCEPT_MEMBERS_SOURCE_ORDER)
-        for alias in aliases:
-            if alias.provider != "tushare":
-                continue
-            try:
-                items = _timed_source_package_call(self._settings, "concepts.members", "tushare", "get_concept_members", alias.board_code, trade_date)
-            except Exception:
-                continue
-            if isinstance(items, list):
-                return _rewrite_provider_member_items([item for item in items if isinstance(item, BoardMemberItem)], alias)
-        return []
-
-    def _get_money_flow_from_market_snapshot(self, concept_id: str, trade_date: str, scope: str) -> tuple[list[ConceptMoneyFlowItem], bool]:
-        actual_trade_date = format_date_value(trade_date)
-        if concept_id == "" or actual_trade_date == "":
-            return [], False
-        normalized_concept_id = concept_id.upper()
-        snapshot_hit = False
-        snapshot_scopes = ("concept",) if scope == "concept" else (scope,)
-        for snapshot_scope in snapshot_scopes:
-            items = self.get_market_money_flow(actual_trade_date, snapshot_scope, MARKET_DAILY_SNAPSHOT_LIMIT, 0)
-            snapshot_hit = snapshot_hit or items != []
-            matched = [
-                item.model_copy(update={"scope": scope})
-                for item in items
-                if item.concept_id.upper() == normalized_concept_id and item.trade_date == actual_trade_date
-            ]
-            if matched != []:
-                return matched, snapshot_hit
-        return [], snapshot_hit
-
     def _scoped_concept_report(
         self, kind: Literal["quotes", "money_flow"], concepts: list[str],
         start_date: str, end_date: str, *, capability: str, for_repair: bool = False,
@@ -703,65 +723,77 @@ class QuoteMuxConceptRuntime:
         ]
         return report, items
 
-    def get_money_flow(self, concept_id: str, trade_date: str, start_date: str, end_date: str, scope: str) -> list[ConceptMoneyFlowItem]:
+    def capture_money_flow(self, capability: str, identity: dict[str, object]) -> tuple[list[ConceptMoneyFlowItem], int]:
+        run = _FlowRun(capability, capture=True)
+        if capability == "concepts.indicators.money_flow.snapshot":
+            items = self.get_market_money_flow(**identity, _run=run)
+        elif capability == "concepts.indicators.money_flow":
+            items = self.get_money_flow(**identity, _run=run)
+        else:
+            raise ValueError(capability)
+        return items, run.written
+
+    def get_money_flow(self, concept_id: str, trade_date: str, start_date: str, end_date: str, scope: str, *, _run: _FlowRun | None = None) -> list[ConceptMoneyFlowItem]:
         concept_id = _concept_key(concept_id)
         if not is_concept_id(concept_id):
             return []
         snapshot_items = _load_money_flow_snapshot_item(concept_id, trade_date, scope)
         if snapshot_items != []:
             return sorted(snapshot_items, key=lambda item: (item.concept_id, item.trade_date))
-        snapshot_range_items = _load_money_flow_snapshot_range_items(concept_id, start_date, end_date, scope)
-        if snapshot_range_items != []:
+        snapshot_range_items = [] if trade_date else _load_money_flow_snapshot_range_items(
+            concept_id, start_date, end_date, scope
+        )
+        if snapshot_range_items and not self._build_money_flow_requests(snapshot_range_items, trade_date, start_date, end_date):
             return snapshot_range_items
-        stock_flow_items = self._get_concept_money_flow_from_stock_flows(concept_id, trade_date, start_date, end_date, scope)
-        if stock_flow_items != []:
-            store_result(
-                "concepts.indicators.money_flow",
-                {"concept_id": concept_id, "trade_date": trade_date, "start_date": start_date, "end_date": end_date, "scope": scope},
-                stock_flow_items,
-                ContractReport(
-                    contract_name="concepts.indicators.money_flow",
-                    source_hit_counts={"stocks.indicators.money_flow.batch": 1},
-                    source_request_counts={"stocks.indicators.money_flow.batch": 1},
-                ),
-            )
-            return stock_flow_items
-        snapshot_items, _ = self._get_money_flow_from_market_snapshot(concept_id, trade_date, scope)
-        if snapshot_items != []:
-            return sorted(snapshot_items, key=lambda item: (item.concept_id, item.trade_date))
         store_identity = {"concept_id": concept_id, "trade_date": trade_date, "start_date": start_date, "end_date": end_date, "scope": scope}
         store_items, store_read = load_store_result("concepts.indicators.money_flow", store_identity, ConceptMoneyFlowItem)
-        if store_read.hit and self._build_money_flow_requests(store_items, trade_date, start_date, end_date) == []:
-            return sorted(store_items, key=lambda item: (item.concept_id, item.trade_date))
-        aliases = self._concept_aliases(concept_id, trade_date or start_date or end_date, "concepts.indicators.money_flow", CONCEPT_MONEY_FLOW_SOURCE_ORDER)
+        usable = store_read.hit or getattr(store_read, "partial_hit", False)
+        cached = _merge_money_flow_items(snapshot_range_items + ([item for item in store_items if _has_flow_amount(item)] if usable else []))
+        missing = self._build_money_flow_requests(cached, trade_date, start_date, end_date)
+        if not missing:
+            return cached
+        capability = "concepts.indicators.money_flow"
+        fallback = CONCEPT_MONEY_FLOW_SOURCE_ORDER
+        plans = tuple(_flow_instances(self._settings, capability, fallback))
+        if not plans:
+            raise ScopedConceptReportUnavailable(f"{capability}: no enabled capable instance")
+        run = _run or _FlowRun(capability)
         provider_items: list[ConceptMoneyFlowItem] = []
-        for alias in aliases:
-            provider_scope = _concept_scope_for_provider(scope, alias)
-            raw_items = _timed_source_package_call(
-                self._settings,
-                "concepts.indicators.money_flow",
-                alias.provider,
-                "get_concept_money_flow",
-                alias.board_code,
-                trade_date,
-                start_date,
-                end_date,
-                provider_scope,
-            )
-            if isinstance(raw_items, list):
-                provider_items.extend(_rewrite_provider_money_flow_items([item for item in raw_items if isinstance(item, BoardMoneyFlowItem)], alias, scope))
+        for first, last in missing:
+            failed = False
+            before = len(provider_items)
+            aliases = self._concept_aliases(concept_id, trade_date or first, capability, fallback)
+            expected_dates = set(_money_flow_date_values(trade_date, first, last))
+            for instance, handler in plans:
+                for alias in aliases:
+                    if alias.provider != instance.package_id or alias.concept_id != concept_id:
+                        continue
+                    provider_scope = _concept_scope_for_provider(scope, alias)
+                    try:
+                        raw_items = run.fetch(
+                            self._settings, fallback, instance, handler, alias.board_code,
+                            trade_date, "" if trade_date else first, "" if trade_date else last, provider_scope,
+                        )
+                    except (TimeoutError, ConnectionError):
+                        failed = True
+                        continue
+                    if not isinstance(raw_items, list) or any(
+                        not isinstance(item, BoardMoneyFlowItem) or item.board_code != alias.board_code
+                        or (expected_dates and item.trade_date not in expected_dates)
+                        or (provider_scope == "concept" and item.scope not in {"concept", "board"})
+                        for item in raw_items
+                    ):
+                        raise ScopedConceptReportUnavailable(f"{capability}: mismatched response")
+                    provider_items.extend(_rewrite_provider_money_flow_items(
+                        [item for item in raw_items if _has_flow_amount(item)], alias, scope
+                    ))
+            if failed and len(provider_items) == before:
+                raise ScopedConceptReportUnavailable(f"{capability}: failed without usable fallback for {first}..{last}")
         merged_items = _merge_money_flow_items(provider_items)
-        if merged_items != []:
-            store_result(
-                "concepts.indicators.money_flow",
-                store_identity,
-                merged_items,
-                ContractReport(contract_name="concepts.indicators.money_flow"),
-            )
-            return merged_items
-        return []
+        run.persist(store_identity, merged_items)
+        return _merge_money_flow_items(cached + merged_items)
 
-    def get_market_money_flow(self, trade_date: str, scope: str, limit: int, offset: int) -> list[ConceptMoneyFlowItem]:
+    def get_market_money_flow(self, trade_date: str, scope: str, limit: int, offset: int, *, _run: _FlowRun | None = None) -> list[ConceptMoneyFlowItem]:
         actual_trade_date = format_date_value(trade_date)
         if actual_trade_date == "":
             return []
@@ -771,31 +803,49 @@ class QuoteMuxConceptRuntime:
             ConceptMoneyFlowItem,
         )
         if store_read.hit:
-            return sorted(store_items, key=lambda item: item.concept_id)[offset: offset + ensure_limit(limit)]
+            usable = [item for item in store_items if _has_flow_amount(item)]
+            if usable:
+                return sorted(usable, key=lambda item: item.concept_id)[offset: offset + ensure_limit(limit)]
         items: list[ConceptMoneyFlowItem] = []
-        source_order = self._source_order("concepts.indicators.money_flow.snapshot", CONCEPT_MONEY_FLOW_SNAPSHOT_SOURCE_ORDER)
-        for provider in source_order:
-            raw_items = _timed_source_package_call(
-                self._settings,
-                "concepts.indicators.money_flow.snapshot",
-                provider,
-                "get_concept_daily_money_flow_snapshot",
-                actual_trade_date,
-                scope,
-                MARKET_DAILY_SNAPSHOT_LIMIT,
-                0,
-            )
-            if not isinstance(raw_items, list):
+        capability = "concepts.indicators.money_flow.snapshot"
+        fallback = CONCEPT_MONEY_FLOW_SNAPSHOT_SOURCE_ORDER
+        plans = tuple(_flow_instances(self._settings, capability, fallback))
+        if not plans:
+            raise ScopedConceptReportUnavailable(f"{capability}: no enabled capable instance")
+        run = _run or _FlowRun(capability)
+        failed = False
+        for instance, handler in plans:
+            provider = instance.package_id
+            try:
+                raw_items = run.fetch(
+                    self._settings, fallback, instance, handler,
+                    actual_trade_date, scope, MARKET_DAILY_SNAPSHOT_LIMIT, 0,
+                )
+            except (TimeoutError, ConnectionError):
+                failed = True
                 continue
+            if not isinstance(raw_items, list):
+                raise ScopedConceptReportUnavailable(f"{capability}: invalid response")
             for item in raw_items:
                 if not isinstance(item, BoardMoneyFlowItem):
+                    raise ScopedConceptReportUnavailable(f"{capability}: invalid row")
+                # Some concept handlers return the board row before alias resolution.
+                if (item.trade_date != actual_trade_date or not item.board_code.strip()
+                        or (scope == "concept" and item.scope not in {"concept", "board"})):
+                    raise ScopedConceptReportUnavailable(f"{capability}: mismatched response")
+                if not _has_flow_amount(item):
                     continue
                 resolved = self._concepts.resolve_alias(provider, "", item.board_code, actual_trade_date)
                 if resolved.concept_id == "":
                     continue
                 items.append(ConceptMoneyFlowItem(concept_id=resolved.concept_id, trade_date=item.trade_date, scope=scope, inflow=item.inflow, outflow=item.outflow, net_inflow=item.net_inflow))
-        return _merge_money_flow_items(items)[offset: offset + ensure_limit(limit)]
-
+        if failed and not items:
+            raise ScopedConceptReportUnavailable(f"{capability}: failed without usable fallback")
+        merged = _merge_money_flow_items(items)
+        if run.capture:
+            run.persist({"trade_date": actual_trade_date, "scope": scope,
+                         "limit": MARKET_DAILY_SNAPSHOT_LIMIT, "offset": 0}, merged)
+        return merged[offset: offset + ensure_limit(limit)]
 
     def get_market_daily_snapshot(self, trade_date: str, limit: int, offset: int) -> list[ConceptQuoteItem]:
         actual_trade_date = format_date_value(trade_date)

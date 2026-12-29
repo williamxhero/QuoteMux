@@ -57,6 +57,9 @@ from quotemux.store.postgres import (
     INDEX_CATALOG_OBSERVATION_PREFIX,
     INDEX_CATALOG_OBSERVATION_SOURCE,
     _ensure_schema,
+    _CONCEPT_FLOW_CAPABILITIES,
+    _policy_ignores_ttl,
+    build_time_key,
     _field_values,
     _index_catalog_observation_receipt,
     _is_fresh,
@@ -1732,6 +1735,26 @@ def _cached_coverages(capability_id: str, request_identity: dict[str, object]) -
                 continue
             if coverage.time_end < time_start or coverage.time_start > time_end:
                 continue
+            if capability_id in _CONCEPT_FLOW_CAPABILITIES:
+                if coverage.row_count <= 0:
+                    continue
+                if not coverage.source_json.get("concept_flow_actual_days"):
+                    # Old coverage recorded requested bounds even for sparse results.
+                    # Reconstruct only the dates backed by usable, unexpired rows.
+                    concept = request_identity.get("concept_id", "")
+                    prefix = build_scope_identity(request_identity, ("concept_id",)) if concept else ""
+                    payloads = get_postgres_cache_store().rows.read(
+                        capability_id, max(time_start, coverage.time_start), min(time_end, coverage.time_end),
+                        _policy_ignores_ttl(policy), prefix,
+                    )
+                    days = {
+                        build_time_key(row, policy.time_field) for row in payloads
+                        if row.get("scope") == request_identity.get("scope")
+                        and (not concept or row.get("concept_id") == concept)
+                        and any(row.get(field) is not None for field in ("inflow", "outflow", "net_inflow"))
+                    }
+                    coverage_ranges.extend(CacheMissingRange(day, day) for day in sorted(days))
+                    continue
             coverage_ranges.append(
                 CacheMissingRange(
                     max(time_start, coverage.time_start),
@@ -4061,6 +4084,11 @@ class QuoteMuxCaptureJob:
             return normalized_items, _CaptureRuntimeReport("concepts.members", write_result.coverage_count)
         if request.capability_id == "markets.events.news":
             return self._run_news_update(request)
+        if request.capability_id in {"concepts.indicators.money_flow", "concepts.indicators.money_flow.snapshot"}:
+            # The concept runtime owns fresh writes. Rewriting merged hits here
+            # would extend their TTL and replace provider evidence with an empty report.
+            items, written = self._runtime.concepts.capture_money_flow(request.capability_id, request.request_identity)
+            return items, _CaptureRuntimeReport(request.capability_id, written)
         method_spec = RUNTIME_METHODS.get(request.capability_id)
         if method_spec is not None:
             component_name, method_name = method_spec
