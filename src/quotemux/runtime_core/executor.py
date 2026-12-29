@@ -224,18 +224,13 @@ def _weighted_median(values: list[tuple[float, float]]) -> float:
 def _result_score(result: ProviderFetchResult[T], order_index: int) -> float:
     if result.fetched_row_count == 0 or result.error_count >= result.request_count:
         return 0.0
-    source_trust = {
-        "tushare": 0.86,
-        "opentdx": 0.82,
-        "efinance": 0.72,
-        "mootdx": 0.68,
-        "akshare": 0.62,
-    }.get(result.step.name, 0.5)
+    # Preserve the former default vote weight for every package.
+    baseline_weight = 0.5 * 0.45
     latency_score = 1.0 / (1.0 + result.elapsed_ms / 1000.0)
     priority_score = 1.0 / (1.0 + order_index)
     error_score = 1.0 - (result.error_count / max(1, result.request_count))
     presence_score = min(1.0, result.fetched_row_count)
-    return round(source_trust * 0.45 + priority_score * 0.2 + latency_score * 0.2 + error_score * 0.1 + presence_score * 0.05, 6)
+    return round(baseline_weight + priority_score * 0.2 + latency_score * 0.2 + error_score * 0.1 + presence_score * 0.05, 6)
 
 
 def _select_best_result(results: Sequence[ProviderFetchResult[T]], strategy: str) -> ProviderFetchResult[T] | None:
