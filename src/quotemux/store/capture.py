@@ -22,7 +22,7 @@ from quotemux.capabilities import (
     get_capability_config_root,
     is_independently_configurable_capability_id,
 )
-from quotemux.capabilities.inventory import list_capability_ids
+from quotemux.capabilities.inventory import list_capability_ids, package_orders
 from quotemux.concepts import QuoteMuxConcepts
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.fact_ref_writes import StockIntradayCommitUnknown, get_fact_ref_writer, write_stock_intraday
@@ -66,6 +66,7 @@ from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
 from quotemux.stock_scope import valid_stock_minute, intraday_daily_eligible, stock_daily_observed, stock_in_scope, stock_market_condition
 from quotemux.source_packages.registry import get_default_source_package_registry
+from quotemux.runtime_core.executor import SourceInstanceExecutor, run_fallback_chain_with_report
 from quotemux.store.capture_gaps import CaptureGap, CaptureGapRepository
 from quotemux.stock_reference_authority import LEGACY_CATALOG_REFRESH_PAUSED
 from quotemux.store.default_update_policy import get_capability_update_policy_default
@@ -4402,13 +4403,40 @@ class QuoteMuxCaptureJob:
             fact_write_count = self._write_fact_ref_items(request.capability_id, normalized_items)
             return normalized_items, _CaptureRuntimeReport("concepts.quotes.daily", fact_write_count)
         if request.capability_id == "boards.quotes.daily":
-            handler = get_default_source_package_registry().get_handler("derived_core", "get_industry_board_quotes")
-            items = self._normalize_runtime_items(handler(**request.request_identity))
+            capability = request.capability_id
+            registry = get_default_source_package_registry()
+            manifests = tuple(registry.list_packages())
+            declared_order, _ = package_orders(manifests).get(capability, ((), ()))
+            handlers = {}
+            for manifest in manifests:
+                handler_name = manifest.get_handler_name_for_capability(capability)
+                if handler_name:
+                    handlers[handler_name] = (
+                        lambda instance, handler_name=handler_name: lambda: registry.get_handler(
+                            instance.package_id, handler_name
+                        )(**request.request_identity)
+                    )
+            settings = getattr(self._runtime, "settings", None)
+            if settings is None:
+                raise RuntimeError("boards.quotes.daily capture requires runtime source settings")
+            steps = SourceInstanceExecutor(settings).build_steps(capability, handlers, declared_order)
+            if not steps:
+                raise RuntimeError("boards.quotes.daily has no enabled configured source handler")
+            items, fallback_report = run_fallback_chain_with_report(
+                capability,
+                [],
+                ("board_code", "trade_time", "freq"),
+                lambda current_items: [()] if current_items == [] else [],
+                steps,
+                settings.get_contract_source_order(capability, declared_order),
+            )
+            items = self._normalize_runtime_items(items)
             expected_count = _industry_count()
             if expected_count > 0 and len(items) < int(expected_count * 0.9):
                 raise RuntimeError(f"行业板块日线快照覆盖不完整: expected={expected_count} actual={len(items)}")
             normalized_items = _normalized_capture_items(request.capability_id, request.request_identity, items)
-            store_result(request.capability_id, request.request_identity, normalized_items, ContractReport(contract_name=request.capability_id))
+            report = ContractReport.from_fallback_report(capability, fallback_report, "", bool(items))
+            store_result(request.capability_id, request.request_identity, normalized_items, report)
             fact_write_count = self._write_fact_ref_items(request.capability_id, normalized_items)
             return normalized_items, _CaptureRuntimeReport("boards.quotes.daily", fact_write_count)
         if request.capability_id == "concepts.members":
