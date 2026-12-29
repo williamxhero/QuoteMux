@@ -1906,12 +1906,21 @@ class QuoteMuxStocks:
 
     def run_limit_order_amount_capture(self, trade_date: str) -> dict[str, object]:
         actual_trade_date = format_date_value(trade_date) or datetime.now().strftime("%Y-%m-%d")
-        raw_items = _source_package_call("crawler_provider", "get_limit_order_amount", actual_trade_date)
-        if not isinstance(raw_items, list):
-            raise RuntimeError("crawler_provider 涨跌停封单额返回值不是列表")
-        items = [item for item in raw_items if isinstance(item, LimitOrderAmountItem)]
+        items, report = execute_capability_query(
+            CapabilityQuerySpec(
+                capability_id=LIMIT_ORDER_AMOUNT_CAPABILITY,
+                store_identity={"trade_date": actual_trade_date},
+                model_type=LimitOrderAmountItem,
+                key_fields=("trade_date", "limit_side", "code"),
+                sort_fields=("trade_date", "limit_side", "code"),
+                request_builder=lambda _current_items: [()],
+                provider_steps=lambda: _limit_order_amount_steps(self._settings, actual_trade_date),
+                source_order=self._settings.contract_source_orders.get(LIMIT_ORDER_AMOUNT_CAPABILITY) or None,
+                report_adopted_instances=True,
+                store_enabled=False,
+            )
+        )
         sorted_items = sorted(items, key=lambda item: (item.limit_side, item.code))
-        report = ContractReport(contract_name=LIMIT_ORDER_AMOUNT_CAPABILITY, source_hit_counts={"crawler_provider": 1}, source_request_counts={"crawler_provider": 1})
         if sorted_items == []:
             return {
                 "status": "failed",
