@@ -7,6 +7,7 @@ import math
 import os
 
 from platform_models import AdjFactorItem, AuditItem, AuctionItem, BSECodeMappingItem, CcassHoldingDetailItem, CcassHoldingItem, ChipDistributionItem, ChipPerformanceItem, CorporateActionCoverage, DisclosureDateItem, DividendItem, DividendPage, ExpressItem, ForecastItem, HKConnectHoldingItem, HKConnectTargetItem, HLSignalItem, LimitOrderAmountItem, MainBusinessItem, ManagementRewardItem, NameHistoryItem, NineTurnItem, PledgeDetailItem, PledgeStatItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, RightsIssuePage, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockAHComparisonItem, StockArchiveItem, StockBasicInfo, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinancialPitRawItem, StockFinanceIndicatorItem, StockFinancialStatementItem, StockManagerItem, StockMarginItem, StockMoneyFlowItem, StockPremarketItem, StockProfileItem, StockQuoteCodeSummary, StockQuoteItem, StockQuotesMeta, StockQuotesQueryResult, StockRiskFlagItem, StockStrategyFactorItem, StockTransactionItem, SurveyItem, TechnicalFactorItem, UnlockScheduleItem
+from quotemux.capabilities.inventory import package_orders
 from quotemux.infra.common import build_time_bounds, format_date_value, format_datetime_value, normalize_stock_code, parse_date_text
 from quotemux.infra.db.reference_reads import load_stock_active_codes_frame, load_stock_catalog_frame
 from quotemux.infra.db.market_reads import load_stock_suspension_history_frame
@@ -20,6 +21,7 @@ from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query
 from quotemux.reports import ContractReport
 from quotemux.requests.stocks import StockDailyLocalWindowRequest, StockDailySnapshotRequest, StockQuotesRequest
 from quotemux.source_packages.registry import get_default_source_package_registry
+from quotemux.strict_read import reject_in_strict_public_read
 from quotemux.stock_reference_authority import LEGACY_CATALOG_REFRESH_PAUSED, StockAuthorityInputError
 from quotemux.stock_scope import scoped_stock_code, scoped_stock_item_code, catalog_stock_code
 from quotemux.store import load_store_result, store_result
@@ -34,6 +36,36 @@ MONEY_FLOW_REQUEST_CODE_BATCH_SIZE = 10
 HL_SIGNAL_RECENT_WINDOW_DAYS = 20
 LIMIT_PRICE_TOLERANCE = 0.001
 LIMIT_ORDER_AMOUNT_CAPABILITY = "stocks.signals.limit_order_amount"
+
+
+def _limit_order_amount_steps(
+    settings: QuoteMuxSettings, trade_date: str,
+) -> tuple[ProviderStep[LimitOrderAmountItem], ...]:
+    reject_in_strict_public_read(f"limit_order_amount_missing:{LIMIT_ORDER_AMOUNT_CAPABILITY}")
+    registry = get_default_source_package_registry()
+    manifests = tuple(registry.list_packages())
+    declared, _ = package_orders(manifests).get(LIMIT_ORDER_AMOUNT_CAPABILITY, ((), ()))
+    has_handler = getattr(registry, "has_handler", None)
+    handlers = {}
+    for manifest in manifests:
+        if manifest.package_id not in declared:
+            continue
+        handler = manifest.get_handler_name_for_capability(LIMIT_ORDER_AMOUNT_CAPABILITY)
+        if has_handler is not None and not has_handler(manifest.package_id, handler):
+            continue
+
+        def build_fetcher(instance, name=handler):
+            def fetch():
+                raw_items = _source_package_call(instance.package_id, name, trade_date)
+                if not isinstance(raw_items, list):
+                    raise RuntimeError(f"{instance.package_id} 涨跌停封单额返回值不是列表")
+                return [item for item in raw_items if isinstance(item, LimitOrderAmountItem)]
+            return fetch
+
+        handlers[manifest.package_id] = (handler, build_fetcher)
+    return SourceInstanceExecutor(settings).build_steps(
+        LIMIT_ORDER_AMOUNT_CAPABILITY, handlers, declared,
+    )
 DAILY_QUOTE_SOURCE_ORDER = (
     "tushare",
     "efinance",
@@ -1846,26 +1878,21 @@ class QuoteMuxStocks:
         actual_trade_date = format_date_value(trade_date)
         if actual_trade_date == "":
             raise ValueError("trade_date 不能为空")
+        capability = LIMIT_ORDER_AMOUNT_CAPABILITY
         store_identity = {"trade_date": actual_trade_date}
-        items, _ = load_store_result(LIMIT_ORDER_AMOUNT_CAPABILITY, store_identity, LimitOrderAmountItem)
-        if items == [] and self._settings.is_source_enabled("crawler_provider"):
-            raw_items = _source_package_call("crawler_provider", "get_limit_order_amount", actual_trade_date)
-            if not isinstance(raw_items, list):
-                raise RuntimeError("crawler_provider 涨跌停封单额返回值不是列表")
-            items = [item for item in raw_items if isinstance(item, LimitOrderAmountItem)]
-            if items != []:
-                report = ContractReport(contract_name=LIMIT_ORDER_AMOUNT_CAPABILITY, source_hit_counts={"crawler_provider": 1}, source_request_counts={"crawler_provider": 1})
-                write_result = store_result(LIMIT_ORDER_AMOUNT_CAPABILITY, store_identity, items, report, report.quarantine_count)
-                report.with_store_stats(miss=True, write=write_result.status == "write")
-        if items == [] and self._settings.is_source_enabled("akshare"):
-            raw_items = _source_package_call("akshare", "get_limit_order_amount", actual_trade_date)
-            if not isinstance(raw_items, list):
-                raise RuntimeError("akshare 涨跌停封单额返回值不是列表")
-            items = [item for item in raw_items if isinstance(item, LimitOrderAmountItem)]
-            if items != []:
-                report = ContractReport(contract_name=LIMIT_ORDER_AMOUNT_CAPABILITY, source_hit_counts={"akshare": 1}, source_request_counts={"akshare": 1})
-                write_result = store_result(LIMIT_ORDER_AMOUNT_CAPABILITY, store_identity, items, report, report.quarantine_count)
-                report.with_store_stats(miss=True, write=write_result.status == "write")
+        items, _ = execute_capability_query(
+            CapabilityQuerySpec(
+                capability_id=capability,
+                store_identity=store_identity,
+                model_type=LimitOrderAmountItem,
+                key_fields=("trade_date", "limit_side", "code"),
+                sort_fields=("trade_date", "limit_side", "code"),
+                request_builder=lambda current_items: [()] if current_items == [] else [],
+                provider_steps=lambda: _limit_order_amount_steps(self._settings, actual_trade_date),
+                source_order=self._settings.contract_source_orders.get(capability) or None,
+                report_adopted_instances=True,
+            )
+        )
         return sorted(items, key=lambda item: (item.trade_date, item.limit_side, item.code))
 
     def build_limit_order_amount_candidates(self, trade_date: str) -> list[LimitOrderAmountItem]:
