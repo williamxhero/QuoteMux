@@ -12,7 +12,7 @@ from quotemux.infra.common import format_date_value, format_datetime_value, norm
 from quotemux.infra.db.client import _acquire_connection, _drop_connection, _release_connection, execute_many, execute_sql, is_db_available, query_dataframe, write_journaled_fact_batch
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 from quotemux.stock_reference_authority import ensure_stock_reference_authority_schema
-from quotemux.stock_scope import valid_stock_minute, daily_observation, daily_trade_evidence, invalid_daily_volume, scoped_stock_item_code, stock_in_scope
+from quotemux.stock_scope import catalog_stock_code, valid_stock_minute, daily_observation, daily_trade_evidence, invalid_daily_volume, scoped_stock_item_code, stock_in_scope
 from quotemux.strict_read import reject_in_strict_public_read
 
 
@@ -1001,16 +1001,18 @@ def _upsert_trading_calendar(items: Sequence[TradingCalendarItem]) -> bool:
 
 def _upsert_stock_catalog(items: Sequence[StockBasicInfo]) -> bool:
     params: list[tuple[object, ...]] = []
+    for item in items:
+        code = catalog_stock_code(item)
+        if not code:
+            continue
+        market = _stock_market(code)
+        listing_board = item.listing_board or item.market
+        params.append((market, code, item.name, item.industry, listing_board, format_date_value(item.list_date), _stock_status_to_delisted_date(item), item.area))
+    if not params:
+        return False
     existing_columns = _existing_columns("ref", "stock")
     has_board_type = "board_type" in existing_columns
     has_authority_lifecycle = {"identity_status", "identity_source"} <= existing_columns
-    for item in items:
-        code = normalize_stock_code(item.code).zfill(6)
-        if code == "":
-            continue
-        market = _exchange_to_ref(item.exchange or item.market or _stock_market(code))
-        listing_board = item.listing_board or item.market or _stock_catalog_listing_board(code, market)
-        params.append((market, code, item.name, item.industry, listing_board, format_date_value(item.list_date), _stock_status_to_delisted_date(item), item.area))
     board_type_repair_params = [
         (str(item[0]), str(item[1]), str(item[4]))
         for item in params
@@ -1064,33 +1066,13 @@ def _upsert_stock_catalog(items: Sequence[StockBasicInfo]) -> bool:
             from (values (%s, %s, %s)) as incoming(market, code, board_type)
             where stock_ref.market = incoming.market
               and stock_ref.code = incoming.code
+              and stock_ref.listing_board = incoming.board_type
               and coalesce(stock_ref.board_type, '') <> incoming.board_type
               and incoming.board_type <> ''
             """,
             board_type_repair_params,
         )
     return True
-
-
-def _stock_catalog_listing_board(code: str, market: str) -> str:
-    """Classify catalog entries where an upstream source omits the board value.
-
-    B-share prefixes and the Beijing exchange are exchange-defined identifiers,
-    not an inferred market-data attribute.  Keeping this narrow fallback at the
-    reference-table boundary ensures every catalog provider yields a usable
-    canonical board type when its raw field is empty.
-    """
-
-    normalized_code = normalize_stock_code(code).zfill(6)
-    normalized_market = market.strip().upper()
-    if normalized_market == "BJSE":
-        return "北交所"
-    if (normalized_market == "SHSE" and normalized_code.startswith("900")) or (
-        normalized_market == "SZSE"
-        and normalized_code.startswith(("200", "201"))
-    ):
-        return "B股"
-    return ""
 
 
 def _upsert_stock_name_history(items: Sequence[NameHistoryItem]) -> bool:

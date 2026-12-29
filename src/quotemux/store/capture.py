@@ -7,7 +7,7 @@ import re
 import time as time_module
 from calendar import monthrange
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from typing import Callable, Iterator, Protocol, Sequence
 from zoneinfo import ZoneInfo
@@ -22,7 +22,7 @@ from quotemux.capabilities import (
     get_capability_config_root,
     is_independently_configurable_capability_id,
 )
-from quotemux.capabilities.inventory import list_capability_ids
+from quotemux.capabilities.inventory import list_capability_ids, package_orders
 from quotemux.concepts import QuoteMuxConcepts
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
 from quotemux.fact_ref_writes import StockIntradayCommitUnknown, get_fact_ref_writer, write_stock_intraday
@@ -43,20 +43,41 @@ from quotemux.infra.db.reference_reads import (
     load_stock_active_codes_frame,
     load_trade_calendar_frame,
 )
+from quotemux.market_capital_flow import (
+    MARKET_CAPITAL_FLOW_CAPABILITY,
+    MARKET_CAPITAL_FLOW_SCOPE,
+    market_capital_flow_closed_days,
+    market_capital_flow_identity,
+    market_capital_flow_rows,
+)
+from quotemux.news_scope import NEWS_CACHE_SCOPE, NEWS_CAPABILITY, news_request_identity
 from quotemux.reports import ContractReport
-from quotemux.stock_scope import CONCEPT_VALUE_MARKET_SCOPE, scoped_stock_item_code
+from quotemux.research_rankings import (
+    BROKER_PICKS_CAPABILITY,
+    RANKING_CAPTURE_LIMIT,
+    RANKING_CAPABILITIES,
+    RANKING_SAMPLE_SCOPE,
+    RESEARCH_REPORTS_CAPABILITY,
+    ranking_request_identity,
+)
+from quotemux.stock_scope import CONCEPT_VALUE_MARKET_SCOPE, STOCK_FINANCIAL_MARKET_SCOPE, scoped_stock_item_code
 from quotemux.requests.indexes import IndexMembersRequest, IndexQuotesRequest
 from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.stocks import StockDailySnapshotRequest, StockQuotesRequest
 from quotemux.stock_scope import valid_stock_minute, intraday_daily_eligible, stock_daily_observed, stock_in_scope, stock_market_condition
 from quotemux.source_packages.registry import get_default_source_package_registry
+from quotemux.runtime_core.executor import SourceInstanceExecutor, run_fallback_chain_with_report
 from quotemux.store.capture_gaps import CaptureGap, CaptureGapRepository
+from quotemux.stock_reference_authority import LEGACY_CATALOG_REFRESH_PAUSED
 from quotemux.store.default_update_policy import get_capability_update_policy_default
 from quotemux.store.planner import CacheMissingPlanner, CacheMissingRange
 from quotemux.store.postgres import (
     INDEX_CATALOG_OBSERVATION_PREFIX,
     INDEX_CATALOG_OBSERVATION_SOURCE,
     _ensure_schema,
+    _CONCEPT_FLOW_CAPABILITIES,
+    _policy_ignores_ttl,
+    build_time_key,
     _field_values,
     _index_catalog_observation_receipt,
     _is_fresh,
@@ -76,12 +97,32 @@ from quotemux.trading_calendar_capture import (
     calendar_year_requests,
     capture_official_calendar_year,
 )
+from quotemux.trading_sessions import (
+    TRADING_SESSIONS_CAPABILITY,
+    TRADING_SESSIONS_PROOF,
+    trading_session_payloads,
+    trading_session_request_codes,
+)
 
 CAPTURE_RUNNING = "running"
 CAPTURE_SUCCESS = "success"
 CAPTURE_PARTIAL = "partial"
 CAPTURE_FAILED = "failed"
 CAPTURE_SKIPPED = "skipped"
+_CAPTURE_SCOPE_MARKERS = {
+    MARKET_CAPITAL_FLOW_CAPABILITY: ("market_capital_flow_scope", MARKET_CAPITAL_FLOW_SCOPE),
+    NEWS_CAPABILITY: ("news_stock_binding_scope", NEWS_CACHE_SCOPE),
+    TRADING_SESSIONS_CAPABILITY: ("session_scope", TRADING_SESSIONS_PROOF),
+    **dict.fromkeys(RANKING_CAPABILITIES, ("research_ranking_scope", RANKING_SAMPLE_SCOPE)),
+}
+_CHECKPOINT_GAP_FIELDS = {
+    MARKET_CAPITAL_FLOW_CAPABILITY: "market_capital_flow_unresolved_batches",
+    NEWS_CAPABILITY: "news_unresolved_batches",
+    TRADING_SESSIONS_CAPABILITY: "trading_session_unresolved_batches",
+    **dict.fromkeys(RANKING_CAPABILITIES, "ranking_unresolved_batches"),
+}
+_PLANNED_SCOPE_CAPABILITIES = RANKING_CAPABILITIES | {MARKET_CAPITAL_FLOW_CAPABILITY, TRADING_SESSIONS_CAPABILITY}
+_MARKET_SCOPE_CAPABILITIES = {MARKET_CAPITAL_FLOW_CAPABILITY, TRADING_SESSIONS_CAPABILITY}
 CAPTURE_MARKET_DATA_READY_TIME = time(15, 5)
 DAILY_SNAPSHOT_RETRY_ATTEMPTS_ENV = "QUOTEMUX_DAILY_SNAPSHOT_RETRY_ATTEMPTS"
 DAILY_SNAPSHOT_RETRY_DELAY_SECONDS_ENV = "QUOTEMUX_DAILY_SNAPSHOT_RETRY_DELAY_SECONDS"
@@ -198,6 +239,9 @@ class DefaultCapturePolicySpec:
 class CaptureRequest:
     capability_id: str
     request_identity: dict[str, object]
+    refresh_ranking: bool = False
+    refresh_sessions: bool = False
+    refresh_market_capital_flow: bool = False
 
 
 @dataclass(frozen=True)
@@ -277,7 +321,7 @@ def _default_profile_for_capability(capability_id: str) -> str:
         return PROFILE_SINGLE_ENTITY_SNAPSHOT
     if capability_id.startswith("stocks.reference."):
         return PROFILE_STOCK_REFERENCE_SNAPSHOT
-    if capability_id in {"markets.trading.sessions"}:
+    if capability_id == TRADING_SESSIONS_CAPABILITY:
         return PROFILE_TRADING_SESSIONS_SNAPSHOT
     if capability_id.startswith("stocks.finance.") or capability_id in {"stocks.ownership.shareholders.top10", "stocks.ownership.shareholders.top10_float"}:
         return PROFILE_ACTIVE_STOCKS_RECENT_REPORT_PERIODS
@@ -285,11 +329,11 @@ def _default_profile_for_capability(capability_id: str) -> str:
         return PROFILE_CORPORATE_ACTIONS_RECENT_ANNOUNCEMENTS
     if capability_id.startswith("stocks.ownership."):
         return PROFILE_OWNERSHIP_RECENT_TRADING_DAYS
-    if capability_id in {"stocks.research.reports", "stocks.research.surveys", "rankings.research.reports"}:
+    if capability_id in {"stocks.research.reports", "stocks.research.surveys", RESEARCH_REPORTS_CAPABILITY}:
         return PROFILE_RESEARCH_RECENT_DATES
-    if capability_id == "rankings.research.broker_monthly_picks":
+    if capability_id == BROKER_PICKS_CAPABILITY:
         return PROFILE_RESEARCH_RECENT_MONTHS
-    if capability_id == "markets.events.news":
+    if capability_id == NEWS_CAPABILITY:
         return PROFILE_NEWS_EVENT_UPDATE
     if capability_id.startswith("markets.") or capability_id == "concepts.indicators.money_flow.snapshot":
         return PROFILE_MARKET_RECENT_TRADING_DAYS
@@ -415,6 +459,8 @@ _CAPTURE_SCHEMA_READY = False
 _CAPTURE_SCHEMA_FAILED = False
 
 _LEGACY_CAPTURE_ENABLED_OVERRIDES = {
+    # Match the former shipped default only during provenance migration.
+    "stocks.catalog": True,
     # This was enabled before the batch endpoint became the scheduled default.
     "stocks.indicators.money_flow": True,
 }
@@ -510,6 +556,12 @@ def _ensure_capture_schema() -> bool:
                 then excluded.scope_profile
                 else capability_capture_policy.scope_profile
             end,
+            enabled = case
+                when capability_capture_policy.managed_by_default
+                    and excluded.capability_id = 'stocks.catalog'
+                then false
+                else capability_capture_policy.enabled
+            end,
             cadence = capability_capture_policy.cadence,
             updated_at = now()
         """,
@@ -558,10 +610,16 @@ def _time_from_value(value: object) -> time:
     return pd.Timestamp(value).time()
 
 
+def _require_active_capture(capability_id: str) -> None:
+    # Never route historical V1 refresh plans through the local catalog reader.
+    if get_capability_config_root(capability_id) == "stocks.catalog":
+        raise CaptureCheckpointError(LEGACY_CATALOG_REFRESH_PAUSED)
+
+
 def _policy_from_row(row: dict[str, object]) -> CapturePolicy:
     return CapturePolicy(
         capability_id=str(row["capability_id"]),
-        enabled=bool(row["enabled"]),
+        enabled=bool(row["enabled"]) and row["capability_id"] != "stocks.catalog",
         cadence=str(row["cadence"]),
         run_time=_time_from_value(row["run_time"]),
         timezone=str(row["timezone"]),
@@ -604,15 +662,72 @@ def _serialize_value(value: object) -> object:
     return value
 
 
+def _news_capture_identity(request: dict[str, object]) -> dict[str, object]:
+    try:
+        identity = news_request_identity(request)
+    except ValueError as exc:
+        raise CaptureCheckpointError(str(exc)) from exc
+    if not identity["trade_date"] or not identity["limit"]:
+        raise CaptureCheckpointError("新闻采集需要有效交易日和正的分页上限")
+    return identity
+
+
+def _ranking_capture_identity(capability_id: str, request: dict[str, object]) -> dict[str, object]:
+    selectors = {"trade_month"} if capability_id == BROKER_PICKS_CAPABILITY else {"trade_date", "start_date", "end_date"}
+    if request.keys() - (selectors | {"limit", "market_scope"}):
+        raise CaptureCheckpointError(f"{capability_id} 请求包含不支持的范围字段")
+    if request.get("market_scope", STOCK_FINANCIAL_MARKET_SCOPE) != STOCK_FINANCIAL_MARKET_SCOPE:
+        raise CaptureCheckpointError(f"{capability_id} 采集仅支持沪深范围")
+    try:
+        return ranking_request_identity(capability_id, request)
+    except ValueError as exc:
+        raise CaptureCheckpointError(str(exc)) from exc
+
+
+def _session_capture_codes(request: dict[str, object]) -> tuple[str, ...]:
+    try:
+        codes = trading_session_request_codes(request)
+    except ValueError as exc:
+        raise CaptureCheckpointError(str(exc)) from exc
+    if not codes:
+        raise CaptureCheckpointError("交易时段采集需要显式指定沪深股票代码")
+    return codes
+
+
+def _session_capture_identity(request: dict[str, object]) -> dict[str, object]:
+    codes = _session_capture_codes(request)
+    return {"codes": ",".join(codes), "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
+
+
+def _market_capital_flow_capture_identity(request: dict[str, object]) -> dict[str, str]:
+    try:
+        return market_capital_flow_identity(request, datetime.now(ZoneInfo("Asia/Shanghai")).date())
+    except ValueError as exc:
+        raise CaptureCheckpointError(str(exc)) from exc
+
+
+def _capture_scope_detail(capability_id: str) -> dict[str, str]:
+    marker = _CAPTURE_SCOPE_MARKERS.get(capability_id)
+    detail = {marker[0]: marker[1]} if marker is not None else {}
+    if capability_id in _MARKET_SCOPE_CAPABILITIES:
+        detail["market_scope"] = STOCK_FINANCIAL_MARKET_SCOPE
+    return detail
+
+
+def _has_current_capture_scope(run: CaptureRun) -> bool:
+    return all(run.detail_json.get(key) == value for key, value in _capture_scope_detail(run.capability_id).items())
+
+
 def _request_manifest(
     capability_id: str,
     planned_time: datetime,
     request_limit: int,
     requests: Sequence[CaptureRequest],
 ) -> dict[str, object]:
-    return {
+    root_capability_id = get_capability_config_root(capability_id)
+    manifest = {
         "version": 1,
-        "capability_id": get_capability_config_root(capability_id),
+        "capability_id": root_capability_id,
         "planned_time": _serialize_value(planned_time),
         "request_limit": request_limit,
         "requests": [
@@ -623,6 +738,8 @@ def _request_manifest(
             for request in requests
         ],
     }
+    manifest.update(_capture_scope_detail(root_capability_id))
+    return manifest
 
 
 def _request_manifest_sha256(manifest: dict[str, object]) -> str:
@@ -653,11 +770,20 @@ def _requests_from_manifest(
 ) -> tuple[CaptureRequest, ...]:
     if _request_manifest_sha256(manifest) != manifest_sha256:
         raise CaptureCheckpointError("persisted request manifest hash mismatch")
+    _require_active_capture(capability_id)
     version = manifest.get("version")
     if not isinstance(version, int) or isinstance(version, bool) or version != 1:
         raise CaptureCheckpointError("unsupported request manifest version")
     if manifest.get("capability_id") != get_capability_config_root(capability_id):
         raise CaptureCheckpointError("request manifest capability mismatch")
+    if capability_id == NEWS_CAPABILITY and manifest.get("news_stock_binding_scope") != NEWS_CACHE_SCOPE:
+        raise CaptureCheckpointError("新闻旧请求清单缺少当前沪深股票范围")
+    if capability_id in RANKING_CAPABILITIES and manifest.get("research_ranking_scope") != RANKING_SAMPLE_SCOPE:
+        raise CaptureCheckpointError("研究排行旧请求清单缺少当前沪深股票范围")
+    if capability_id in _MARKET_SCOPE_CAPABILITIES and any(
+        manifest.get(key) != value for key, value in _capture_scope_detail(capability_id).items()
+    ):
+        raise CaptureCheckpointError(f"{capability_id} 旧请求清单缺少当前沪深样本凭据")
     if manifest.get("planned_time") != _serialize_value(planned_time):
         raise CaptureCheckpointError("request manifest planned_time mismatch")
     rows = manifest.get("requests")
@@ -665,6 +791,8 @@ def _requests_from_manifest(
         raise CaptureCheckpointError("request manifest has invalid requests")
     if capability_id == "stocks.profile.name_history" and not rows:
         raise CaptureCheckpointError("更名历史请求清单为空")
+    if capability_id == TRADING_SESSIONS_CAPABILITY and not rows:
+        raise CaptureCheckpointError("交易时段请求清单没有显式沪深股票代码")
     request_limit = manifest.get("request_limit")
     if not isinstance(request_limit, int) or isinstance(request_limit, bool) or request_limit < 1:
         raise CaptureCheckpointError("request manifest has invalid request_limit")
@@ -676,6 +804,16 @@ def _requests_from_manifest(
             raise CaptureCheckpointError("request manifest request identity mismatch")
         if capability_id == "stocks.profile.name_history" and not stock_in_scope(request_identity.get("code")):
             raise CaptureCheckpointError("更名历史旧清单缺少有效沪深股票代码，请使用新计划")
+        if capability_id == NEWS_CAPABILITY and _news_capture_identity(request_identity) != request_identity:
+            raise CaptureCheckpointError("新闻请求清单包含未规范化的请求")
+        if capability_id in RANKING_CAPABILITIES and _ranking_capture_identity(capability_id, request_identity) != request_identity:
+            raise CaptureCheckpointError("研究排行请求清单包含未规范化的请求")
+        if capability_id == TRADING_SESSIONS_CAPABILITY and _session_capture_identity(request_identity) != request_identity:
+            raise CaptureCheckpointError("交易时段请求清单包含未规范化的请求")
+        if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
+            identity = _market_capital_flow_capture_identity(request_identity)
+            if identity != request_identity or identity["start_date"] != identity["end_date"]:
+                raise CaptureCheckpointError("市场主力资金流请求清单包含未规范化的单日请求")
         identity_key = json.dumps(request_identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if identity_key in seen_identities:
             raise CaptureCheckpointError("request manifest contains duplicate request identities")
@@ -685,6 +823,8 @@ def _requests_from_manifest(
 
 
 def _validate_capture_policy(policy: CapturePolicy) -> None:
+    if policy.enabled:
+        _require_active_capture(policy.capability_id)
     if policy.cadence not in VALID_CADENCES:
         raise ValueError(f"未知 capture 周期: {policy.cadence}")
     if policy.timezone == "":
@@ -740,6 +880,8 @@ class CapturePolicyRepository:
         return _policy_from_row(frame.iloc[0].to_dict())
 
     def update(self, policy: CapturePolicy) -> bool:
+        if policy.enabled:
+            _require_active_capture(policy.capability_id)
         if not _ensure_capture_schema():
             return False
         root_capability_id = get_capability_config_root(policy.capability_id)
@@ -1053,16 +1195,27 @@ class CaptureRunRepository:
         if not _ensure_capture_schema():
             return None
         root_capability_id = get_capability_config_root(capability_id)
+        marker = _CAPTURE_SCOPE_MARKERS.get(root_capability_id) if root_capability_id in _PLANNED_SCOPE_CAPABILITIES else None
         frame = query_dataframe(
             """
             select id, capability_id, status, planned_time, started_at, finished_at,
                    row_count, coverage_count, error_message, detail_json
             from capability_capture_runs
             where capability_id = %s and planned_time = %s
+              and (not %s or (
+                detail_json ->> 'mode' is distinct from 'repair'
+                and (status <> 'skipped' or detail_json ->> 'reason' is distinct from 'advisory_lock_busy')
+              ))
+              and (not %s or detail_json ->> cast(%s as text) = %s)
+              and (not %s or detail_json ->> 'market_scope' = %s)
             order by started_at desc, id desc
             limit 1
             """,
-            (root_capability_id, planned_time),
+            (
+                root_capability_id, planned_time, root_capability_id in _CAPTURE_SCOPE_MARKERS,
+                marker is not None, *(marker or ("", "")),
+                root_capability_id in _MARKET_SCOPE_CAPABILITIES, STOCK_FINANCIAL_MARKET_SCOPE,
+            ),
         )
         if _is_empty_dataframe(frame):
             return None
@@ -1071,27 +1224,47 @@ class CaptureRunRepository:
     def latest_for_capability(self, capability_id: str) -> CaptureRun | None:
         if not _ensure_capture_schema():
             return None
+        root_capability_id = get_capability_config_root(capability_id)
+        marker = _CAPTURE_SCOPE_MARKERS.get(root_capability_id) if root_capability_id in _PLANNED_SCOPE_CAPABILITIES else None
         frame = query_dataframe(
             """
             select id, capability_id, status, planned_time, started_at, finished_at,
                    row_count, coverage_count, error_message, detail_json
             from capability_capture_runs
             where capability_id = %s
+              and (not %s or (
+                detail_json ->> 'mode' is distinct from 'repair'
+                and (status <> 'skipped' or detail_json ->> 'reason' is distinct from 'advisory_lock_busy')
+              ))
+              and (not %s or detail_json ->> cast(%s as text) = %s)
+              and (not %s or detail_json ->> 'market_scope' = %s)
             order by started_at desc, id desc
             limit 1
             """,
-            (get_capability_config_root(capability_id),),
+            (
+                root_capability_id, root_capability_id in _CAPTURE_SCOPE_MARKERS,
+                marker is not None, *(marker or ("", "")),
+                root_capability_id in _MARKET_SCOPE_CAPABILITIES, STOCK_FINANCIAL_MARKET_SCOPE,
+            ),
         )
         return None if _is_empty_dataframe(frame) else _run_from_row(frame.iloc[0].to_dict())
 
     def count_failed_for_retry_day(self, capability_id: str, retry_day: str, planned_time: datetime) -> int:
         if not _ensure_capture_schema():
             return 0
+        root_capability_id = get_capability_config_root(capability_id)
+        marker = _CAPTURE_SCOPE_MARKERS.get(root_capability_id)
         frame = query_dataframe(
             """
             select count(*) as run_count
             from capability_capture_runs
             where capability_id = %s and status in ('failed', 'partial')
+              and (not %s or (
+                detail_json ->> %s::text = %s
+                and detail_json ->> 'mode' is distinct from 'repair'
+              ))
+              and (not %s or detail_json ->> 'market_scope' = %s)
+              and (not %s or planned_time = %s)
               -- Match _has_pending_request_checkpoint. Missing evidence counts as failure.
               and (
                 status = 'partial'
@@ -1111,7 +1284,11 @@ class CaptureRunRepository:
               ) is not true
               and (detail_json ->> 'retry_day' = %s or (planned_time = %s and detail_json ->> 'retry_day' is null))
             """,
-            (get_capability_config_root(capability_id), retry_day, planned_time),
+            (
+                root_capability_id, marker is not None, *(marker or ("", "")),
+                root_capability_id in _MARKET_SCOPE_CAPABILITIES, STOCK_FINANCIAL_MARKET_SCOPE,
+                root_capability_id in _PLANNED_SCOPE_CAPABILITIES, planned_time, retry_day, planned_time,
+            ),
         )
         if _is_empty_dataframe(frame):
             return 0
@@ -1351,6 +1528,12 @@ class CaptureRunRepository:
 class CaptureRequestPlanRepository:
     """Store one immutable, ordered request plan for a bounded scheduled capture."""
 
+    @staticmethod
+    def _storage_capability_id(root_capability_id: str) -> str:
+        # Preserve historical manifests at their original immutable keys.
+        marker = _CAPTURE_SCOPE_MARKERS.get(root_capability_id)
+        return f"{root_capability_id}:{marker[1]}" if marker is not None else root_capability_id
+
     def get(self, capability_id: str, planned_time: datetime) -> CaptureRequestPlan | None:
         if not _ensure_capture_schema():
             raise RuntimeError("capture schema 初始化失败")
@@ -1362,7 +1545,7 @@ class CaptureRequestPlanRepository:
             where capability_id = %s and planned_time = %s
             limit 1
             """,
-            (root_capability_id, planned_time),
+            (self._storage_capability_id(root_capability_id), planned_time),
         )
         if _is_empty_dataframe(frame):
             return None
@@ -1373,7 +1556,7 @@ class CaptureRequestPlanRepository:
         if not isinstance(manifest, dict):
             raise CaptureCheckpointError("persisted request manifest is not an object")
         return CaptureRequestPlan(
-            capability_id=str(row["capability_id"]),
+            capability_id=root_capability_id,
             planned_time=_datetime_from_value(row["planned_time"]),
             manifest=manifest,
             manifest_sha256=str(row["manifest_sha256"]),
@@ -1391,7 +1574,7 @@ class CaptureRequestPlanRepository:
             on conflict (capability_id, planned_time) do nothing
             """,
             (
-                root_capability_id,
+                self._storage_capability_id(root_capability_id),
                 plan.planned_time,
                 Jsonb(plan.manifest),
                 plan.manifest_sha256,
@@ -1732,6 +1915,26 @@ def _cached_coverages(capability_id: str, request_identity: dict[str, object]) -
                 continue
             if coverage.time_end < time_start or coverage.time_start > time_end:
                 continue
+            if capability_id in _CONCEPT_FLOW_CAPABILITIES:
+                if coverage.row_count <= 0:
+                    continue
+                if not coverage.source_json.get("concept_flow_actual_days"):
+                    # Old coverage recorded requested bounds even for sparse results.
+                    # Reconstruct only the dates backed by usable, unexpired rows.
+                    concept = request_identity.get("concept_id", "")
+                    prefix = build_scope_identity(request_identity, ("concept_id",)) if concept else ""
+                    payloads = get_postgres_cache_store().rows.read(
+                        capability_id, max(time_start, coverage.time_start), min(time_end, coverage.time_end),
+                        _policy_ignores_ttl(policy), prefix,
+                    )
+                    days = {
+                        build_time_key(row, policy.time_field) for row in payloads
+                        if row.get("scope") == request_identity.get("scope")
+                        and (not concept or row.get("concept_id") == concept)
+                        and any(row.get(field) is not None for field in ("inflow", "outflow", "net_inflow"))
+                    }
+                    coverage_ranges.extend(CacheMissingRange(day, day) for day in sorted(days))
+                    continue
             coverage_ranges.append(
                 CacheMissingRange(
                     max(time_start, coverage.time_start),
@@ -1920,29 +2123,6 @@ def _report_period_missing_periods(capability_id: str, request_identity: dict[st
             if range_start <= expected_date <= range_end:
                 missing_periods.append(expected_date.replace("-", ""))
     return tuple(dict.fromkeys(missing_periods))
-
-
-def _month_first_days(months: Sequence[str]) -> tuple[str, ...]:
-    values: list[str] = []
-    for month_text in months:
-        if len(month_text) != 6 or not month_text.isdigit():
-            continue
-        values.append(f"{month_text[:4]}-{month_text[4:6]}-01")
-    return tuple(values)
-
-
-def _missing_months(capability_id: str, months: Sequence[str]) -> tuple[str, ...]:
-    expected_days = _month_first_days(months)
-    if expected_days == ():
-        return ()
-    missing_ranges = _date_missing_ranges(capability_id, {"start_date": expected_days[0], "end_date": expected_days[-1]}, expected_days)
-    missing_days: list[str] = []
-    for range_start, range_end in missing_ranges:
-        for expected_day in expected_days:
-            if range_start <= expected_day <= range_end:
-                missing_days.append(expected_day)
-    missing_months = [item[:4] + item[5:7] for item in missing_days]
-    return tuple(dict.fromkeys(missing_months))
 
 
 def _append_missing_range_requests(
@@ -2225,11 +2405,11 @@ def _recent_months(window_count: int, now: datetime) -> tuple[str, ...]:
 
 
 def _catalog_snapshot_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
+    _require_active_capture(capability_id)
     start_date, end_date = _date_window(policy, now)
     identities = {
         "futures.contracts.catalog": {"codes": [], "include_expired": False},
         "futures.contracts.main_mapping": {"codes": []},
-        "stocks.catalog": {"codes": [], "name": "", "exchange": "", "list_status": "", "include_delisted": True, "limit": 10000, "offset": 0, "refresh": True},
         "stocks.catalog.archive": {"trade_date": end_date, "code": "", "name": "", "industry": "", "area": "", "limit": 10000, "offset": 0},
         "indexes.catalog": {"category": "", "market": "", "publisher": "", "status": "active", "limit": 10000, "offset": 0},
         "concepts.catalog": {"category": "", "market": "", "status": "active", "limit": 10000, "offset": 0},
@@ -2267,6 +2447,29 @@ def _single_entity_snapshot_requests(policy: CapturePolicy, capability_id: str, 
     return ()
 
 
+def _market_capital_flow_requests(policy: CapturePolicy, now: datetime) -> tuple[CaptureRequest, ...]:
+    latest_day = now.date() if now.time() >= CAPTURE_MARKET_DATA_READY_TIME else now.date() - timedelta(days=1)
+    recent_days = _recent_trading_days(policy.window_count, now)
+    first_day = latest_day - timedelta(days=policy.window_count - 1)
+    if recent_days:
+        first_day = min(first_day, date.fromisoformat(recent_days[0]))
+    start, end = first_day.isoformat(), latest_day.isoformat()
+    closed = market_capital_flow_closed_days(start, end)
+    days = {
+        (first_day + timedelta(days=offset)).isoformat()
+        for offset in range((latest_day - first_day).days + 1)
+    } - closed
+    if not days:
+        return ()
+    identity = market_capital_flow_identity({"start_date": start, "end_date": end})
+    read = get_postgres_cache_store().read(MARKET_CAPITAL_FLOW_CAPABILITY, identity)
+    observed = market_capital_flow_rows(read.items, start, end, closed)
+    return tuple(
+        CaptureRequest(MARKET_CAPITAL_FLOW_CAPABILITY, market_capital_flow_identity({"trade_date": day}))
+        for day in sorted(days - observed.keys(), reverse=True)
+    )
+
+
 def _market_recent_trading_day_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
     start_date, end_date = _date_window(policy, now)
     recent_days = _recent_trading_days(policy.window_count, now)
@@ -2278,7 +2481,6 @@ def _market_recent_trading_day_requests(policy: CapturePolicy, capability_id: st
             if _single_date_missing(capability_id, {"trade_date": trade_date, **request_scope})
         )
     identities = {
-        "markets.indicators.main_capital_flow": {"trade_date": "", "start_date": start_date, "end_date": end_date},
         "markets.connect.capital_flow": {"trade_date": "", "start_date": start_date, "end_date": end_date},
         "markets.connect.quotas": {"trade_date": "", "start_date": start_date, "end_date": end_date, "market_type": ""},
         "markets.connect.active_top10": {"trade_date": "", "start_date": start_date, "end_date": end_date, "market_type": "", "limit": 10000},
@@ -2502,11 +2704,11 @@ def _research_date_requests(policy: CapturePolicy, capability_id: str, now: date
     if recent_days == ():
         return ()
     start_date, end_date = recent_days[0], recent_days[-1]
-    if capability_id == "rankings.research.reports":
-        requests: list[CaptureRequest] = []
-        request_identity = {"trade_date": "", "start_date": start_date, "end_date": end_date, "limit": 10000}
-        _append_missing_range_requests(requests, capability_id, request_identity, recent_days)
-        return tuple(requests)
+    if capability_id == RESEARCH_REPORTS_CAPABILITY:
+        ranges = ((end_date, end_date),) if start_date == end_date else ((end_date, end_date), (start_date, end_date))
+        return _missing_ranking_samples(
+            capability_id, tuple({"start_date": first, "end_date": last} for first, last in ranges),
+        )
     trading_days = _recent_trading_days(1, now)
     codes = _active_stock_codes(trading_days[-1]) if trading_days != () else ()
     builders = {
@@ -2524,10 +2726,22 @@ def _research_date_requests(policy: CapturePolicy, capability_id: str, now: date
 
 
 def _research_month_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
-    if capability_id != "rankings.research.broker_monthly_picks":
+    if capability_id != BROKER_PICKS_CAPABILITY:
         return ()
-    recent_months = _recent_months(policy.window_count, now)
-    return tuple(CaptureRequest(capability_id, {"trade_month": month_text, "limit": 10000}) for month_text in _missing_months(capability_id, recent_months))
+    return _missing_ranking_samples(
+        capability_id, tuple({"trade_month": month} for month in _recent_months(policy.window_count, now)),
+    )
+
+
+def _missing_ranking_samples(capability_id: str, selections: Sequence[dict[str, object]]) -> tuple[CaptureRequest, ...]:
+    store = get_postgres_cache_store()
+    requests: list[CaptureRequest] = []
+    for selection in selections:
+        identity = ranking_request_identity(capability_id, {**selection, "limit": RANKING_CAPTURE_LIMIT})
+        read = store.read(capability_id, identity)
+        if not read.hit or not read.items:
+            requests.append(CaptureRequest(capability_id, identity))
+    return tuple(requests)
 
 
 def _stock_reference_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
@@ -2538,54 +2752,25 @@ def _stock_reference_requests(policy: CapturePolicy, capability_id: str, now: da
     return ()
 
 
-def _trading_session_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
-    if capability_id == "markets.trading.sessions":
-        return (CaptureRequest(capability_id, {"codes": ""}),)
-    return ()
-
-
 def _news_event_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
-    if capability_id != "markets.events.news":
+    if capability_id != NEWS_CAPABILITY:
         return ()
-    recent_days = _recent_calendar_days(policy.window_count, now)
+    store = get_postgres_cache_store()
+    candidates = (
+        news_request_identity({"trade_date": day, "limit": 10000, "include_sources": True})
+        for day in _recent_calendar_days(policy.window_count, now)
+    )
     return tuple(
-        CaptureRequest(
-            capability_id,
-            {
-                "trade_date": trade_date,
-                "announcement_date": "",
-                "crawl_date": "",
-                "stock_code": "",
-                "event_type": "",
-                "min_importance_score": None,
-                "sort_by": "announcement_time",
-                "limit": 10000,
-                "offset": 0,
-                "include_sources": True,
-                "include_content_text": False,
-            },
-        )
-        for trade_date in recent_days
-        if _single_point_missing(
-            capability_id,
-            {
-                "trade_date": trade_date,
-                "announcement_date": "",
-                "crawl_date": "",
-                "stock_code": "",
-                "event_type": "",
-                "min_importance_score": None,
-                "sort_by": "announcement_time",
-                "limit": 10000,
-                "offset": 0,
-                "include_sources": True,
-                "include_content_text": False,
-            },
-        )
+        CaptureRequest(capability_id, identity) for identity in candidates if not store.read(capability_id, identity).hit
     )
 
 
 def build_capture_requests(policy: CapturePolicy, now: datetime) -> tuple[CaptureRequest, ...]:
+    _require_active_capture(policy.capability_id)
+    if policy.capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
+        return _market_capital_flow_requests(policy, now)
+    if policy.capability_id == TRADING_SESSIONS_CAPABILITY:
+        raise CaptureCheckpointError("交易时段采集需要显式指定沪深股票代码")
     if policy.capability_id == "futures.quotes.main_continuous.1m":
         return (CaptureRequest(policy.capability_id, {"overlap_days": max(1, policy.window_count)}),)
     if policy.scope_profile == PROFILE_ACTIVE_STOCKS_RECENT_TRADING_DAYS and policy.capability_id in {"stocks.quotes.daily", "stocks.quotes.intraday"}:
@@ -2629,8 +2814,6 @@ def build_capture_requests(policy: CapturePolicy, now: datetime) -> tuple[Captur
         return _research_date_requests(policy, policy.capability_id, now)
     if policy.scope_profile == PROFILE_RESEARCH_RECENT_MONTHS:
         return _research_month_requests(policy, policy.capability_id, now)
-    if policy.scope_profile == PROFILE_TRADING_SESSIONS_SNAPSHOT:
-        return _trading_session_requests(policy, policy.capability_id, now)
     if policy.scope_profile == PROFILE_STOCK_REFERENCE_SNAPSHOT:
         return _stock_reference_requests(policy, policy.capability_id, now)
     if policy.scope_profile == PROFILE_NEWS_EVENT_UPDATE:
@@ -2683,12 +2866,14 @@ def _scheduled_time(policy: CapturePolicy, now: datetime) -> datetime | None:
 
 
 def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datetime) -> bool:
-    if not policy.enabled:
+    if not policy.enabled or policy.capability_id == "stocks.catalog":
         return False
     planned_time = _scheduled_time(policy, now)
     if planned_time is None:
         return False
     previous = runs.latest_for_planned_time(policy.capability_id, planned_time)
+    if previous is not None and not _has_current_capture_scope(previous):
+        return True
     if policy.capability_id == "concepts.quotes.daily" and previous is not None and previous.status == CAPTURE_SUCCESS:
         try:
             return not _has_scheduled_concept_quote_coverage(previous)
@@ -2707,6 +2892,7 @@ def _has_pending_request_checkpoint(run: CaptureRun) -> bool:
     partial_batches = detail.get("partial_batches")
     return (
         run.status == CAPTURE_PARTIAL
+        and _has_current_capture_scope(run)
         and detail.get("mode") == "scheduled"
         and isinstance(detail.get("request_manifest_sha256"), str)
         and type(detail.get("request_total")) is int
@@ -2767,16 +2953,11 @@ RUNTIME_METHODS: dict[str, tuple[str, str]] = {
     "markets.connect.capital_flow": ("markets", "get_connect_capital_flow"),
     "markets.connect.quotas": ("markets", "get_connect_quotas"),
     "markets.events.block_trades": ("markets", "get_block_trades"),
-    "markets.indicators.main_capital_flow": ("markets", "get_main_capital_flow"),
     "markets.participants.dragon_tiger": ("markets", "get_dragon_tiger"),
     "markets.participants.dragon_tiger.institutions": ("markets", "get_dragon_tiger_institutions"),
     "markets.participants.hot_money": ("markets", "get_hot_money"),
     "markets.participants.hot_money.details": ("markets", "get_hot_money_details"),
     "markets.trading.open_auctions": ("markets", "get_open_auctions"),
-    "markets.trading.sessions": ("markets", "get_sessions"),
-    "rankings.research.broker_monthly_picks": ("rankings", "get_broker_monthly_picks"),
-    "rankings.research.reports": ("rankings", "get_research_reports"),
-    "stocks.catalog": ("stocks", "get_catalog"),
     "stocks.catalog.archive": ("stocks", "get_archive"),
     "stocks.corporate_actions.dividends": ("stocks", "get_dividends"),
     "stocks.corporate_actions.repurchases": ("stocks", "get_repurchases"),
@@ -2995,7 +3176,7 @@ class QuoteMuxCaptureJob:
         runs: list[dict[str, object]] = []
         due_policies: list[tuple[CapturePolicy, datetime]] = []
         for policy in self._policies.list():
-            if not policy.enabled:
+            if not policy.enabled or policy.capability_id == "stocks.catalog":
                 continue
             latest_for_capability = getattr(self._runs, "latest_for_capability", None)
             try:
@@ -3055,6 +3236,7 @@ class QuoteMuxCaptureJob:
         deadline_monotonic: float | None = None, automatic_retry: bool = False,
     ) -> dict[str, object]:
         root_capability_id = get_capability_config_root(capability_id)
+        _require_active_capture(root_capability_id)
         policy = self._get_policy(root_capability_id)
         detail = {"mode": "scheduled"}
         if due_owner is not None:
@@ -3062,8 +3244,11 @@ class QuoteMuxCaptureJob:
             if root_capability_id != "concepts.quotes.daily" or planned_time is None:
                 raise ValueError("capture owner is only supported for scheduled concept daily quotes")
             detail["due_capture_owner"] = due_owner
-        actual_planned_time = planned_time or self._now_provider().replace(tzinfo=None)
-        retry_day = _policy_local_now(policy, self._now_provider()).date().isoformat()
+        now = self._now_provider()
+        local_now = _policy_local_now(policy, now)
+        default_time = local_now if root_capability_id in RANKING_CAPABILITIES | {MARKET_CAPITAL_FLOW_CAPABILITY} else now
+        actual_planned_time = planned_time or default_time.replace(tzinfo=None)
+        retry_day = local_now.date().isoformat()
         if automatic_retry:
             detail["automatic_retry"] = True
             detail["retry_day"] = retry_day
@@ -3072,7 +3257,7 @@ class QuoteMuxCaptureJob:
             if callable(count_failed) and count_failed(root_capability_id, retry_day, actual_planned_time) >= 2:
                 latest_for_capability = getattr(self._runs, "latest_for_capability", None)
                 previous = latest_for_capability(root_capability_id) if callable(latest_for_capability) else None
-                if previous is not None and previous.status == CAPTURE_FAILED:
+                if previous is not None and previous.status == CAPTURE_FAILED and _has_current_capture_scope(previous):
                     return self._run_to_dict(previous)
                 return {
                     "capability_id": root_capability_id,
@@ -3104,6 +3289,7 @@ class QuoteMuxCaptureJob:
 
     def resume_capture_checkpoint(self, capability_id: str, source_run_id: int) -> dict[str, object]:
         root_capability_id = get_capability_config_root(capability_id)
+        _require_active_capture(root_capability_id)
         lock = self._locks.create(root_capability_id)
         if not lock.acquire():
             raise CaptureCheckpointError("capture checkpoint capability lock is busy")
@@ -3112,6 +3298,8 @@ class QuoteMuxCaptureJob:
             source_run = self._runs.get_by_id(source_run_id)
             if source_run is None or source_run.capability_id != root_capability_id:
                 raise CaptureCheckpointError("source run does not exist for this capability")
+            if not _has_current_capture_scope(source_run):
+                raise CaptureCheckpointError(f"{root_capability_id} 旧断点缺少当前沪深股票范围，请使用新计划")
             if source_run.detail_json.get("request_manifest_sha256") is None:
                 raise CaptureCheckpointError("source run has no immutable request manifest")
             if source_run.status != CAPTURE_PARTIAL or source_run.detail_json.get("mode") != "scheduled":
@@ -3148,7 +3336,8 @@ class QuoteMuxCaptureJob:
                 raise CaptureCheckpointError("source run checkpoint window size is invalid")
             if checkpoint_request_limit != manifest_request_limit:
                 raise CaptureCheckpointError("source run request_limit does not match its manifest")
-            if request_next != min(request_total, request_start + manifest_request_limit):
+            window_end = min(request_total, request_start + manifest_request_limit)
+            if request_next > window_end or (root_capability_id not in _CHECKPOINT_GAP_FIELDS and request_next != window_end):
                 raise CaptureCheckpointError("source run checkpoint window size is inconsistent")
             if completed != request_next - request_start or detail.get("failed_batches"):
                 raise CaptureCheckpointError("source run checkpoint completion is inconsistent")
@@ -3165,6 +3354,8 @@ class QuoteMuxCaptureJob:
                     or parent.capability_id != root_capability_id
                     or parent.planned_time != source_run.planned_time
                     or parent.status != CAPTURE_PARTIAL
+                    or not _has_current_capture_scope(parent)
+                    or (root_capability_id in _CHECKPOINT_GAP_FIELDS and not _has_pending_request_checkpoint(parent))
                     or parent.detail_json.get("request_manifest_sha256") != plan.manifest_sha256
                     or parent.detail_json.get("request_next_index") != request_start
                     or parent.detail_json.get("request_total") != request_total
@@ -3205,13 +3396,15 @@ class QuoteMuxCaptureJob:
     @staticmethod
     def repair_fingerprint(dataset: str, scope: dict[str, object], dataset_version: str = "") -> str:
         root_capability_id = get_capability_config_root(dataset)
-        canonical_scope, actual_dataset_version = _repair_scope_and_version(scope, dataset_version)
-        canonical_scope = _normalize_repair_scope_for_capability(root_capability_id, canonical_scope)
+        canonical_scope, actual_dataset_version = _repair_scope_and_version(root_capability_id, scope, dataset_version)
         if root_capability_id == "futures.quotes.back_adjusted_continuous.1m":
             canonical_scope = QuoteMuxCaptureJob._validate_back_adjusted_repair_scope(canonical_scope)
         payload_data = {"dataset": root_capability_id, "dataset_version": actual_dataset_version, "scope": canonical_scope}
         if root_capability_id == "stocks.quotes.intraday":
             payload_data["write_receipt"] = "stock_1m_code_day_v1"
+        marker = _CAPTURE_SCOPE_MARKERS.get(root_capability_id)
+        if marker is not None:
+            payload_data["write_receipt"] = marker[1]
         payload = json.dumps(
             payload_data,
             ensure_ascii=False,
@@ -3229,9 +3422,9 @@ class QuoteMuxCaptureJob:
     ) -> dict[str, object]:
         """Run one explicit, idempotent repair through the existing capture executor."""
         root_capability_id = get_capability_config_root(dataset)
+        _require_active_capture(root_capability_id)
         policy = self._get_policy(root_capability_id)
-        canonical_scope, actual_dataset_version = _repair_scope_and_version(scope, dataset_version)
-        canonical_scope = _normalize_repair_scope_for_capability(root_capability_id, canonical_scope)
+        canonical_scope, actual_dataset_version = _repair_scope_and_version(root_capability_id, scope, dataset_version)
         if root_capability_id == "futures.quotes.back_adjusted_continuous.1m":
             canonical_scope = self._validate_back_adjusted_repair_scope(canonical_scope)
         fingerprint = self.repair_fingerprint(root_capability_id, canonical_scope, actual_dataset_version)
@@ -3262,6 +3455,21 @@ class QuoteMuxCaptureJob:
             if locked_precondition is not None:
                 locked_precondition()
             existing = self._runs.latest_success_for_repair_fingerprint(root_capability_id, fingerprint)
+            if existing is not None and root_capability_id in _CAPTURE_SCOPE_MARKERS:
+                read = self._cache_store.read(root_capability_id, canonical_scope) if _has_current_capture_scope(existing) else None
+                if read is None or not read.hit or (root_capability_id in RANKING_CAPABILITIES and not read.items):
+                    existing = None
+                elif root_capability_id == TRADING_SESSIONS_CAPABILITY and not trading_session_payloads(
+                    read.items, trading_session_request_codes(canonical_scope),
+                ):
+                    existing = None
+                elif root_capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
+                    start, end = canonical_scope["start_date"], canonical_scope["end_date"]
+                    closed = market_capital_flow_closed_days(start, end)
+                    expected = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1 - len(closed)
+                    rows = market_capital_flow_rows(read.items, start, end, closed)
+                    if len(rows) != expected or len(rows) != len(read.items):
+                        existing = None
             if existing is not None:
                 lock.release()
                 return {**self._run_to_dict(existing), "repair_reused": True}
@@ -3278,7 +3486,12 @@ class QuoteMuxCaptureJob:
                 request_scope = {**canonical_scope, "_repair_dataset_version": actual_dataset_version}
             return self._run_capture_requests(
                 policy,
-                (CaptureRequest(root_capability_id, request_scope),),
+                (CaptureRequest(
+                    root_capability_id, request_scope,
+                    refresh_ranking=root_capability_id in RANKING_CAPABILITIES,
+                    refresh_sessions=root_capability_id == TRADING_SESSIONS_CAPABILITY,
+                    refresh_market_capital_flow=root_capability_id == MARKET_CAPITAL_FLOW_CAPABILITY,
+                ),),
                 detail,
                 planned_time,
                 lock,
@@ -3306,16 +3519,19 @@ class QuoteMuxCaptureJob:
         acquired_lock: object | None = None,
         *, deadline_monotonic: float | None = None,
     ) -> dict[str, object]:
+        _require_active_capture(policy.capability_id)
         actual_planned_time = planned_time or self._now_provider().replace(tzinfo=None)
         scheduled_official_calendar = (
             policy.capability_id == "markets.calendar.trading" and run_detail.get("mode") == "scheduled" and requests is None
         )
         scheduled_concept_quotes = policy.capability_id == "concepts.quotes.daily" and run_detail.get("mode") == "scheduled"
+        gap_field = _CHECKPOINT_GAP_FIELDS.get(policy.capability_id) if run_detail.get("mode") == "scheduled" else None
         if scheduled_concept_quotes:
             run_detail = {
                 **run_detail, "market_scope": CONCEPT_VALUE_MARKET_SCOPE,
                 "scheduled_concept_quote_coverage_version": _SCHEDULED_CONCEPT_QUOTE_COVERAGE_VERSION,
             }
+        run_detail = {**run_detail, **_capture_scope_detail(policy.capability_id)}
         lock = acquired_lock or self._locks.create(policy.capability_id)
         if acquired_lock is None and not lock.acquire():
             run = self._create_finished_run(policy, actual_planned_time, CAPTURE_SKIPPED, 0, 0, "", {"reason": "advisory_lock_busy"})
@@ -3332,7 +3548,11 @@ class QuoteMuxCaptureJob:
                     except CaptureCheckpointError:
                         # Keep the original receipt intact and run a fresh scoped window.
                         pass
-            planning_time = actual_planned_time if scheduled_official_calendar else self._now_provider()
+            planning_time = (
+                actual_planned_time
+                if scheduled_official_calendar or policy.capability_id in RANKING_CAPABILITIES | {MARKET_CAPITAL_FLOW_CAPABILITY}
+                else self._now_provider()
+            )
             all_requests: tuple[CaptureRequest, ...]
             if requests is not None:
                 all_requests = tuple(requests)
@@ -3343,7 +3563,7 @@ class QuoteMuxCaptureJob:
                 run_detail.get("mode") == "scheduled"
                 and run_detail.get("checkpoint_window") is not True
                 and requests is None
-                and (deadline_monotonic is not None or policy.capability_id == "concepts.members")
+                and (deadline_monotonic is not None or policy.capability_id == "concepts.members" or gap_field is not None)
             ):
                 plan = self._request_plans.get(policy.capability_id, actual_planned_time)
                 if scheduled_official_calendar:
@@ -3383,7 +3603,11 @@ class QuoteMuxCaptureJob:
                 )
                 if not scheduled_official_calendar:
                     previous = self._runs.latest_for_planned_time(policy.capability_id, actual_planned_time)
-                    if previous is not None and previous.status == CAPTURE_SUCCESS and plan is not None and previous.detail_json.get("request_manifest_sha256") != plan.manifest_sha256:
+                    if (
+                        previous is not None and previous.status == CAPTURE_SUCCESS
+                        and _has_current_capture_scope(previous)
+                        and previous.detail_json.get("request_manifest_sha256") != plan.manifest_sha256
+                    ):
                         raise CaptureCheckpointError("capture success does not match its request plan")
                 if scheduled_official_calendar:
                     years = calendar_year_requests(tuple(request.request_identity for request in all_requests))
@@ -3423,7 +3647,11 @@ class QuoteMuxCaptureJob:
                         and policy.capability_id not in {"markets.calendar.trading", "concepts.members"}
                         else None
                     ),
+                    request_manifest_sha256=plan.manifest_sha256 if plan is not None else None,
                 )
+            prior_gaps = self._checkpoint_gaps(
+                policy.capability_id, gap_field, actual_planned_time, run_detail.get("request_manifest_sha256"), checkpoint,
+            ) if gap_field is not None else ()
             starting_detail = {"phase": "执行中", **run_detail, **checkpoint}
             run = self._runs.create(policy.capability_id, CAPTURE_RUNNING, actual_planned_time, starting_detail)
             update_progress = getattr(self._runs, "update_progress", None)
@@ -3463,10 +3691,18 @@ class QuoteMuxCaptureJob:
             if result.deferred_request_index is not None:
                 checkpoint = {**checkpoint, "request_next_index": result.deferred_request_index}
                 starting_detail = {**starting_detail, **checkpoint}
-            if (
+            checkpoint_pending = (
                 checkpoint.get("request_next_index", 0) < checkpoint.get("request_total", 0)
                 and not result.failed_batches
-            ):
+            )
+            if gap_field is not None:
+                unresolved_gaps = (*prior_gaps, *result.partial_batches)
+                if checkpoint_pending and unresolved_gaps:
+                    run_detail = {**run_detail, gap_field: list(unresolved_gaps)}
+                    result = replace(result, partial_batches=())
+                else:
+                    result = replace(result, partial_batches=unresolved_gaps)
+            if checkpoint_pending:
                 next_index = int(checkpoint["request_next_index"])
                 result = CaptureExecutionResult(
                     result.row_count,
@@ -3540,12 +3776,44 @@ class QuoteMuxCaptureJob:
             policy, build_capture_requests(policy, policy_now), scheduled_concept_quotes=policy.capability_id == "concepts.quotes.daily",
         )
 
+    def _checkpoint_gaps(
+        self,
+        capability_id: str,
+        gap_field: str,
+        planned_time: datetime,
+        manifest_sha256: object,
+        checkpoint: dict[str, int],
+    ) -> tuple[dict[str, object], ...]:
+        if checkpoint.get("request_start_index", 0) == 0:
+            return ()
+        parent_id = checkpoint.get("checkpoint_source_run_id")
+        parent = self._runs.get_by_id(parent_id) if parent_id is not None else None
+        if (
+            parent is None
+            or parent.capability_id != capability_id
+            or parent.planned_time != planned_time
+            or not _has_pending_request_checkpoint(parent)
+            or parent.detail_json.get("request_manifest_sha256") != manifest_sha256
+            or parent.detail_json.get("request_next_index") != checkpoint["request_start_index"]
+        ):
+            raise CaptureCheckpointError(f"{capability_id} 请求窗口缺少连续的当前断点")
+        gaps = parent.detail_json.get(gap_field, [])
+        if not isinstance(gaps, list) or any(
+            not isinstance(gap, dict)
+            or not isinstance(gap.get("request_identity"), dict)
+            or not isinstance(gap.get("error"), str)
+            for gap in gaps
+        ):
+            raise CaptureCheckpointError(f"{capability_id} 断点的待解决批次凭据无效")
+        return tuple(gaps)
+
     def _request_checkpoint_window(
         self,
         policy: CapturePolicy,
         planned_time: datetime,
         requests: Sequence[CaptureRequest],
         request_limit: int | None = None,
+        request_manifest_sha256: str | None = None,
     ) -> tuple[tuple[CaptureRequest, ...], dict[str, int]]:
         """Bound long captures; minute gaps are rebuilt from facts on each retry."""
         all_requests = tuple(requests)
@@ -3563,6 +3831,21 @@ class QuoteMuxCaptureJob:
             return all_requests, {"request_total": len(all_requests), "request_start_index": 0, "request_next_index": len(all_requests)}
         previous = self._runs.latest_for_planned_time(policy.capability_id, planned_time)
         previous_detail = previous.detail_json if previous is not None and previous.status == CAPTURE_PARTIAL else {}
+        scoped_checkpoint = policy.capability_id in _CHECKPOINT_GAP_FIELDS
+        if scoped_checkpoint:
+            if (
+                previous is not None and previous.status in {CAPTURE_PARTIAL, CAPTURE_FAILED}
+                and request_manifest_sha256 is not None
+                and _has_current_capture_scope(previous)
+                and previous.detail_json.get("request_manifest_sha256") == request_manifest_sha256
+                and (
+                    previous.status == CAPTURE_FAILED
+                    or previous.detail_json.get("request_next_index") != len(all_requests)
+                )
+            ):
+                previous_detail = previous.detail_json
+            else:
+                previous_detail = {}
         previous_start = previous_detail.get("request_start_index")
         previous_next = previous_detail.get("request_next_index")
         previous_total = previous_detail.get("request_total")
@@ -3582,6 +3865,8 @@ class QuoteMuxCaptureJob:
             and previous_next > previous_start
             and not previous_detail.get("failed_batches")
         )
+        if scoped_checkpoint and previous is not None:
+            has_contiguous_checkpoint = has_contiguous_checkpoint and _has_pending_request_checkpoint(previous)
         retry_window_start = (
             previous_start
             if isinstance(previous_start, int)
@@ -3589,7 +3874,8 @@ class QuoteMuxCaptureJob:
             and isinstance(previous_next, int)
             and not isinstance(previous_next, bool)
             and previous_total == len(all_requests)
-            and 0 <= previous_start < previous_next <= len(all_requests)
+            and 0 <= previous_start <= previous_next <= len(all_requests)
+            and (scoped_checkpoint or previous_start < previous_next)
             else 0
         )
         start_index = previous_next if has_contiguous_checkpoint else retry_window_start
@@ -3602,7 +3888,13 @@ class QuoteMuxCaptureJob:
             "request_limit": request_limit,
         }
         if start_index > 0 and previous is not None:
-            checkpoint["checkpoint_source_run_id"] = previous.id
+            if scoped_checkpoint and not has_contiguous_checkpoint:
+                parent_id = previous_detail.get("checkpoint_source_run_id")
+                if type(parent_id) is not int:
+                    raise CaptureCheckpointError(f"{policy.capability_id} 重试窗口缺少之前的断点")
+                checkpoint["checkpoint_source_run_id"] = parent_id
+            else:
+                checkpoint["checkpoint_source_run_id"] = previous.id
         return selected, checkpoint
 
     def _execute_requests(
@@ -3614,6 +3906,9 @@ class QuoteMuxCaptureJob:
         deadline_monotonic: float | None = None,
         request_start_index: int = 0,
     ) -> CaptureExecutionResult:
+        _require_active_capture(policy.capability_id)
+        for request in requests:
+            _require_active_capture(request.capability_id)
         if policy.capability_id == "markets.calendar.trading" and (
             not requests or any(CALENDAR_AUTHORITY_KEY in request.request_identity for request in requests)
         ):
@@ -3683,15 +3978,16 @@ class QuoteMuxCaptureJob:
                     and isinstance(diagnostics, dict)
                 ):
                     failed_batch["diagnostics"] = diagnostics
-                failed_batches.append(failed_batch)
+                if request.capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
+                    partial_batches.append(failed_batch)
+                else:
+                    failed_batches.append(failed_batch)
             if on_progress is not None:
                 on_progress(completed, row_count, coverage_count, len(partial_batches), len(failed_batches))
         if policy.capability_id == "stocks.quotes.intraday" and requests != () and row_count == 0 and partial_batches == () and failed_batches == ():
             failed_batches.append({"request_identity": {}, "error": "股票 1m 分钟线本轮未获取到任何数据"})
         if policy.capability_id == "stocks.quotes.intraday" and row_count > 0 and coverage_count == 0:
             failed_batches.append({"request_identity": {}, "error": "股票 1m 分钟线本轮未写入 fact.stock_bar_1m"})
-        if policy.capability_id == "stocks.catalog" and requests != () and row_count == 0:
-            failed_batches.append({"request_identity": {}, "error": "股票目录权威刷新未返回任何数据"})
         if policy.capability_id in {"concepts.quotes.daily", "boards.quotes.daily", "indexes.quotes.daily"} and requests != () and row_count == 0:
             failed_batches.append({"request_identity": {}, "error": f"{policy.capability_id} 本轮未获取到任何数据"})
         if policy.capability_id in {"concepts.quotes.daily", "boards.quotes.daily"} and row_count > 0 and coverage_count == 0:
@@ -3760,6 +4056,13 @@ class QuoteMuxCaptureJob:
         requests: Sequence[CaptureRequest],
     ) -> CaptureExecutionResult:
         """An explicit repair is not successful until it has changed published storage."""
+        if (
+            len(requests) == 1 and requests[0].capability_id == MARKET_CAPITAL_FLOW_CAPABILITY
+            and not result.partial_batches and not result.failed_batches
+            and result.row_count == 0 and result.coverage_count == 0
+        ):
+            # This batch returns an empty success only for jointly closed dates.
+            return result
         failures = list(result.failed_batches)
         request_identity = requests[0].request_identity if requests else {}
         if result.row_count <= 0:
@@ -3776,6 +4079,22 @@ class QuoteMuxCaptureJob:
         )
 
     def _run_capture_batch(self, request: CaptureRequest) -> _CaptureBatchResult:
+        _require_active_capture(request.capability_id)
+        if request.capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
+            return self._run_market_capital_flow_capture_batch(request)
+        if request.capability_id == TRADING_SESSIONS_CAPABILITY:
+            codes = _session_capture_codes(request.request_identity)
+            items, report = self._runtime.markets.get_sessions_with_report(
+                ",".join(codes), refresh=request.refresh_sessions,
+            )
+            written = report.store_write_count
+            if report.store_hit:
+                confirmed = not request.refresh_sessions and written == 0
+            else:
+                confirmed = (len(codes) if request.refresh_sessions else 1) <= written <= len(codes)
+            if not confirmed or report.degraded or not trading_session_payloads(items, codes):
+                return _CaptureBatchResult(tuple(items), 0, ("交易时段缺少完整沪深样本凭据",))
+            return _CaptureBatchResult(tuple(items), written)
         if request.capability_id == "futures.quotes.back_adjusted_continuous.1m":
             return self._run_back_adjusted_repair_batch(request)
         if request.capability_id == "futures.contracts.catalog":
@@ -3797,6 +4116,16 @@ class QuoteMuxCaptureJob:
                 "scope": {"codes": [], "include_expired": bool(request.request_identity.get("include_expired", False))},
             }
             return _CaptureBatchResult(items, len(items), row_count_override=len(items), publication=publication)
+        if request.capability_id == NEWS_CAPABILITY:
+            items, report = self._run_news_update(request)
+            if not report.store_write_count:
+                return _CaptureBatchResult(tuple(items), 0, ("新闻缺少可核验的本地分页凭据",))
+            return _CaptureBatchResult(tuple(items), report.store_write_count)
+        if request.capability_id in RANKING_CAPABILITIES:
+            items, report = self._run_runtime_request(request)
+            if not items or not (report.store_hit or report.store_write_count > 0):
+                return _CaptureBatchResult(tuple(items), 0, ("研究排行缺少可核验的沪深样本凭据",))
+            return _CaptureBatchResult(tuple(items), report.store_write_count)
         if request.capability_id == "futures.quotes.main_continuous.1m":
             result = self._runtime.futures.update_main_continuous(**request.request_identity)
             errors = tuple(str(item.get("error", "")) for item in result.get("errors", []) if isinstance(item, dict))
@@ -3821,6 +4150,36 @@ class QuoteMuxCaptureJob:
             items, report = self._run_runtime_request(request)
         normalized_items = tuple(self._normalize_runtime_items(items))
         return _CaptureBatchResult(normalized_items, int(getattr(report, "store_write_count", 0)), snapshot_receipt=getattr(report, "snapshot_receipt", None))
+
+    def _run_market_capital_flow_capture_batch(self, request: CaptureRequest) -> _CaptureBatchResult:
+        identity = _market_capital_flow_capture_identity(request.request_identity)
+        start, end = identity["start_date"], identity["end_date"]
+        closed = market_capital_flow_closed_days(start, end)
+        expected = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1 - len(closed)
+        if not expected:
+            return _CaptureBatchResult((), 0)
+        refresh = request.refresh_market_capital_flow
+        items, report = self._runtime.markets.get_main_capital_flow_with_report("", start, end, refresh=refresh)
+        rows = market_capital_flow_rows(items, start, end, closed)
+        actual = tuple(rows.values())
+        written = report.store_write_count
+        valid = len(rows) == len(items)
+        complete = valid and len(rows) == expected and not report.degraded
+        if not refresh and report.store_hit and written == 0:
+            # The SDK has already verified the complete stored range.
+            pass
+        elif valid and not report.store_hit and 0 < written == len(rows) and (refresh or complete):
+            read = self._cache_store.read(MARKET_CAPITAL_FLOW_CAPABILITY, identity)
+            stored = market_capital_flow_rows(read.items, start, end, closed)
+            verified = all(stored.get(day) == item for day, item in rows.items())
+            complete = complete and read.hit and verified
+            if not verified or (not refresh and not complete):
+                written = 0
+        else:
+            complete, written = False, 0
+        if not complete:
+            return _CaptureBatchResult(actual, written, ("市场主力资金流缺少有效的沪深逐日凭据",))
+        return _CaptureBatchResult(actual, written)
 
     def _run_daily_snapshot_with_retry(self, request: CaptureRequest):
         attempts, delay_seconds = _daily_snapshot_retry_config()
@@ -3997,6 +4356,7 @@ class QuoteMuxCaptureJob:
         return items, _CaptureRuntimeReport(request.capability_id, coverage_count)
 
     def _run_runtime_request(self, request: CaptureRequest):
+        _require_active_capture(request.capability_id)
         if request.capability_id == "stocks.quotes.auctions" and request.request_identity.get("code") == "":
             return self._run_market_auction_range(request)
         if request.capability_id == "indexes.catalog":
@@ -4043,13 +4403,44 @@ class QuoteMuxCaptureJob:
             fact_write_count = self._write_fact_ref_items(request.capability_id, normalized_items)
             return normalized_items, _CaptureRuntimeReport("concepts.quotes.daily", fact_write_count)
         if request.capability_id == "boards.quotes.daily":
-            handler = get_default_source_package_registry().get_handler("derived_core", "get_industry_board_quotes")
-            items = self._normalize_runtime_items(handler(**request.request_identity))
+            capability = request.capability_id
+            registry = get_default_source_package_registry()
+            manifests = tuple(registry.list_packages())
+            declared_order, _ = package_orders(manifests).get(capability, ((), ()))
+            handlers = {}
+            for manifest in manifests:
+                if not manifest.supports_capability(capability):
+                    continue
+                handler_name = manifest.get_handler_name_for_capability(capability)
+                if handler_name:
+                    handlers[handler_name] = (
+                        lambda instance, handler_name=handler_name: lambda: registry.get_handler(
+                            instance.package_id, handler_name
+                        )(**request.request_identity)
+                    )
+            settings = getattr(self._runtime, "settings", None)
+            if settings is None:
+                raise RuntimeError("boards.quotes.daily capture requires runtime source settings")
+            steps = SourceInstanceExecutor(settings).build_steps(capability, handlers, declared_order)
+            if not steps:
+                raise RuntimeError("boards.quotes.daily has no enabled configured source handler")
+            items, fallback_report = run_fallback_chain_with_report(
+                capability,
+                [],
+                ("board_code", "trade_time", "freq"),
+                lambda current_items: [()] if current_items == [] else [],
+                steps,
+                settings.get_contract_source_order(capability, declared_order),
+            )
+            items = self._normalize_runtime_items(items)
+            if not items:
+                raise RuntimeError("boards.quotes.daily returned no rows")
             expected_count = _industry_count()
             if expected_count > 0 and len(items) < int(expected_count * 0.9):
                 raise RuntimeError(f"行业板块日线快照覆盖不完整: expected={expected_count} actual={len(items)}")
             normalized_items = _normalized_capture_items(request.capability_id, request.request_identity, items)
-            store_result(request.capability_id, request.request_identity, normalized_items, ContractReport(contract_name=request.capability_id))
+            report = ContractReport.from_fallback_report(capability, fallback_report, "", bool(items))
+            store_result(request.capability_id, request.request_identity, normalized_items, report)
             fact_write_count = self._write_fact_ref_items(request.capability_id, normalized_items)
             return normalized_items, _CaptureRuntimeReport("boards.quotes.daily", fact_write_count)
         if request.capability_id == "concepts.members":
@@ -4059,8 +4450,23 @@ class QuoteMuxCaptureJob:
             write_result = store_result(request.capability_id, request.request_identity, normalized_items, ContractReport(contract_name=request.capability_id))
             self._write_fact_ref_items(request.capability_id, normalized_items)
             return normalized_items, _CaptureRuntimeReport("concepts.members", write_result.coverage_count)
-        if request.capability_id == "markets.events.news":
+        if request.capability_id == NEWS_CAPABILITY:
             return self._run_news_update(request)
+        if request.capability_id in RANKING_CAPABILITIES:
+            identity = _ranking_capture_identity(request.capability_id, request.request_identity)
+            if request.capability_id == BROKER_PICKS_CAPABILITY:
+                return self._runtime.rankings.get_broker_monthly_picks_with_report(
+                    str(identity["trade_month"]), int(identity["limit"]), refresh=request.refresh_ranking,
+                )
+            return self._runtime.rankings.get_research_reports_with_report(
+                "", str(identity["start_date"]), str(identity["end_date"]), int(identity["limit"]),
+                refresh=request.refresh_ranking,
+            )
+        if request.capability_id in {"concepts.indicators.money_flow", "concepts.indicators.money_flow.snapshot"}:
+            # The concept runtime owns fresh writes. Rewriting merged hits here
+            # would extend their TTL and replace provider evidence with an empty report.
+            items, written = self._runtime.concepts.capture_money_flow(request.capability_id, request.request_identity)
+            return items, _CaptureRuntimeReport(request.capability_id, written)
         method_spec = RUNTIME_METHODS.get(request.capability_id)
         if method_spec is not None:
             component_name, method_name = method_spec
@@ -4165,13 +4571,7 @@ class QuoteMuxCaptureJob:
         return items, _CaptureRuntimeReport(request.capability_id, write_result.coverage_count, receipt)
 
     def _run_news_update(self, request: CaptureRequest):
-        updater = getattr(self._runtime.news, "update_events_capture", None)
-        if updater is not None:
-            return updater(**request.request_identity)
-        result = self._runtime.news.get_events(**request.request_identity)
-        items = self._normalize_runtime_items(result)
-        write_result = store_result(request.capability_id, request.request_identity, items, ContractReport(contract_name=request.capability_id))
-        return items, _CaptureRuntimeReport(request.capability_id, write_result.coverage_count)
+        return self._runtime.news.update_events_capture(**_news_capture_identity(request.request_identity))
 
     def _normalize_runtime_items(self, value: object) -> list[object]:
         if value is None:
@@ -4226,6 +4626,7 @@ class QuoteMuxCaptureJob:
         if capability_id == "futures.quotes.back_adjusted_continuous.1m":
             return self._back_adjusted_repair_evidence is not None and self._dataset_version_guard is not None
         return capability_id in {
+            MARKET_CAPITAL_FLOW_CAPABILITY,
             "futures.quotes.main_continuous.1m",
             "stocks.quotes.daily",
             "stocks.quotes.intraday",
@@ -4234,7 +4635,9 @@ class QuoteMuxCaptureJob:
             "concepts.quotes.daily",
             "boards.quotes.daily",
             "concepts.members",
-            "markets.events.news",
+            NEWS_CAPABILITY,
+            TRADING_SESSIONS_CAPABILITY,
+            *RANKING_CAPABILITIES,
         } or capability_id in RUNTIME_METHODS
 
     @staticmethod
@@ -4256,6 +4659,7 @@ class QuoteMuxCaptureJob:
         error_message: str,
         detail_json: dict[str, object],
     ) -> CaptureRun:
+        detail_json = {**detail_json, **_capture_scope_detail(policy.capability_id)}
         run = self._runs.create(policy.capability_id, status, planned_time, detail_json)
         self._runs.finish(run.id, status, row_count, coverage_count, error_message, detail_json)
         return self._merge_finished_run(run, status, row_count, coverage_count, error_message, detail_json)
@@ -4284,7 +4688,7 @@ class QuoteMuxCaptureJob:
     def _policy_to_dict(self, policy: CapturePolicy) -> dict[str, object]:
         return {
             "capability_id": policy.capability_id,
-            "enabled": policy.enabled,
+            "enabled": policy.enabled and policy.capability_id != "stocks.catalog",
             "cadence": policy.cadence,
             "run_time": policy.run_time.strftime("%H:%M:%S"),
             "timezone": policy.timezone,
@@ -4337,17 +4741,27 @@ def _canonical_repair_scope(scope: dict[str, object]) -> dict[str, object]:
     return normalize(scope)  # type: ignore[return-value]
 
 
-def _repair_scope_and_version(scope: dict[str, object], dataset_version: str) -> tuple[dict[str, object], str]:
+def _repair_scope_and_version(capability_id: str, scope: dict[str, object], dataset_version: str) -> tuple[dict[str, object], str]:
     raw_scope = dict(scope)
     scope_version = str(raw_scope.pop("dataset_version", ""))
     explicit_version = str(dataset_version)
     if explicit_version != "" and scope_version != "" and explicit_version != scope_version:
         raise ValueError("conflicting repair dataset_version values")
-    return _canonical_repair_scope(raw_scope), explicit_version or scope_version
+    if capability_id != TRADING_SESSIONS_CAPABILITY:
+        raw_scope = _canonical_repair_scope(raw_scope)
+    return _normalize_repair_scope_for_capability(capability_id, raw_scope), explicit_version or scope_version
 
 
 def _normalize_repair_scope_for_capability(capability_id: str, scope: dict[str, object]) -> dict[str, object]:
     """Keep explicit repairs aligned with the fact table they are meant to write."""
+    if capability_id == MARKET_CAPITAL_FLOW_CAPABILITY:
+        return _market_capital_flow_capture_identity(scope)
+    if capability_id == TRADING_SESSIONS_CAPABILITY:
+        return _session_capture_identity(scope)
+    if capability_id == NEWS_CAPABILITY:
+        return _news_capture_identity(scope)
+    if capability_id in RANKING_CAPABILITIES:
+        return _ranking_capture_identity(capability_id, scope)
     if capability_id != "stocks.quotes.intraday":
         return scope
     normalized = dict(scope)

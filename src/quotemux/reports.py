@@ -14,6 +14,7 @@ class SourceInstanceReport:
     success_count: int
     error_count: int
     elapsed_ms: float
+    adopted: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -24,6 +25,7 @@ class SourceInstanceReport:
             "success_count": self.success_count,
             "error_count": self.error_count,
             "elapsed_ms": self.elapsed_ms,
+            **({"adopted": True} if self.adopted else {}),
         }
 
 
@@ -114,6 +116,8 @@ class ContractReport:
         base_source_name: str = "",
         base_hit: bool = False,
         degraded: bool = False,
+        *,
+        report_adopted_instances: bool = False,
     ) -> ContractReport:
         source_hit_counts = fallback_report.provider_hit_counts()
         source_request_counts = fallback_report.provider_request_counts()
@@ -129,6 +133,7 @@ class ContractReport:
                 success_count=step.request_count - step.error_count,
                 error_count=step.error_count,
                 elapsed_ms=step.elapsed_ms,
+                adopted=report_adopted_instances and step.provider_hit,
             )
             for step in fallback_report.steps
         )

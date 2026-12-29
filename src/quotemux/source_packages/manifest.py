@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 
 from quotemux.capabilities import normalize_capability_id
 
@@ -43,6 +44,12 @@ class SourcePackageCapability:
     handler_name: str
     mergeable: bool = True
     notes: str = ""
+    default_priority: int | None = None
+
+    def __post_init__(self) -> None:
+        priority = self.default_priority
+        if priority is not None and (type(priority) is not int or priority < 1):
+            raise ValueError("default_priority must be a positive integer")
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -51,11 +58,16 @@ class SourcePackageCapability:
             "handler_name": self.handler_name,
             "mergeable": self.mergeable,
             "notes": self.notes,
+            **({"default_priority": self.default_priority} if self.default_priority is not None else {}),
         }
 
     @classmethod
     def from_dict(cls, payload: dict[str, object]) -> SourcePackageCapability:
+        priority = payload.get("default_priority")
+        if "default_priority" in payload and priority is None:
+            raise ValueError("default_priority must be a positive integer")
         return cls(
+            default_priority=priority,
             capability_id=normalize_capability_id(str(payload.get("capability_id", ""))),
             support_level=str(payload.get("support_level", "native")),
             handler_name=str(payload.get("handler_name", "")),
@@ -79,6 +91,16 @@ class SourcePackageManifest:
     handler_targets: tuple[tuple[str, str], ...]
     origin: str = "builtin"
     package_root: str = ""
+    enabled_by_default: bool = False
+    concept_alias_types: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.concept_alias_types, tuple)
+                or any(not isinstance(t, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*", t) for t in self.concept_alias_types)
+                or len(set(self.concept_alias_types)) != len(self.concept_alias_types)):
+            raise ValueError("concept_alias_types must contain unique board type identifiers")
+        if type(self.enabled_by_default) is not bool:
+            raise ValueError("enabled_by_default must be a boolean")
 
     @property
     def contract_names(self) -> tuple[str, ...]:
@@ -126,6 +148,8 @@ class SourcePackageManifest:
             "handler_targets": {handler_name: target for handler_name, target in self.handler_targets},
             "origin": self.origin,
             "package_root": self.package_root,
+            "enabled_by_default": self.enabled_by_default,
+            "concept_alias_types": list(self.concept_alias_types),
         }
 
     @classmethod
@@ -135,6 +159,10 @@ class SourcePackageManifest:
         if isinstance(handler_targets_payload, dict):
             for handler_name, target in handler_targets_payload.items():
                 handler_targets.append((str(handler_name), str(target)))
+        enabled = payload.get("enabled_by_default", False)
+        alias_types = payload.get("concept_alias_types", [])
+        if not isinstance(alias_types, list):
+            raise ValueError("concept_alias_types must be an array")
         capabilities = _load_capabilities(payload)
         return cls(
             package_id=str(payload.get("package_id", "")),
@@ -143,6 +171,8 @@ class SourcePackageManifest:
             display_name=str(payload.get("display_name", "")),
             description=str(payload.get("description", "")),
             capabilities=capabilities,
+            enabled_by_default=enabled,
+            concept_alias_types=tuple(alias_types),
             capability_tags=tuple(str(item) for item in payload.get("capability_tags", [])),
             config_schema=tuple(ConfigFieldSchema.from_dict(item) for item in payload.get("config_schema", []) if isinstance(item, dict)),
             secret_fields=tuple(str(item) for item in payload.get("secret_fields", [])),

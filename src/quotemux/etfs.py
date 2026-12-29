@@ -4,6 +4,7 @@ from datetime import timedelta
 
 from platform_models import EtfCatalogItem, EtfDailyQuoteCodeSummary, EtfDailyQuoteItem, EtfDailyQuotesMeta, EtfDailyQuotesQueryResult
 from quotemux.common import build_missing_expected_date_ranges, ensure_limit, merge_model_lists, sort_items
+from quotemux.capabilities.inventory import package_orders
 from quotemux.fact_ref_writes import get_fact_ref_writer
 from quotemux.infra.common import build_time_bounds, format_date_value, parse_date_text
 from quotemux.local_store import get_local_etf_catalog, get_local_etf_daily_quotes
@@ -13,10 +14,27 @@ from quotemux.requests.etfs import EtfDailyQuotesRequest
 from quotemux.runtime_core.executor import ProviderStep, SourceInstanceExecutor
 from quotemux.settings import QuoteMuxSettings
 from quotemux.source_packages.registry import get_default_source_package_registry
+from quotemux.strict_read import reject_in_strict_public_read
 
 
 def _source_package_call(package_id: str, handler_name: str, *args: object) -> object:
     return get_default_source_package_registry().get_handler(package_id, handler_name)(*args)
+
+
+def _manifest_steps(settings: QuoteMuxSettings, capability_id: str, builders: dict[str, object]):
+    reject_in_strict_public_read(f"capability_missing:{capability_id}")
+    registry = get_default_source_package_registry()
+    manifests = tuple(registry.list_packages())
+    declared, _ = package_orders(manifests).get(capability_id, ((), ()))
+    handlers = {}
+    for manifest in manifests:
+        if manifest.package_id not in declared:
+            continue
+        handler = manifest.get_handler_name_for_capability(capability_id)
+        builder = builders.get(handler) or (next(iter(builders.values())) if len(builders) == 1 else None)
+        if builder is not None and registry.has_handler(manifest.package_id, handler):
+            handlers[manifest.package_id] = (handler, builder)
+    return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, declared)
 
 
 def _expected_trade_dates(start_date: str, end_date: str, settings: QuoteMuxSettings) -> list[str]:
@@ -107,7 +125,7 @@ def _build_daily_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[EtfDail
             instance.package_id, "get_etf_daily_quotes", ts_codes, "", start_date, end_date
         ),
     }
-    return SourceInstanceExecutor(settings).build_steps("funds.etf.quotes.daily", handlers, ("tushare", "akshare", "efinance"))
+    return _manifest_steps(settings, "funds.etf.quotes.daily", handlers)
 
 
 def _summary(ts_code: str, items: list[EtfDailyQuoteItem], expected_dates: list[str], truncated: bool, meta_detail: str) -> EtfDailyQuoteCodeSummary:
@@ -143,8 +161,8 @@ class QuoteMuxEtfs:
                 key_fields=("ts_code",),
                 sort_fields=("ts_code",),
                 request_builder=lambda current: [()] if _catalog_needs_refresh(ts_codes, current) else [],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("funds.etf.catalog", handlers, ("tushare",)),
-                source_order=self._settings.get_contract_source_order("funds.etf.catalog", ("tushare",)),
+                provider_steps=lambda: _manifest_steps(self._settings, "funds.etf.catalog", handlers),
+                source_order=None,
                 base_items=local_items,
                 base_source_name="ref.etf",
                 fact_ref_writer=get_fact_ref_writer("funds.etf.catalog"),
@@ -172,7 +190,7 @@ class QuoteMuxEtfs:
                 sort_fields=("ts_code", "trade_date"),
                 request_builder=lambda current: _missing_requests(request, current, self._settings, catalog_by_code),
                 provider_steps=lambda: _build_daily_steps(self._settings),
-                source_order=self._settings.get_contract_source_order("funds.etf.quotes.daily", ("tushare", "akshare", "efinance")),
+                source_order=None,
                 base_items=local_items,
                 base_source_name="fact.etf_daily_1d",
                 fact_ref_writer=get_fact_ref_writer("funds.etf.quotes.daily"),

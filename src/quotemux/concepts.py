@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from difflib import SequenceMatcher
-import os
 import re
 from typing import Callable, Sequence
 
@@ -12,7 +11,9 @@ import psycopg
 from psycopg.rows import dict_row
 
 from platform_models import BoardCatalogItem, BoardMemberItem, ConceptAliasGroupItem, ConceptAliasGroupMemberItem, ConceptAliasResolveItem
-from quotemux.config_runtime import SourceInstanceConfig, get_config_runtime
+from quotemux.capabilities.inventory import package_orders
+from quotemux.stock_scope import scoped_stock_code, stock_in_scope
+from quotemux.strict_read import StrictReadViolation, reject_in_strict_public_read
 from quotemux.infra.db.client import execute_sql, query_dataframe
 from quotemux.infra.db.config import DB_CONNECT_TIMEOUT, DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER
 from quotemux.settings import QuoteMuxSettings
@@ -21,7 +22,6 @@ from quotemux.source_packages.registry import get_default_source_package_registr
 
 
 CONCEPT_CATEGORY = "concept"
-CONCEPT_ALIAS_PROVIDERS = ("crawler_provider", "tushare", "akshare")
 DEFAULT_CONCEPT_START_DATE = "20000101"
 HIGH_CONFIDENCE_THRESHOLD = 0.70
 REVIEW_CONFIDENCE_THRESHOLD = 0.62
@@ -269,29 +269,32 @@ class QuoteMuxConcepts:
         sources = self._build_provider_sources(actual_trade_date)
         registry = _read_concept_id_registry()
         asset = _build_concept_alias_asset(sources, actual_trade_date, (), registry)
+        if not asset.groups:
+            raise RuntimeError("refusing to replace concept aliases with an empty asset")
         _write_alias_asset(asset, registry)
         return asset
 
     def _build_provider_sources(self, trade_date: str) -> tuple[ConceptProviderSource, ...]:
+        reject_in_strict_public_read("concept_alias_asset")
         registry = get_default_source_package_registry()
-        sources: list[ConceptProviderSource] = []
-        for provider in CONCEPT_ALIAS_PROVIDERS:
-            if not self._settings.is_source_enabled(provider):
-                continue
-            if not _provider_has_concept_contracts(provider):
+        orders = package_orders(tuple(registry.list_packages()))
+        catalogs = _selected_instances(self._settings, "concepts.catalog", orders)
+        members = _selected_instances(self._settings, "concepts.members", orders)
+        sources = []
+        for provider in dict.fromkeys(item.package_id for item in catalogs):
+            if not any(item.package_id == provider for item in members):
                 continue
             try:
-                catalog_handler = registry.get_handler(provider, "get_concept_catalog")
-                members_handler = registry.get_handler(provider, "get_concept_members")
+                manifest = registry.get_manifest(provider)
+                for cap in ("concepts.catalog", "concepts.members"):
+                    name = manifest.get_handler_name_for_capability(cap)
+                    if name not in manifest.list_handler_names():
+                        raise KeyError(name)
+                    registry.get_handler(provider, name)
             except KeyError:
                 continue
-            catalog_instance = _source_instance(self._settings, "concepts.catalog", provider)
-            members_instance = _source_instance(self._settings, "concepts.members", provider)
-            if catalog_instance is None or members_instance is None:
-                continue
-            if not _provider_has_member_runtime(provider, members_instance):
-                continue
-            sources.extend(_typed_sources(provider, catalog_handler, members_handler, catalog_instance, members_instance, trade_date))
+            for board_type in manifest.concept_alias_types or ("default",):
+                sources.append(_alias_source(self._settings, manifest, board_type, trade_date, orders, catalogs, members))
         return tuple(sources)
 
 
@@ -403,9 +406,14 @@ def _candidate_catalog_keys(catalogs: Sequence[ConceptBoardCatalog]) -> set[tupl
 def _build_snapshot(source: ConceptProviderSource, catalog: ConceptBoardCatalog, trade_date: str) -> ConceptBoardSnapshot | None:
     try:
         members = source.fetch_members(catalog.board_code, trade_date)
+    except StrictReadViolation:
+        raise
     except Exception:
         return None
-    member_codes = frozenset(_member_code(item) for item in members if _member_code(item) != "")
+    member_codes = frozenset(
+        code for item in members if item.board_code in {catalog.board_code, f"{catalog.board_type}:{catalog.board_code}"}
+        and (code := _member_code(item))
+    )
     if member_codes == frozenset():
         return None
     return ConceptBoardSnapshot(
@@ -542,10 +550,8 @@ def _normalize_board_name(value: str) -> str:
 
 
 def _member_code(item: BoardMemberItem) -> str:
-    code = item.code.strip()
-    if code == "":
-        return ""
-    return code.zfill(6)
+    market = getattr(item, "market", "")
+    return scoped_stock_code(item.code, market) if stock_in_scope(item.code, market) else ""
 
 
 def _canonical_name(snapshots: Sequence[ConceptBoardSnapshot]) -> str:
@@ -1187,461 +1193,70 @@ def _quote_ident(value: str) -> str:
     return '"' + value.replace('"', '""') + '"'
 
 
-def _provider_has_concept_contracts(provider: str) -> bool:
-    registry = get_default_source_package_registry()
-    try:
-        manifest = registry.get_manifest(provider)
-    except KeyError:
-        return False
-    return manifest.supports_capability("concepts.catalog") and manifest.supports_capability("concepts.members")
-
-
-def _typed_sources(
-    provider: str,
-    catalog_handler,
-    members_handler,
-    catalog_instance: SourceInstanceConfig,
-    members_instance: SourceInstanceConfig,
-    trade_date: str,
-) -> tuple[ConceptProviderSource, ...]:
-    if provider == "crawler_provider":
-        return _crawler_provider_typed_sources(catalog_handler, members_handler, catalog_instance, members_instance)
-    if provider == "tushare":
-        return _tushare_typed_sources(catalog_instance, trade_date)
-    if provider == "akshare":
-        return _akshare_typed_sources(catalog_instance, members_instance)
-    return (
-        ConceptProviderSource(
-            provider=provider,
-            board_type="default",
-            fetch_catalog=_with_instance(catalog_handler, catalog_instance),
-            fetch_members=_with_instance(members_handler, members_instance),
-        ),
+def _selected_instances(settings, capability, orders):
+    declared, _ = orders.get(capability, ((), ()))
+    instances = settings.get_contract_source_instances(capability, declared)
+    return tuple(
+        item for item in instances
+        if item.enabled is True and item.package_id in declared
+        and sum(other.instance_id == item.instance_id for other in instances) == 1
     )
 
 
-def _crawler_provider_typed_sources(
-    catalog_handler,
-    members_handler,
-    catalog_instance: SourceInstanceConfig,
-    members_instance: SourceInstanceConfig,
-) -> tuple[ConceptProviderSource, ...]:
-    return (
-        ConceptProviderSource(
-            provider="crawler_provider",
-            board_type="ths",
-            fetch_catalog=_crawler_provider_fetch_catalog(catalog_handler, catalog_instance, "ths"),
-            fetch_members=_crawler_provider_fetch_members(members_handler, members_instance, "ths"),
-        ),
-        ConceptProviderSource(
-            provider="crawler_provider",
-            board_type="em",
-            fetch_catalog=_crawler_provider_fetch_catalog(catalog_handler, catalog_instance, "em"),
-            fetch_members=_crawler_provider_fetch_members(members_handler, members_instance, "em"),
-        ),
-    )
+def _alias_source(settings, manifest, board_type, trade_date, orders, catalogs, members):
+    provider = manifest.package_id
+    typed = bool(manifest.concept_alias_types)
 
+    def dispatch(capability, planned, args, kwargs, accepts):
+        reject_in_strict_public_read(capability)
+        expected = manifest.get_handler_name_for_capability(capability)
+        failed = False
+        completed = False
+        for original in planned:
+            if original.package_id != provider:
+                continue
+            selected = _selected_instances(settings, capability, orders)
+            current = next((item for item in selected if item.instance_id == original.instance_id
+                            and item.package_id == provider), None)
+            if current is None:
+                continue
+            registry = get_default_source_package_registry()
+            try:
+                active = registry.get_manifest(provider)
+                if (active.concept_alias_types != manifest.concept_alias_types
+                        or active.get_handler_name_for_capability(capability) != expected):
+                    continue
+                handler = registry.get_handler(provider, expected)
+                with use_source_instance(current):
+                    rows = [row for row in handler(*args, **kwargs) if accepts(row)]
+                completed = True
+            except StrictReadViolation:
+                raise
+            except Exception:
+                failed = True
+                continue
+            if rows:
+                return rows
+        if failed and not completed:
+            raise RuntimeError(f"all configured {provider} instances failed for {capability}")
+        return []
 
-def _crawler_provider_fetch_catalog(catalog_handler, source_instance: SourceInstanceConfig, board_type: str):
-    def fetcher(category: str, market: str, status: str, limit: int, offset: int) -> list[BoardCatalogItem]:
-        del market
-        with use_source_instance(source_instance):
-            return catalog_handler(category, board_type, status, limit, offset)
-
-    return fetcher
-
-
-def _crawler_provider_fetch_members(members_handler, source_instance: SourceInstanceConfig, board_type: str):
-    def fetcher(board_code: str, trade_date: str) -> list[BoardMemberItem]:
-        with use_source_instance(source_instance):
-            return members_handler(f"{board_type}:{board_code}", trade_date)
-
-    return fetcher
-
-
-def _tushare_typed_sources(catalog_instance: SourceInstanceConfig, trade_date: str) -> tuple[ConceptProviderSource, ...]:
-    from quotemux_packages.tushare import source as tushare_source
-
-    source_types = (
-        ("ths", "ths_index", "ths_member", _tushare_ths_catalog, _tushare_standard_members),
-        ("dc", "dc_index", "dc_member", _tushare_dc_catalog, _tushare_standard_members),
-        ("tdx", "tdx_index", "tdx_member", _tushare_tdx_catalog, _tushare_standard_members),
-        ("kpl", "kpl_concept_cons", "kpl_concept_cons", _tushare_kpl_catalog, _tushare_kpl_members),
-    )
-    sources: list[ConceptProviderSource] = []
-    for board_type, catalog_api, members_api, catalog_builder, members_builder in source_types:
-        sources.append(
-            ConceptProviderSource(
-                provider="tushare",
-                board_type=board_type,
-                fetch_catalog=_tushare_fetch_catalog(tushare_source, catalog_instance, board_type, catalog_api, catalog_builder, trade_date),
-                fetch_members=_tushare_fetch_members(tushare_source, catalog_instance, board_type, members_api, members_builder, trade_date),
-            )
+    def catalog(category, market, status, limit, offset):
+        return dispatch(
+            "concepts.catalog", catalogs, (category, board_type if typed else market, status, limit, offset),
+            {"alias_trade_date": trade_date} if typed else {},
+            lambda row: row.category == category and row.board_code.strip()
+            and (not typed or row.market == board_type) and (not status or row.status in ("", status)),
         )
-    return tuple(sources)
 
+    def fetch_members(board_code, request_date):
+        return dispatch(
+            "concepts.members", members, (board_code, request_date),
+            {"alias_board_type": board_type} if typed else {},
+            lambda row: row.board_code == board_code and _member_code(row),
+        )
 
-def _tushare_fetch_catalog(tushare_source, source_instance: SourceInstanceConfig, board_type: str, api_name: str, catalog_builder, trade_date: str):
-    def fetcher(category: str, market: str, status: str, limit: int, offset: int) -> list[BoardCatalogItem]:
-        del market
-        if category not in {"", CONCEPT_CATEGORY}:
-            return []
-        with use_source_instance(source_instance):
-            frame = catalog_builder(tushare_source, api_name, trade_date)
-        if frame.empty:
-            return []
-        frame = _catalog_frame_with_dates(frame, trade_date)
-        if status:
-            frame = frame[frame["status"] == status]
-        work = frame.sort_values("board_code").iloc[offset: offset + limit]
-        return [
-            BoardCatalogItem(
-                board_code=str(row["board_code"]),
-                board_name=str(row["board_name"]),
-                category=CONCEPT_CATEGORY,
-                market=board_type,
-                status=str(row["status"]),
-                start_date=_normalize_date_text(str(row["start_date"])),
-                end_date=_normalize_date_text(str(row["end_date"])),
-            )
-            for _, row in work.iterrows()
-        ]
-
-    return fetcher
-
-
-def _tushare_fetch_members(tushare_source, source_instance: SourceInstanceConfig, board_type: str, api_name: str, members_builder, trade_date: str):
-    def fetcher(board_code: str, request_trade_date: str) -> list[BoardMemberItem]:
-        actual_trade_date = _actual_trade_date(request_trade_date or trade_date)
-        with use_source_instance(source_instance):
-            frame = members_builder(tushare_source, api_name, board_code, actual_trade_date)
-        if frame.empty:
-            return []
-        return [
-            BoardMemberItem(board_code=str(row["board_code"]), code=str(row["code"]), name=str(row["name"]))
-            for _, row in frame.sort_values("code").iterrows()
-        ]
-
-    return fetcher
-
-
-def _tushare_ths_catalog(tushare_source, api_name: str, trade_date: str):
-    del trade_date
-    frames = [tushare_source._load_board_catalog_frame(index_type) for index_type in ("N", "I")]
-    frames = [frame for frame in frames if not frame.empty]
-    if frames == []:
-        return tushare_source.pd.DataFrame()
-    work = tushare_source.pd.concat(frames, ignore_index=True).drop_duplicates(subset=["board_code"], keep="last")
-    work = work[work["category"] == CONCEPT_CATEGORY].copy()
-    work = work.rename(columns={"name": "board_name"})
-    for column in ("start_date", "list_date", "end_date"):
-        if column not in work.columns:
-            work[column] = ""
-    work["start_date"] = work["start_date"].fillna("").astype(str)
-    work.loc[work["start_date"] == "", "start_date"] = work["list_date"].fillna("").astype(str)
-    work["end_date"] = work["end_date"].fillna("").astype(str)
-    return work[["board_code", "board_name", "status", "start_date", "end_date"]]
-
-
-def _tushare_dc_catalog(tushare_source, api_name: str, trade_date: str):
-    pro = tushare_source.get_ts_pro()
-    if pro is None:
-        return tushare_source.pd.DataFrame()
-    try:
-        frame = tushare_source.call_tushare_api(api_name, getattr(pro, api_name), trade_date=_to_tushare_date(trade_date))
-    except Exception:
-        return tushare_source.pd.DataFrame()
-    return _standard_tushare_catalog_frame(tushare_source, frame, "DC", ("概念板块", "题材股"))
-
-
-def _tushare_tdx_catalog(tushare_source, api_name: str, trade_date: str):
-    pro = tushare_source.get_ts_pro()
-    if pro is None:
-        return tushare_source.pd.DataFrame()
-    try:
-        frame = tushare_source.call_tushare_api(api_name, getattr(pro, api_name), trade_date=_to_tushare_date(trade_date))
-    except Exception:
-        return tushare_source.pd.DataFrame()
-    return _standard_tushare_catalog_frame(tushare_source, frame, "TDX", ("概念板块",))
-
-
-def _tushare_kpl_catalog(tushare_source, api_name: str, trade_date: str):
-    frame = _tushare_kpl_raw_frame(tushare_source, api_name, trade_date)
-    list_frame = _tushare_kpl_list_theme_frame(tushare_source, trade_date)
-    frames = []
-    if not frame.empty:
-        work = frame[["ts_code", "name"]].drop_duplicates(subset=["ts_code"], keep="last").copy()
-        work["board_code"] = work["ts_code"].fillna("").astype(str).str.upper()
-        work["board_name"] = work["name"].fillna("").astype(str)
-        work["status"] = "active"
-        work["start_date"] = ""
-        work["end_date"] = ""
-        frames.append(work[["board_code", "board_name", "status", "start_date", "end_date"]])
-    if not list_frame.empty:
-        frames.append(list_frame[["board_code", "board_name", "status"]].drop_duplicates(subset=["board_code"], keep="last"))
-    if frames == []:
-        return tushare_source.pd.DataFrame()
-    work = tushare_source.pd.concat(frames, ignore_index=True).drop_duplicates(subset=["board_code"], keep="last")
-    work = work[(work["board_code"] != "") & (work["board_name"] != "")]
-    return work[["board_code", "board_name", "status", "start_date", "end_date"]]
-
-
-def _catalog_frame_with_dates(frame, trade_date: str):
-    work = frame.copy()
-    for column in ("start_date", "end_date"):
-        if column not in work.columns:
-            work[column] = ""
-    work["start_date"] = work["start_date"].fillna("").astype(str).map(_normalize_date_text)
-    work["end_date"] = work["end_date"].fillna("").astype(str).map(_normalize_date_text)
-    return work
-
-
-def _standard_tushare_catalog_frame(tushare_source, frame, suffix: str, concept_types: tuple[str, ...]):
-    if frame is None or frame.empty:
-        return tushare_source.pd.DataFrame()
-    work = frame.copy()
-    for column in ("ts_code", "name", "idx_type"):
-        if column not in work.columns:
-            work[column] = ""
-    if concept_types != ():
-        work = work[work["idx_type"].fillna("").astype(str).isin(concept_types)]
-    work["board_code"] = work["ts_code"].fillna("").astype(str).str.upper().str.replace(f".{suffix}", "", regex=False)
-    work["board_name"] = work["name"].fillna("").astype(str)
-    work["status"] = "active"
-    work["start_date"] = ""
-    work["end_date"] = ""
-    work = work[(work["board_code"] != "") & (work["board_name"] != "")]
-    return work[["board_code", "board_name", "status", "start_date", "end_date"]].drop_duplicates(subset=["board_code"], keep="last")
-
-
-def _tushare_standard_members(tushare_source, api_name: str, board_code: str, trade_date: str):
-    pro = tushare_source.get_ts_pro()
-    if pro is None:
-        return tushare_source.pd.DataFrame()
-    ts_code = _typed_tushare_code(board_code, api_name)
-    try:
-        frame = tushare_source.call_tushare_api(api_name, getattr(pro, api_name), ts_code=ts_code, trade_date=_to_tushare_date(trade_date))
-    except Exception:
-        return tushare_source.pd.DataFrame()
-    if frame is None or frame.empty:
-        return tushare_source.pd.DataFrame()
-    work = frame.copy()
-    code_column = "con_code"
-    name_column = "con_name" if "con_name" in work.columns else "name"
-    for column in (code_column, name_column):
-        if column not in work.columns:
-            work[column] = ""
-    work["board_code"] = board_code
-    work["code"] = work[code_column].map(tushare_source.normalize_stock_code)
-    work["name"] = work[name_column].fillna("").astype(str)
-    work = work[work["code"] != ""]
-    return work[["board_code", "code", "name"]].drop_duplicates(subset=["code"], keep="last")
-
-
-def _tushare_kpl_members(tushare_source, api_name: str, board_code: str, trade_date: str):
-    frame = _tushare_kpl_raw_frame(tushare_source, api_name, trade_date)
-    frames = []
-    if not frame.empty:
-        work = frame[frame["ts_code"].fillna("").astype(str).str.upper() == board_code.upper()].copy()
-        for column in ("con_code", "con_name"):
-            if column not in work.columns:
-                work[column] = ""
-        work["board_code"] = board_code
-        work["code"] = work["con_code"].map(tushare_source.normalize_stock_code)
-        work["name"] = work["con_name"].fillna("").astype(str)
-        frames.append(work[["board_code", "code", "name"]])
-    list_frame = _tushare_kpl_list_member_frame(tushare_source, board_code, trade_date)
-    if not list_frame.empty:
-        frames.append(list_frame)
-    if frames == []:
-        return tushare_source.pd.DataFrame()
-    result = tushare_source.pd.concat(frames, ignore_index=True)
-    result = result[result["code"] != ""]
-    return result[["board_code", "code", "name"]].drop_duplicates(subset=["code"], keep="last")
-
-
-def _tushare_kpl_raw_frame(tushare_source, api_name: str, trade_date: str):
-    pro = tushare_source.get_ts_pro()
-    if pro is None:
-        return tushare_source.pd.DataFrame()
-    try:
-        frame = tushare_source.call_tushare_api(api_name, getattr(pro, api_name), trade_date=_to_tushare_date(trade_date))
-    except Exception:
-        return tushare_source.pd.DataFrame()
-    if frame is None:
-        return tushare_source.pd.DataFrame()
-    return frame
-
-
-def _tushare_kpl_list_frame(tushare_source, trade_date: str):
-    pro = tushare_source.get_ts_pro()
-    if pro is None:
-        return tushare_source.pd.DataFrame()
-    try:
-        frame = tushare_source.call_tushare_api("kpl_list", getattr(pro, "kpl_list"), trade_date=_to_tushare_date(trade_date))
-    except Exception:
-        return tushare_source.pd.DataFrame()
-    if frame is None:
-        return tushare_source.pd.DataFrame()
-    return frame
-
-
-def _tushare_kpl_list_theme_frame(tushare_source, trade_date: str):
-    frame = _tushare_kpl_list_frame(tushare_source, trade_date)
-    if frame.empty or "theme" not in frame.columns:
-        return tushare_source.pd.DataFrame()
-    rows: list[dict[str, str]] = []
-    for value in frame["theme"].fillna("").astype(str):
-        for name in _split_kpl_themes(value):
-            rows.append({"board_code": name, "board_name": name, "status": "active", "start_date": "", "end_date": ""})
-    if rows == []:
-        return tushare_source.pd.DataFrame()
-    return tushare_source.pd.DataFrame(rows)
-
-
-def _tushare_kpl_list_member_frame(tushare_source, board_code: str, trade_date: str):
-    frame = _tushare_kpl_list_frame(tushare_source, trade_date)
-    if frame.empty or "theme" not in frame.columns:
-        return tushare_source.pd.DataFrame()
-    for column in ("ts_code", "name"):
-        if column not in frame.columns:
-            frame[column] = ""
-    rows: list[dict[str, str]] = []
-    for _, row in frame.iterrows():
-        themes = _split_kpl_themes(str(row["theme"]))
-        if board_code not in themes:
-            continue
-        rows.append({"board_code": board_code, "code": tushare_source.normalize_stock_code(row["ts_code"]), "name": str(row["name"])})
-    if rows == []:
-        return tushare_source.pd.DataFrame()
-    return tushare_source.pd.DataFrame(rows)
-
-
-def _split_kpl_themes(value: str) -> list[str]:
-    names: list[str] = []
-    for item in re.split(r"[、,，/]+", value):
-        name = item.strip()
-        if name != "" and name not in names:
-            names.append(name)
-    return names
-
-
-def _typed_tushare_code(board_code: str, api_name: str) -> str:
-    text = board_code.upper()
-    if "." in text:
-        return text
-    if api_name.startswith("dc_"):
-        return f"{text}.DC"
-    if api_name.startswith("tdx_"):
-        return f"{text}.TDX"
-    return f"{text}.TI"
-
-
-def _akshare_typed_sources(catalog_instance: SourceInstanceConfig, members_instance: SourceInstanceConfig) -> tuple[ConceptProviderSource, ...]:
-    from quotemux_packages.akshare import source as akshare_source
-
-    return (
-        ConceptProviderSource(
-            provider="akshare",
-            board_type="em",
-            fetch_catalog=_akshare_fetch_catalog(akshare_source, catalog_instance, "em"),
-            fetch_members=_akshare_fetch_members(akshare_source, members_instance),
-        ),
-        ConceptProviderSource(
-            provider="akshare",
-            board_type="ths",
-            fetch_catalog=_akshare_fetch_catalog(akshare_source, catalog_instance, "ths"),
-            fetch_members=_akshare_fetch_members(akshare_source, members_instance),
-        ),
-    )
-
-
-def _akshare_fetch_catalog(akshare_source, source_instance: SourceInstanceConfig, board_type: str):
-    def fetcher(category: str, market: str, status: str, limit: int, offset: int) -> list[BoardCatalogItem]:
-        del market
-        if category not in {"", CONCEPT_CATEGORY}:
-            return []
-        with use_source_instance(source_instance):
-            frame = _akshare_catalog_frame(akshare_source, board_type)
-        if frame.empty:
-            return []
-        if status:
-            frame = frame[frame["status"] == status]
-        work = frame.sort_values("board_code").iloc[offset: offset + limit]
-        return [
-            BoardCatalogItem(board_code=str(row["board_code"]), board_name=str(row["board_name"]), category=CONCEPT_CATEGORY, market=board_type, status=str(row["status"]))
-            for _, row in work.iterrows()
-        ]
-
-    return fetcher
-
-
-def _akshare_fetch_members(akshare_source, source_instance: SourceInstanceConfig):
-    def fetcher(board_code: str, trade_date: str) -> list[BoardMemberItem]:
-        del trade_date
-        with use_source_instance(source_instance):
-            return akshare_source.get_board_members(board_code, "")
-
-    return fetcher
-
-
-def _akshare_catalog_frame(akshare_source, board_type: str):
-    api_map = {
-        "em": ("stock_board_concept_name_em", akshare_source.ak.stock_board_concept_name_em),
-        "ths": ("stock_board_concept_name_ths", akshare_source.ak.stock_board_concept_name_ths),
-    }
-    api_item = api_map.get(board_type)
-    if api_item is None:
-        return akshare_source.pd.DataFrame()
-    api_name, fetcher = api_item
-    cache_path = akshare_source.build_cache_path("akshare", ["boards", "catalog", f"type={board_type}"], {"category": CONCEPT_CATEGORY})
-    cache_df = akshare_source.read_cache_frame(cache_path)
-    if cache_df.empty:
-        try:
-            cache_df = akshare_source._normalize_board_catalog_frame(akshare_source._call_ak(api_name, fetcher), CONCEPT_CATEGORY)
-        except Exception:
-            return akshare_source.pd.DataFrame()
-        if not cache_df.empty:
-            akshare_source.write_cache_frame(cache_path, cache_df)
-    return cache_df
-
-
-def _source_instance(settings: QuoteMuxSettings, contract_name: str, provider: str):
-    for instance in settings.get_contract_source_instances(contract_name, (provider,)):
-        if instance.package_id == provider and instance.enabled:
-            return _with_provider_env(instance)
-    for instance in _enabled_runtime_instances(provider):
-        return _with_provider_env(instance)
-    return None
-
-
-def _enabled_runtime_instances(provider: str) -> tuple[SourceInstanceConfig, ...]:
-    snapshot = get_config_runtime().get_active_snapshot()
-    return tuple(instance for instance in snapshot.list_enabled_source_instances() if instance.package_id == provider)
-
-
-def _provider_has_member_runtime(provider: str, source_instance: SourceInstanceConfig) -> bool:
-    if provider != "tushare":
-        return True
-    if source_instance.secret_values.get("api_key", "") != "":
-        return True
-    if source_instance.secret_values.get("token", "") != "":
-        return True
-    return os.getenv("TS_TOKEN", "") != ""
-
-
-def _with_provider_env(source_instance: SourceInstanceConfig) -> SourceInstanceConfig:
-    if source_instance.package_id != "tushare":
-        return source_instance
-    if source_instance.secret_values.get("api_key", "") != "":
-        return source_instance
-    token = os.getenv("TS_TOKEN", "")
-    if token == "":
-        return source_instance
-    secret_values = dict(source_instance.secret_values)
-    secret_values["api_key"] = token
-    secret_values["token"] = token
-    return replace(source_instance, secret_values=secret_values)
+    return ConceptProviderSource(provider, board_type, catalog, fetch_members)
 
 
 def _actual_trade_date(trade_date: str) -> str:
@@ -1658,18 +1273,6 @@ def _normalize_date_text(value: str) -> str:
     if re.fullmatch(r"[0-9]{8}", text):
         return text
     return ""
-
-
-def _to_tushare_date(trade_date: str) -> str:
-    return _actual_trade_date(trade_date)
-
-
-def _with_instance(handler, source_instance):
-    def fetcher(*args):
-        with use_source_instance(source_instance):
-            return handler(*args)
-
-    return fetcher
 
 
 class _UnionFind:

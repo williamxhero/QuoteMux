@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 from platform_models import IndexCatalogItem, IndexMemberItem, IndexQuoteItem
+from quotemux.capabilities.inventory import package_orders
 from quotemux.infra.common import build_time_bounds, parse_date_text
 from quotemux.runtime_core.executor import ProviderStep, SourceInstanceExecutor, run_fallback_chain_with_report
 from quotemux.common import build_missing_expected_date_ranges, ensure_limit, has_enough_stock_quote_rows, merge_model_lists, sort_items, trim_items_per_key
@@ -15,11 +16,31 @@ from quotemux.source_packages.registry import get_default_source_package_registr
 from quotemux.settings import QuoteMuxSettings
 from quotemux.store import load_store_result, store_result
 from quotemux.store.postgres import get_postgres_cache_store
+from quotemux.strict_read import reject_in_strict_public_read
 
 
 def _source_package_call(package_id: str, handler_name: str, *args: object) -> object:
     handler = get_default_source_package_registry().get_handler(package_id, handler_name)
     return handler(*args)
+
+
+def _manifest_steps(settings: QuoteMuxSettings, capability_id: str, builders: dict[str, object]):
+    reject_in_strict_public_read(f"capability_missing:{capability_id}")
+    registry = get_default_source_package_registry()
+    manifests = tuple(registry.list_packages())
+    declared, _ = package_orders(manifests).get(capability_id, ((), ()))
+    handlers = {}
+    for manifest in manifests:
+        if manifest.package_id not in declared:
+            continue
+        handler = manifest.get_handler_name_for_capability(capability_id)
+        builder = builders.get(handler)
+        if builder is None and len(builders) == 1:
+            builder = next(iter(builders.values()))
+        if builder is None or not registry.has_handler(manifest.package_id, handler):
+            continue
+        handlers[manifest.package_id] = (handler, builder)
+    return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, declared)
 
 
 def _expected_trade_dates(start_date: str, end_date: str, settings: QuoteMuxSettings) -> list[str]:
@@ -191,7 +212,7 @@ def _build_quote_steps(request_freq: str, request_count: int | None, settings: Q
     handlers = {
         "get_index_quotes": lambda instance: lambda index_codes, missing_start, missing_end: _source_package_call(instance.package_id, "get_index_quotes", index_codes, request_freq, "", missing_start, missing_end, request_count),
     }
-    return SourceInstanceExecutor(settings).build_steps("indexes.quotes.daily", handlers, ("tushare", "efinance", "akshare", "mootdx", "opentdx"))
+    return _manifest_steps(settings, "indexes.quotes.daily", handlers)
 
 
 def _build_member_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[IndexMemberItem], ...]:
@@ -204,7 +225,7 @@ def _build_member_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[IndexM
     handlers = {
         "get_index_members": lambda instance: lambda request_index_code, request_trade_date: fetch(instance, request_index_code, request_trade_date),
     }
-    return SourceInstanceExecutor(settings).build_steps("indexes.members", handlers, ("tushare", "efinance", "mootdx", "akshare"))
+    return _manifest_steps(settings, "indexes.members", handlers)
 
 
 class QuoteMuxIndexes:
@@ -226,8 +247,8 @@ class QuoteMuxIndexes:
                 key_fields=("index_code",),
                 sort_fields=("index_code",),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("indexes.catalog", handlers, ("tushare",)),
-                source_order=self._settings.get_contract_source_order("indexes.catalog", ("tushare",)),
+                provider_steps=lambda: _manifest_steps(self._settings, "indexes.catalog", handlers),
+                source_order=None,
                 base_items=get_local_index_catalog([]),
                 base_source_name="ref.index",
                 fact_ref_writer=get_fact_ref_writer("indexes.catalog"),
@@ -249,8 +270,8 @@ class QuoteMuxIndexes:
                 key_fields=("index_code",),
                 sort_fields=("index_code",),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("indexes.profile", handlers, ("tushare",)),
-                source_order=self._settings.get_contract_source_order("indexes.profile", ("tushare",)),
+                provider_steps=lambda: _manifest_steps(self._settings, "indexes.profile", handlers),
+                source_order=None,
                 base_items=get_local_index_profile(index_code),
                 base_source_name="ref.index",
                 fact_ref_writer=get_fact_ref_writer("indexes.profile"),
@@ -291,7 +312,7 @@ class QuoteMuxIndexes:
                 sort_fields=("index_code", "trade_time"),
                 request_builder=lambda items: _build_missing_quote_requests(request.index_codes, items, request_freq, request.trade_date, request.start_date, request.end_date, request_count, self._settings),
                 provider_steps=lambda: _build_quote_steps(request_freq, request_count, self._settings),
-                source_order=self._settings.get_contract_source_order("indexes.quotes.daily", ("tushare", "efinance", "akshare", "mootdx", "opentdx")),
+                source_order=None,
                 base_items=local_items,
                 base_source_name="fact.index_bar_1d",
                 store_enabled=store_enabled,
@@ -332,7 +353,7 @@ class QuoteMuxIndexes:
                 sort_fields=("code", "trade_date"),
                 request_builder=lambda current_items: _build_index_member_requests(request.index_code, request.trade_date, current_items),
                 provider_steps=lambda: _build_member_steps(self._settings),
-                source_order=self._settings.get_contract_source_order("indexes.members", ("tushare", "efinance", "mootdx", "akshare")),
+                source_order=None,
                 store_enabled=False,
             )
         )

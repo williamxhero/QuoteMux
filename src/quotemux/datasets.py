@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from typing import Union
@@ -6,6 +6,7 @@ from typing import Union
 import pandas as pd
 
 from platform_models import IndexQuoteItem, StockQuoteItem
+from quotemux.capabilities.inventory import package_orders
 from quotemux.infra.common import normalize_index_code
 from quotemux.stock_scope import scoped_stock_code
 from quotemux.runtime_core.executor import SourceInstanceExecutor, run_fallback_chain_with_report
@@ -16,6 +17,7 @@ from quotemux.requests.markets import TradingCalendarRequest
 from quotemux.requests.datasets import IndexBar1dRequest, StockBar1mRequest, StockDailyOhlcvaRepairRequest
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.settings import QuoteMuxSettings
+from quotemux.strict_read import reject_in_strict_public_read
 
 
 CONTRACT_STOCK_INTRADAY = "stocks.quotes.intraday"
@@ -26,6 +28,22 @@ CONTRACT_INDEX_DAILY = "indexes.quotes.daily"
 def _source_package_call(package_id: str, handler_name: str, *args: object) -> object:
     handler = get_default_source_package_registry().get_handler(package_id, handler_name)
     return handler(*args)
+
+
+def _manifest_steps(settings: QuoteMuxSettings, capability_id: str, handlers: dict[str, object]):
+    reject_in_strict_public_read(f"capability_missing:{capability_id}")
+    registry = get_default_source_package_registry()
+    manifests = tuple(registry.list_packages())
+    declared, _ = package_orders(manifests).get(capability_id, ((), ()))
+    mapped = {}
+    for manifest in manifests:
+        if manifest.package_id not in declared:
+            continue
+        handler = manifest.get_handler_name_for_capability(capability_id)
+        builder = handlers.get(handler) or (next(iter(handlers.values())) if len(handlers) == 1 else None)
+        if builder is not None and registry.has_handler(manifest.package_id, handler):
+            mapped[manifest.package_id] = (handler, builder)
+    return SourceInstanceExecutor(settings).build_steps(capability_id, mapped, declared)
 
 
 def _stock_items_to_frame(items: list[StockQuoteItem]) -> pd.DataFrame:
@@ -158,8 +176,8 @@ class QuoteMuxDatasets:
             [],
             ("code", "trade_time", "freq"),
             lambda current_items: [([scoped_stock_code(code)], _trade_date_text(start_date), _trade_date_text(end_date))] if current_items == [] else [],
-            SourceInstanceExecutor(self._settings).build_steps(CONTRACT_STOCK_INTRADAY, handlers, ("tushare", "opentdx", "efinance", "mootdx", "akshare")),
-            self._settings.get_contract_source_order(CONTRACT_STOCK_INTRADAY, ("tushare", "opentdx", "efinance", "mootdx", "akshare")),
+            _manifest_steps(self._settings, CONTRACT_STOCK_INTRADAY, handlers),
+            None,
         )
         frame = _stock_items_to_frame(items)
         if frame.empty:
@@ -178,8 +196,8 @@ class QuoteMuxDatasets:
             [],
             ("index_code", "trade_time", "freq"),
             lambda current_items: [([normalize_index_code(index_code)], _trade_date_text(start_date), _trade_date_text(end_date))] if current_items == [] else [],
-            SourceInstanceExecutor(self._settings).build_steps(CONTRACT_INDEX_DAILY, handlers, ("akshare", "mootdx", "opentdx")),
-            self._settings.get_contract_source_order(CONTRACT_INDEX_DAILY, ("akshare", "mootdx", "opentdx")),
+            _manifest_steps(self._settings, CONTRACT_INDEX_DAILY, handlers),
+            None,
         )
         frame = _index_items_to_frame(items)
         if frame.empty:
@@ -212,8 +230,8 @@ class QuoteMuxDatasets:
             base_items,
             ("code", "trade_time", "freq"),
             lambda items: [([str(request.code).zfill(6)], _trade_date_text(request.start_date), _trade_date_text(request.end_date))] if _needs_more(items) else [],
-            SourceInstanceExecutor(self._settings).build_steps(CONTRACT_STOCK_INTRADAY, handlers, ("tushare", "opentdx", "efinance", "mootdx", "akshare")),
-            self._settings.get_contract_source_order(CONTRACT_STOCK_INTRADAY, ("tushare", "opentdx", "efinance", "mootdx", "akshare")),
+            _manifest_steps(self._settings, CONTRACT_STOCK_INTRADAY, handlers),
+            None,
         )
         out = _stock_items_to_frame(merged_items)
         out = out[["bar_time", "open", "high", "low", "close", "volume", "amount"]]
@@ -253,8 +271,8 @@ class QuoteMuxDatasets:
             base_items,
             ("index_code", "trade_time", "freq"),
             lambda items: [([request.index_code], _trade_date_text(request.start_date), _trade_date_text(request.end_date))] if _needs_more(items) else [],
-            SourceInstanceExecutor(self._settings).build_steps(CONTRACT_INDEX_DAILY, handlers, ("akshare", "mootdx", "opentdx")),
-            self._settings.get_contract_source_order(CONTRACT_INDEX_DAILY, ("akshare", "mootdx", "opentdx")),
+            _manifest_steps(self._settings, CONTRACT_INDEX_DAILY, handlers),
+            None,
         )
         out = _index_items_to_frame(merged_items)
         quality = validate_quote_frame(out.rename(columns={"trade_date": "trade_time"}), ["index_code", "trade_time"], "trade_time")
@@ -322,15 +340,8 @@ class QuoteMuxDatasets:
             base_items,
             ("code", "trade_time", "freq"),
             lambda items: [(_remaining_missing_codes(items), _trade_date_text(request.trade_date), _trade_date_text(request.trade_date))] if _remaining_missing_codes(items) else [],
-            SourceInstanceExecutor(self._settings).build_steps(
-                CONTRACT_STOCK_DAILY,
-                handlers,
-                ("tushare", "efinance", "mootdx", "akshare", "opentdx", "a_stock_data", "free_stockdb"),
-            ),
-            self._settings.get_contract_source_order(
-                CONTRACT_STOCK_DAILY,
-                ("tushare", "efinance", "mootdx", "akshare", "opentdx", "a_stock_data", "free_stockdb"),
-            ),
+            _manifest_steps(self._settings, CONTRACT_STOCK_DAILY, handlers),
+            None,
         )
         filled_frame = _stock_items_to_frame(merged_items)
         if not filled_frame.empty:

@@ -1,20 +1,21 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timedelta
 import hashlib
 import json
 import math
 import os
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Callable, Protocol
 from zoneinfo import ZoneInfo
 
-from quotemux.infra.common import normalize_stock_code, stock_market_name
+from quotemux.config_runtime.runtime import get_config_runtime
+from quotemux.infra.common import stock_market_name
 from quotemux.infra.db import client as db_client
+from quotemux.source_packages.instance_context import use_source_instance
 from quotemux.source_packages.registry import get_default_source_package_registry
-from quotemux.stock_scope import stock_in_scope, valid_stock_minute
-from quotemux.strict_read import reject_in_strict_public_read
-
+from quotemux.stock_scope import scoped_stock_code, stock_in_scope, valid_stock_minute
+from quotemux.strict_read import StrictReadViolation, reject_in_strict_public_read
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -199,107 +200,209 @@ def _parse_timestamp(value: str) -> datetime | None:
         return None
 
 
+def _live_codes(codes: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(scoped_stock_code(code) for code in codes if stock_in_scope(code)))
+
+
+def _valid_bar(bar: NativeCurrentStockBar) -> bool:
+    return (
+        0 < bar.low <= bar.open <= bar.high and bar.low <= bar.close <= bar.high
+        and math.isfinite(bar.high) and bar.volume >= 0 and 0 <= bar.amount < math.inf
+    )
+
+
+def _configured_sources(capability: str, package_id: str = ""):
+    """Pin planned identities, then check live selection again before each dispatch."""
+    reject_in_strict_public_read(capability)
+    runtime = get_config_runtime()
+    planned = runtime.get_active_snapshot().get_contract_source_instances(capability, ())
+    for source in planned:
+        if package_id and source.package_id != package_id:
+            continue
+        snapshot = runtime.get_active_snapshot()
+        matches = [i for i in snapshot.source_instances if i.instance_id == source.instance_id]
+        if len(matches) != 1:
+            continue
+        instance = matches[0]
+        if (instance.enabled is not True or instance.package_id != source.package_id
+                or instance.instance_id not in snapshot.get_contract_source_order(capability, ())):
+            continue
+        registry = get_default_source_package_registry()
+        try:
+            manifest = registry.get_manifest(instance.package_id)
+            name = manifest.get_handler_name_for_capability(capability)
+            handler = registry.get_handler(instance.package_id, name)
+        except KeyError:
+            continue
+        yield instance, handler
+
+
+def _bar_capability(freq: str) -> str:
+    if freq not in {"1m", "30m"}:
+        raise ValueError(f"current Bar frequency is unsupported: {freq}")
+    return f"stocks.quotes.current.{freq}"
+
+
 class PackageCurrentBarProvider:
-    """Adapter from the provider-owned native current-Bar type to QuoteMux."""
+    """Adapt a configured source, optionally restricted to the original package."""
 
     def __init__(self, package_id: str) -> None:
         self._package_id = package_id
 
     def fetch(self, codes: tuple[str, ...], effective_now: datetime, freq: str = "1m") -> ProviderCurrentBarsResult:
-        handler = get_default_source_package_registry().get_handler(self._package_id, "get_current_stock_bars")
-        raw_result = handler(list(codes), _as_shanghai(effective_now).isoformat(), freq) if freq != "1m" else handler(list(codes), _as_shanghai(effective_now).isoformat())
+        codes = _live_codes(codes)
+        if not codes or not self._package_id:
+            return ProviderCurrentBarsResult((), ())
+        for instance, handler in _configured_sources(_bar_capability(freq), self._package_id):
+            with use_source_instance(instance):
+                return self._fetch(handler, codes, effective_now, freq)
+        return ProviderCurrentBarsResult((), ())
+
+    def _fetch(self, handler, codes, effective_now, freq):
+        now = _as_shanghai(effective_now)
+        interval = now.replace(second=0, microsecond=0)
+        if freq == "30m":
+            interval = interval.replace(minute=interval.minute // 30 * 30)
+        args = (list(codes), now.isoformat())
+        raw_result = handler(*args, freq) if freq != "1m" else handler(*args)
         bars = tuple(
             NativeCurrentStockBar(
-                code=normalize_stock_code(raw.code).zfill(6),
+                code=scoped_stock_code(raw.code),
                 interval_start=_as_shanghai(raw.interval_start),
                 native_trade_time=str(raw.native_trade_time),
                 open=float(raw.open), high=float(raw.high), low=float(raw.low), close=float(raw.close),
                 volume=int(raw.volume), amount=float(raw.amount), unit_conversion=str(raw.unit_conversion), provider=self._package_id, freq=freq,
             )
             for raw in raw_result.bars
+            if stock_in_scope(raw.code, getattr(raw, "market", ""))
+            and scoped_stock_code(raw.code) in codes
+            and not raw.interval_start.microsecond
+            and _as_shanghai(raw.interval_start) == interval
+            and getattr(raw, "freq", freq) == freq
         )
         attempts = tuple(
-            CurrentBarNodeAttempt(code=normalize_stock_code(getattr(raw, "code", "")).zfill(6), server=str(raw.server), outcome=str(raw.outcome), detail=str(raw.detail), provider=self._package_id)
+            CurrentBarNodeAttempt(code=scoped_stock_code(raw.code), server=str(raw.server), outcome=str(raw.outcome), detail=str(raw.detail), provider=self._package_id)
             for raw in raw_result.attempts
+            if stock_in_scope(raw.code) and scoped_stock_code(raw.code) in codes
         )
-        return ProviderCurrentBarsResult(bars=bars, attempts=attempts)
+        return ProviderCurrentBarsResult(bars=tuple(bar for bar in bars if _valid_bar(bar)), attempts=attempts)
 
 
-class MootdxCurrentBarProvider(PackageCurrentBarProvider):
-    def __init__(self) -> None:
-        super().__init__("mootdx")
-
-
-class OpenTdxCurrentBarProvider(PackageCurrentBarProvider):
-    def __init__(self) -> None:
-        super().__init__("opentdx")
-
-
-class EFinancePriceValidator:
+class CurrentPriceValidator:
     def __init__(self, warning_ratio: float | None = None, severe_ratio: float | None = None, max_age_seconds: float | None = None) -> None:
         self._warning_ratio = warning_ratio if warning_ratio is not None else _positive_env_float("MHK_LIVE_EFINANCE_WARNING_RATIO", 0.01)
         self._severe_ratio = severe_ratio if severe_ratio is not None else _positive_env_float("MHK_LIVE_EFINANCE_SEVERE_RATIO", 0.05)
         self._max_age_seconds = max_age_seconds if max_age_seconds is not None else _positive_env_float("MHK_LIVE_EFINANCE_MAX_AGE_SECONDS", 300)
         if self._warning_ratio > self._severe_ratio:
-            raise ValueError("eFinance warning ratio cannot exceed severe ratio")
+            raise ValueError("price warning ratio cannot exceed severe ratio")
 
     def validate(self, bars: tuple[NativeCurrentStockBar, ...], effective_now: datetime) -> tuple[dict[str, object], ...]:
         if not bars:
             return ()
-        try:
-            handler = get_default_source_package_registry().get_handler("efinance", "get_current_stock_price_snapshots")
-            snapshots = handler([bar.code for bar in bars], _as_shanghai(effective_now).isoformat())
-        except Exception as exc:
-            return tuple({"code": bar.code, "validator": "efinance", "status": "unavailable", "detail": str(exc)} for bar in bars)
-        snapshot_by_code = {normalize_stock_code(item.code).zfill(6): item for item in snapshots}
+        codes = list(_live_codes(tuple(bar.code for bar in bars)))
+        if not codes:
+            return ()
+        provider = ""
+        for instance, handler in _configured_sources("stocks.quotes.current.price"):
+            provider = instance.package_id
+            try:
+                with use_source_instance(instance):
+                    snapshots = handler(codes, _as_shanghai(effective_now).isoformat())
+                    snapshot_by_code = {
+                        scoped_stock_code(item.code): item for item in snapshots
+                        if stock_in_scope(item.code, getattr(item, "market", ""))
+                    }
+                if any(code in snapshot_by_code for code in codes):
+                    break
+            except StrictReadViolation:
+                raise
+            except Exception:
+                continue
+        else:
+            return tuple({"code": code, "validator": provider, "status": "unavailable"} for code in codes)
         diagnostics: list[dict[str, object]] = []
         for bar in bars:
             snapshot = snapshot_by_code.get(bar.code)
             if snapshot is None:
-                diagnostics.append({"code": bar.code, "validator": "efinance", "status": "unavailable"})
+                diagnostics.append({"code": bar.code, "validator": provider, "status": "unavailable"})
                 continue
             source_time = str(getattr(snapshot, "source_time", ""))
             snapshot_time = _parse_timestamp(source_time)
             if snapshot_time is None:
-                diagnostics.append({"code": bar.code, "validator": "efinance", "status": "unavailable", "detail": "missing_or_invalid_snapshot_time"})
+                diagnostics.append({"code": bar.code, "validator": provider, "status": "unavailable", "detail": "missing_or_invalid_snapshot_time"})
                 continue
             age_seconds = (_as_shanghai(effective_now) - snapshot_time).total_seconds()
             if age_seconds > self._max_age_seconds:
-                diagnostics.append({"code": bar.code, "validator": "efinance", "status": "stale", "source_time": snapshot_time.isoformat(), "age_seconds": age_seconds})
+                diagnostics.append({"code": bar.code, "validator": provider, "status": "stale", "source_time": snapshot_time.isoformat(), "age_seconds": age_seconds})
                 continue
             try:
                 price = float(snapshot.price)
             except (TypeError, ValueError):
-                diagnostics.append({"code": bar.code, "validator": "efinance", "status": "unavailable", "detail": "invalid_snapshot_price"})
+                diagnostics.append({"code": bar.code, "validator": provider, "status": "unavailable", "detail": "invalid_snapshot_price"})
                 continue
             if not math.isfinite(price) or price <= 0:
-                diagnostics.append({"code": bar.code, "validator": "efinance", "status": "unavailable", "detail": "invalid_snapshot_price"})
+                diagnostics.append({"code": bar.code, "validator": provider, "status": "unavailable", "detail": "invalid_snapshot_price"})
                 continue
             ratio = abs(bar.close - price) / max(abs(price), 1e-12)
             status = "severe" if ratio >= self._severe_ratio else "warning" if ratio >= self._warning_ratio else "ok"
-            diagnostics.append({"code": bar.code, "validator": "efinance", "status": status, "price": price, "difference_ratio": ratio, "source_time": snapshot_time.isoformat(), "age_seconds": age_seconds})
+            diagnostics.append({"code": bar.code, "validator": provider, "status": status, "price": price, "difference_ratio": ratio, "source_time": snapshot_time.isoformat(), "age_seconds": age_seconds})
         return tuple(diagnostics)
 
 
+# Existing consumers may still import the original validator name.
+EFinancePriceValidator = CurrentPriceValidator
+
+
 class WholeBarFallbackProvider:
-    def __init__(self, primary: CurrentBarProvider | None = None, fallback: CurrentBarProvider | None = None, validator: EFinancePriceValidator | None = None) -> None:
-        self._primary = primary or MootdxCurrentBarProvider()
-        self._fallback = fallback or OpenTdxCurrentBarProvider()
-        self._validator = validator or EFinancePriceValidator()
+    def __init__(self, primary: CurrentBarProvider | None = None, fallback: CurrentBarProvider | None = None, validator: CurrentPriceValidator | None = None) -> None:
+        self._primary = primary
+        self._fallback = fallback
+        self._validator = validator or CurrentPriceValidator()
+
+    def _providers(self, freq):
+        if self._primary is not None:
+            yield self._primary.fetch, ""
+            if self._fallback is not None and freq == "1m":
+                yield self._fallback.fetch, ""
+            return
+        for instance, handler in _configured_sources(_bar_capability(freq)):
+            adapter = PackageCurrentBarProvider(instance.package_id)
+            def fetch(codes, now, frequency="1m", *, source=instance, fn=handler, provider=adapter):
+                with use_source_instance(source):
+                    return provider._fetch(fn, codes, now, frequency)
+            yield fetch, instance.package_id
 
     def fetch(self, codes: tuple[str, ...], effective_now: datetime, freq: str = "1m") -> ProviderCurrentBarsResult:
-        primary = self._primary.fetch(codes, effective_now, freq) if freq != "1m" else self._primary.fetch(codes, effective_now)
-        diagnostics = self._validator.validate(primary.bars, effective_now)
-        severe = {str(item["code"]) for item in diagnostics if item.get("status") == "severe"}
-        hit_codes = {bar.code for bar in primary.bars}
-        missing = tuple(code for code in codes if code not in hit_codes or code in severe)
+        reject_in_strict_public_read("live_bar_fetch")
+        missing = _live_codes(codes)
         if not missing:
-            return ProviderCurrentBarsResult(primary.bars, primary.attempts, diagnostics)
-        if freq != "1m":
-            return ProviderCurrentBarsResult(primary.bars, primary.attempts, diagnostics)
-        fallback = self._fallback.fetch(missing, effective_now)
-        selected_primary = tuple(bar for bar in primary.bars if bar.code not in severe)
-        return ProviderCurrentBarsResult(bars=selected_primary + fallback.bars, attempts=primary.attempts + fallback.attempts, diagnostics=diagnostics)
+            return ProviderCurrentBarsResult((), ())
+        selected = {}
+        attempts = []
+        diagnostics = ()
+        for index, (fetch, package) in enumerate(self._providers(freq)):
+            if not missing:
+                break
+            try:
+                result = fetch(missing, effective_now, freq) if freq != "1m" else fetch(missing, effective_now)
+            except StrictReadViolation:
+                raise
+            except Exception as exc:
+                attempts.extend(CurrentBarNodeAttempt(code, "", "error", type(exc).__name__, package) for code in missing)
+                continue
+            attempts.extend(result.attempts)
+            severe = set()
+            if index == 0:
+                diagnostics = self._validator.validate(result.bars, effective_now)
+                if freq == "1m":
+                    severe = {item["code"] for item in diagnostics if item.get("status") == "severe"}
+            for bar in result.bars:
+                if bar.code in missing and bar.code not in severe:
+                    selected.setdefault(bar.code, bar)
+            missing = tuple(code for code in missing if code not in selected)
+            if not missing:
+                break
+        return ProviderCurrentBarsResult(tuple(selected.values()), tuple(attempts), diagnostics)
 
 
 class PostgresCurrentBarStore:
@@ -645,14 +748,7 @@ class LiveBarIngestor:
             raise ValueError(f"current Bar frequency is unsupported: {request.freq}")
         current_minute = effective_now.replace(second=0, microsecond=0)
         target_interval = current_minute.replace(minute=(current_minute.minute // 30) * 30) if request.freq == "30m" else current_minute
-        codes = tuple(
-            dict.fromkeys(
-                normalized
-                for code in request.codes
-                for normalized in (normalize_stock_code(code).zfill(6),)
-                if normalized and stock_in_scope(normalized)
-            )
-        )
+        codes = _live_codes(request.codes)
         provider_result = self._provider.fetch(codes, effective_now, request.freq) if request.freq != "1m" else self._provider.fetch(codes, effective_now)
         observed_at = _as_shanghai(self._clock())
         bars_by_code = {bar.code: bar for bar in provider_result.bars if bar.freq == request.freq and _as_shanghai(bar.interval_start) == target_interval}
@@ -713,6 +809,8 @@ class CurrentBarFinalizer:
                     finalized += 1
                 else:
                     deferred += 1
+            except StrictReadViolation:
+                raise
             except Exception:
                 failed += 1
         return {"candidates": len(candidates), "finalized": finalized, "deferred": deferred, "failed": failed}
@@ -733,6 +831,8 @@ class CurrentBarCorrector:
                 bar = next((item for item in result.bars if item.code == candidate.code and item.provider == candidate.provider and item.freq == candidate.freq and _as_shanghai(item.interval_start) == candidate.interval_start), None)
                 if bar is None or not self._store.correct(candidate, bar, now, result.attempts): unchanged += 1
                 else: corrected += 1
+            except StrictReadViolation:
+                raise
             except Exception: failed += 1
         return {"candidates": len(candidates), "corrected": corrected, "unchanged": unchanged, "failed": failed}
 

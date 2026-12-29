@@ -5,6 +5,22 @@ from dataclasses import dataclass
 from quotemux.capabilities import get_capability_config_root
 
 
+def require_source_enabled(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("source instance enabled must be a boolean")
+    return value
+
+
+def source_config_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject an ambiguous enabled key before JSON discards its first value."""
+    result = {}
+    for key, value in pairs:
+        if key in {"enabled", "source_order", "contract_policy_overrides"} and key in result:
+            raise ValueError(f"duplicate source instance {key}")
+        result[key] = value
+    return result
+
+
 @dataclass(frozen=True)
 class SourceInstanceConfig:
     instance_id: str
@@ -16,6 +32,9 @@ class SourceInstanceConfig:
     config_values: dict[str, str]
     secret_values: dict[str, str]
     tags: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        require_source_enabled(self.enabled)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -32,6 +51,7 @@ class SourceInstanceConfig:
 
     @classmethod
     def from_dict(cls, payload: dict[str, object]) -> SourceInstanceConfig:
+        enabled = require_source_enabled(payload.get("enabled", False))
         config_values = payload.get("config_values", {})
         secret_values = payload.get("secret_values", {})
         timeout_value = payload.get("timeout_seconds", None)
@@ -41,7 +61,7 @@ class SourceInstanceConfig:
             instance_id=str(payload.get("instance_id", "")),
             package_id=str(payload.get("package_id", "")),
             display_name=str(payload.get("display_name", "")),
-            enabled=bool(payload.get("enabled", False)),
+            enabled=enabled,
             priority=int(payload.get("priority", 100)),
             timeout_seconds=int(timeout_value) if timeout_value not in {None, ""} else None,
             config_values={str(key): str(value) for key, value in config_values.items()} if isinstance(config_values, dict) else {},
@@ -67,10 +87,13 @@ class ContractPolicyOverride:
 
     @classmethod
     def from_dict(cls, payload: dict[str, object]) -> ContractPolicyOverride:
+        order = payload.get("source_order", [])
+        if not isinstance(order, (list, tuple)) or not all(isinstance(item, str) and item.strip() for item in order):
+            raise ValueError("invalid source_order")
         return cls(
             contract_name=str(payload.get("contract_name", "")),
             mode=str(payload.get("mode", "")),
-            source_order=tuple(str(item) for item in payload.get("source_order", [])),
+            source_order=tuple(order),
             merge_strategy=str(payload.get("merge_strategy", "")),
         )
 
@@ -100,6 +123,12 @@ class RuntimeProfile:
 
     @classmethod
     def from_dict(cls, payload: dict[str, object]) -> RuntimeProfile:
+        policies = payload.get("contract_policy_overrides", [])
+        if not isinstance(policies, (list, tuple)) or not all(isinstance(item, dict) for item in policies):
+            raise ValueError("invalid contract_policy_overrides")
+        instances = payload.get("source_instances", [])
+        if not isinstance(instances, (list, tuple)) or not all(isinstance(item, dict) for item in instances):
+            raise ValueError("invalid source_instances list")
         return cls(
             profile_id=str(payload.get("profile_id", "")),
             display_name=str(payload.get("display_name", "")),
@@ -107,8 +136,8 @@ class RuntimeProfile:
             created_at=str(payload.get("created_at", "")),
             published_at=str(payload.get("published_at", "")),
             note=str(payload.get("note", "")),
-            source_instances=tuple(SourceInstanceConfig.from_dict(item) for item in payload.get("source_instances", []) if isinstance(item, dict)),
-            contract_policy_overrides=tuple(ContractPolicyOverride.from_dict(item) for item in payload.get("contract_policy_overrides", []) if isinstance(item, dict)),
+            source_instances=tuple(SourceInstanceConfig.from_dict(item) for item in instances),
+            contract_policy_overrides=tuple(ContractPolicyOverride.from_dict(item) for item in policies),
         )
 
 

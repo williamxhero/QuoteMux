@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 import hashlib
 import json
 import math
 import os
 
 from platform_models import AdjFactorItem, AuditItem, AuctionItem, BSECodeMappingItem, CcassHoldingDetailItem, CcassHoldingItem, ChipDistributionItem, ChipPerformanceItem, CorporateActionCoverage, DisclosureDateItem, DividendItem, DividendPage, ExpressItem, ForecastItem, HKConnectHoldingItem, HKConnectTargetItem, HLSignalItem, LimitOrderAmountItem, MainBusinessItem, ManagementRewardItem, NameHistoryItem, NineTurnItem, PledgeDetailItem, PledgeStatItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, RightsIssuePage, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockAHComparisonItem, StockArchiveItem, StockBasicInfo, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinancialPitRawItem, StockFinanceIndicatorItem, StockFinancialStatementItem, StockManagerItem, StockMarginItem, StockMoneyFlowItem, StockPremarketItem, StockProfileItem, StockQuoteCodeSummary, StockQuoteItem, StockQuotesMeta, StockQuotesQueryResult, StockRiskFlagItem, StockStrategyFactorItem, StockTransactionItem, SurveyItem, TechnicalFactorItem, UnlockScheduleItem
+from quotemux.capabilities.inventory import package_orders
 from quotemux.infra.common import build_time_bounds, format_date_value, format_datetime_value, normalize_stock_code, parse_date_text
 from quotemux.infra.db.reference_reads import load_stock_active_codes_frame, load_stock_catalog_frame
 from quotemux.infra.db.market_reads import load_stock_suspension_history_frame
@@ -19,18 +20,10 @@ from quotemux.local_store import get_local_stock_catalog, get_local_stock_hl_sig
 from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query
 from quotemux.reports import ContractReport
 from quotemux.requests.stocks import StockDailyLocalWindowRequest, StockDailySnapshotRequest, StockQuotesRequest
-from quotemux.provider_timeout.runtime import run_provider_request
 from quotemux.source_packages.registry import get_default_source_package_registry
-from quotemux.stock_reference_authority import (
-    REQUIRED_AUTHORITY_SHARDS,
-    StockAuthorityInputError,
-    StockReferenceReconciliationResult,
-    freeze_stock_authority_input,
-    load_latest_completed_trading_day,
-    reconcile_stock_authority_input,
-    record_rejected_stock_authority_input,
-)
-from quotemux.stock_scope import scoped_stock_code, scoped_stock_item_code
+from quotemux.strict_read import reject_in_strict_public_read
+from quotemux.stock_reference_authority import LEGACY_CATALOG_REFRESH_PAUSED, StockAuthorityInputError
+from quotemux.stock_scope import scoped_stock_code, scoped_stock_item_code, catalog_stock_code
 from quotemux.store import load_store_result, store_result
 from quotemux.store.postgres import get_postgres_cache_store
 from quotemux.settings import QuoteMuxSettings
@@ -43,16 +36,36 @@ MONEY_FLOW_REQUEST_CODE_BATCH_SIZE = 10
 HL_SIGNAL_RECENT_WINDOW_DAYS = 20
 LIMIT_PRICE_TOLERANCE = 0.001
 LIMIT_ORDER_AMOUNT_CAPABILITY = "stocks.signals.limit_order_amount"
-DAILY_QUOTE_SOURCE_ORDER = (
-    "tushare",
-    "efinance",
-    "mootdx",
-    "akshare",
-    "opentdx",
-    "a_stock_data",
-    "free_stockdb",
-)
-INTRADAY_QUOTE_SOURCE_ORDER = ("opentdx", "mootdx", "efinance", "akshare", "tushare")
+
+
+def _limit_order_amount_steps(
+    settings: QuoteMuxSettings, trade_date: str,
+) -> tuple[ProviderStep[LimitOrderAmountItem], ...]:
+    reject_in_strict_public_read(f"limit_order_amount_missing:{LIMIT_ORDER_AMOUNT_CAPABILITY}")
+    registry = get_default_source_package_registry()
+    manifests = tuple(registry.list_packages())
+    declared, _ = package_orders(manifests).get(LIMIT_ORDER_AMOUNT_CAPABILITY, ((), ()))
+    has_handler = getattr(registry, "has_handler", None)
+    handlers = {}
+    for manifest in manifests:
+        if manifest.package_id not in declared:
+            continue
+        handler = manifest.get_handler_name_for_capability(LIMIT_ORDER_AMOUNT_CAPABILITY)
+        if has_handler is not None and not has_handler(manifest.package_id, handler):
+            continue
+
+        def build_fetcher(instance, name=handler):
+            def fetch():
+                raw_items = _source_package_call(instance.package_id, name, trade_date)
+                if not isinstance(raw_items, list):
+                    raise RuntimeError(f"{instance.package_id} 涨跌停封单额返回值不是列表")
+                return [item for item in raw_items if isinstance(item, LimitOrderAmountItem)]
+            return fetch
+
+        handlers[manifest.package_id] = (handler, build_fetcher)
+    return SourceInstanceExecutor(settings).build_steps(
+        LIMIT_ORDER_AMOUNT_CAPABILITY, handlers, declared,
+    )
 DAILY_SNAPSHOT_DIAGNOSTIC_LIMIT = 50
 DAILY_SNAPSHOT_DIAGNOSTIC_CODE_LENGTH_LIMIT = 32
 
@@ -65,10 +78,6 @@ class StockDailySnapshotCoverageError(RuntimeError):
     def __init__(self, message: str, diagnostics: dict[str, object]) -> None:
         super().__init__(message)
         self.capture_diagnostics = diagnostics
-
-
-def _is_standard_stock_code(code: str) -> bool:
-    return len(code) == 6 and code.isascii() and code.isdigit()
 
 
 def _today_text() -> str:
@@ -160,95 +169,6 @@ def _strict_stock_codes(value: str) -> list[str]:
 def _source_package_singleton(package_id: str, handler_name: str, *args: object) -> list[object]:
     item = _source_package_call(package_id, handler_name, *args)
     return [item] if item is not None else []
-
-
-def _fetch_tushare_authority_shards(
-    settings: QuoteMuxSettings,
-) -> dict[str, list[StockBasicInfo]]:
-    instances = tuple(
-        instance
-        for instance in settings.get_contract_source_instances("stocks.catalog", ("tushare",))
-        if instance.package_id == "tushare"
-    )
-    if instances == ():
-        raise StockAuthorityInputError("stocks.catalog has no configured Tushare authority instance")
-    authority_instance = instances[0]
-    shards: dict[str, list[StockBasicInfo]] = {}
-    for status in REQUIRED_AUTHORITY_SHARDS:
-        try:
-            def fetch_shard(current_status: str = status) -> list[StockBasicInfo]:
-                result = _source_package_call(
-                    authority_instance.package_id,
-                    "get_stock_catalog",
-                    [],
-                    "",
-                    "",
-                    current_status,
-                    True,
-                    10_000,
-                    0,
-                    True,
-                )
-                if not isinstance(result, (list, tuple)):
-                    raise TypeError(
-                        f"Tushare authority shard returned an invalid payload: {current_status}"
-                    )
-                return list(result)
-
-            result = run_provider_request(
-                "stocks.catalog",
-                authority_instance.package_id,
-                authority_instance.instance_id,
-                "get_stock_catalog",
-                authority_instance,
-                fetch_shard,
-                None,
-            )
-        except Exception as exc:
-            counts = {name: len(items) for name, items in shards.items()}
-            raise StockAuthorityInputError(
-                f"Tushare authority shard request failed: {status}: {exc}",
-                shard_counts=counts,
-            ) from exc
-        shards[status] = list(result)
-    return shards
-
-
-def _refresh_tushare_authoritative_catalog(
-    settings: QuoteMuxSettings,
-) -> StockReferenceReconciliationResult:
-    try:
-        shards = _fetch_tushare_authority_shards(settings)
-    except StockAuthorityInputError as exc:
-        failed_at = datetime.now(UTC)
-        record_rejected_stock_authority_input(
-            exc,
-            source_refreshed_at_utc=failed_at,
-            fresh_through=None,
-        )
-        raise
-
-    refreshed_at = datetime.now(UTC)
-    shard_counts = {name: len(items) for name, items in shards.items()}
-    try:
-        fresh_through = load_latest_completed_trading_day(refreshed_at)
-    except Exception as exc:
-        authority_error = StockAuthorityInputError(
-            f"authoritative trading calendar unavailable: {exc}",
-            shard_counts=shard_counts,
-        )
-        record_rejected_stock_authority_input(
-            authority_error,
-            source_refreshed_at_utc=refreshed_at,
-            fresh_through=None,
-        )
-        raise authority_error from exc
-    authority_input = freeze_stock_authority_input(
-        shards,
-        source_refreshed_at_utc=refreshed_at,
-        fresh_through=fresh_through,
-    )
-    return reconcile_stock_authority_input(authority_input)
 
 
 def _fallback_quote_freq(freq: str) -> str:
@@ -1044,34 +964,78 @@ def _query_stock_bars(package_id: str, handler: str, *args: object) -> list[Stoc
     return [item for item in items if _accept_stock_bar(item)]
 
 
+def _stock_quote_steps(settings: QuoteMuxSettings, capability_id: str, make_fetcher) -> tuple[ProviderStep[StockQuoteItem], ...]:
+    reject_in_strict_public_read(f"capability_missing:{capability_id}")
+    registry = get_default_source_package_registry()
+    manifests = tuple(registry.list_packages())
+    declared, _ = package_orders(manifests).get(capability_id, ((), ()))
+    handlers = {}
+    for manifest in manifests:
+        if manifest.package_id not in declared:
+            continue
+        name = manifest.get_handler_name_for_capability(capability_id)
+        if not registry.has_handler(manifest.package_id, name):
+            continue
+        handlers[manifest.package_id] = (name, make_fetcher(manifest, name, registry))
+    return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, declared)
+
+
+def _manifest_steps(
+    settings: QuoteMuxSettings,
+    capability_id: str,
+    builders: dict[str, object],
+) -> tuple[ProviderStep[object], ...]:
+    reject_in_strict_public_read(f"capability_missing:{capability_id}")
+    registry = get_default_source_package_registry()
+    manifests = tuple(registry.list_packages())
+    declared, _ = package_orders(manifests).get(capability_id, ((), ()))
+    handlers: dict[str, tuple[str, object]] = {}
+    for manifest in manifests:
+        if manifest.package_id not in declared:
+            continue
+        handler = manifest.get_handler_name_for_capability(capability_id)
+        builder = builders.get(handler)
+        if builder is None and len(builders) == 1:
+            builder = next(iter(builders.values()))
+        if builder is None or not registry.has_handler(manifest.package_id, handler):
+            continue
+        handlers[manifest.package_id] = (handler, builder)
+    return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, declared)
+
+
 def _build_steps(freq: str, request_freq: str, request_count: int | None, actual_adjust: str, settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
-    handlers = {
-        "get_stock_quotes": lambda instance: lambda missing_codes, missing_start, missing_end: _query_stock_bars(instance.package_id, "get_stock_quotes", missing_codes, request_freq, "", missing_start, missing_end, "", "", request_count, actual_adjust),
-    }
-    if freq in {"1d", "1w", "1mo"}:
-        fallback_order = DAILY_QUOTE_SOURCE_ORDER
-    else:
-        fallback_order = INTRADAY_QUOTE_SOURCE_ORDER
     capability_id = "stocks.quotes.daily" if freq in {"1d", "1w", "1mo"} else "stocks.quotes.intraday"
-    return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, fallback_order)
+
+    def make_fetcher(manifest, name, registry):
+        return lambda instance: lambda codes, start, end: _query_stock_bars(
+            instance.package_id, name, codes, request_freq, "", start, end, "", "", request_count, actual_adjust,
+        )
+
+    return _stock_quote_steps(settings, capability_id, make_fetcher)
 
 
 def _build_daily_snapshot_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
-    def fetch_snapshot(package_id: str, missing_codes: list[str], request_trade_date: str) -> list[StockQuoteItem]:
-        snapshot_items = _query_stock_bars(package_id, "get_stock_daily_snapshot_full", request_trade_date)
-        if snapshot_items != [] or missing_codes == []:
-            return snapshot_items
-        return _query_stock_bars(package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none")
+    def make_fetcher(manifest, name, registry):
+        def fetch(missing_codes, request_trade_date):
+            # Legacy quote handlers take a code list. Native snapshots take only a date.
+            if name == "get_stock_quotes":
+                quote_handler = name
+            else:
+                rows = _query_stock_bars(manifest.package_id, name, request_trade_date)
+                if rows or not missing_codes:
+                    return rows
+                try:
+                    quote_handler = manifest.get_handler_name_for_capability("stocks.quotes.daily")
+                except KeyError:
+                    return []
+                if not registry.has_handler(manifest.package_id, quote_handler):
+                    return []
+            return _query_stock_bars(
+                manifest.package_id, quote_handler, missing_codes, "1d", request_trade_date, "", "", "", "", None, "none",
+            )
+        return lambda instance: fetch
 
-    handlers = {
-        "get_stock_daily_snapshot_full": lambda instance: lambda missing_codes, request_trade_date: fetch_snapshot(instance.package_id, missing_codes, request_trade_date),
-        "get_stock_quotes": lambda instance: lambda missing_codes, request_trade_date: _query_stock_bars(instance.package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none"),
-    }
-    return SourceInstanceExecutor(settings).build_steps(
-        "stocks.quotes.daily_snapshot",
-        handlers,
-        ("tushare", "efinance", "akshare", "mootdx", "opentdx", "a_stock_data"),
-    )
+    return _stock_quote_steps(settings, "stocks.quotes.daily_snapshot", make_fetcher)
 
 
 def _indicator_codes_from_params(code: str, codes: str) -> list[str]:
@@ -1149,6 +1113,9 @@ class QuoteMuxStocks:
         return list(items), report
 
     def _source_list(self, capability_id: str, handlers: dict[str, object], source_order: tuple[str, ...], key_fields: tuple[str, ...]) -> list[object]:
+        registry = get_default_source_package_registry()
+        declared, _ = package_orders(tuple(registry.list_packages())).get(capability_id, ((), ()))
+        source_order = declared or source_order
         items, _ = run_fallback_chain_with_report(
             capability_id,
             [],
@@ -1285,10 +1252,7 @@ class QuoteMuxStocks:
                 sort_fields=("code", "trade_time"),
                 request_builder=lambda items: _build_missing_quote_requests(request.codes, items, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count, self._settings),
                 provider_steps=lambda: _build_steps(request_freq, request_freq, request_count, actual_adjust, self._settings),
-                source_order=self._settings.get_contract_source_order(
-                    contract_name,
-                    INTRADAY_QUOTE_SOURCE_ORDER if contract_name == "stocks.quotes.intraday" else DAILY_QUOTE_SOURCE_ORDER,
-                ),
+                source_order=None,
                 base_items=base_items,
                 base_source_name="fact.stock_daily_1d" if request_freq == "1d" else ("fact.stock_bar_30m" if request_freq == "30m" else "fact.stock_bar_1m"),
                 store_enabled=store_enabled and write_fact_ref,
@@ -1330,10 +1294,6 @@ class QuoteMuxStocks:
                 sort_fields=("code", "trade_time"),
                 request_builder=lambda current_items: _build_snapshot_requests(actual_trade_date, current_items, request.limit, request.offset),
                 provider_steps=lambda: _build_daily_snapshot_steps(self._settings),
-                source_order=self._settings.get_contract_source_order(
-                    "stocks.quotes.daily_snapshot",
-                    ("tushare", "efinance", "akshare", "mootdx", "opentdx", "a_stock_data"),
-                ),
                 base_items=base_items,
                 base_source_name="fact.stock_daily_1d",
                 fact_ref_writer=None,
@@ -1404,8 +1364,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date", "view"),
                 sort_fields=("code", "trade_date"),
                 request_builder=lambda items: self._build_missing_money_flow_requests(items, trade_date, start_date, end_date),
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.indicators.money_flow", handlers, ("tushare", "akshare")),
-                source_order=self._settings.get_contract_source_order("stocks.indicators.money_flow", ("tushare", "akshare")),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.indicators.money_flow", handlers),
+                source_order=None,
             )
         )
         return sorted_items
@@ -1440,8 +1400,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date", "view"),
                 sort_fields=("code", "trade_date"),
                 request_builder=build_missing_batch_requests,
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.indicators.money_flow.batch", handlers, ("tushare", "akshare")),
-                source_order=self._settings.get_contract_source_order("stocks.indicators.money_flow.batch", ("tushare", "akshare")),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.indicators.money_flow.batch", handlers),
+                source_order=None,
             )
         )
         return [item for item in sorted_items if item.code in requested_codes and item.trade_date == actual_trade_date and item.view == view]
@@ -1573,11 +1533,9 @@ class QuoteMuxStocks:
         )
 
     def get_catalog(self, codes: list[str], name: str, exchange: str, list_status: str, include_delisted: bool, limit: int, offset: int, refresh: bool = False, data_version: str = "") -> list[StockBasicInfo]:
-        if data_version != "":
-            items = [item for item in get_local_stock_catalog(codes, name, exchange, list_status, include_delisted) if _is_standard_stock_code(item.code)]
-            return items[offset: offset + ensure_limit(limit)]
         is_authority_refresh = (
-            refresh
+            not data_version
+            and refresh
             and not codes
             and not name
             and not exchange
@@ -1587,15 +1545,7 @@ class QuoteMuxStocks:
             and offset == 0
         )
         if is_authority_refresh:
-            reconciliation = _refresh_tushare_authoritative_catalog(self._settings)
-            items = [
-                item
-                for item in get_local_stock_catalog([], "", "", "", True)
-                if _is_standard_stock_code(item.code)
-            ]
-            if reconciliation.candidate_count > 0 and items == []:
-                raise RuntimeError("authoritative stock catalog committed but could not be read")
-            return items[: ensure_limit(limit)]
+            raise StockAuthorityInputError(LEGACY_CATALOG_REFRESH_PAUSED)
         items = [
             item
             for item in get_local_stock_catalog(
@@ -1605,7 +1555,7 @@ class QuoteMuxStocks:
                 list_status,
                 include_delisted,
             )
-            if _is_standard_stock_code(item.code)
+            if catalog_stock_code(item)
         ]
         return items[offset: offset + ensure_limit(limit)]
 
@@ -1638,8 +1588,8 @@ class QuoteMuxStocks:
                 key_fields=("code",),
                 sort_fields=("code",),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.profile.basic", handlers, ("tushare",)),
-                source_order=self._settings.get_contract_source_order("stocks.profile.basic", ("tushare",)),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.profile.basic", handlers),
+                source_order=None,
                 base_items=get_local_stock_catalog([code], "", "", "", True),
                 base_source_name="ref.stock",
                 fact_ref_writer=get_fact_ref_writer("stocks.profile.basic"),
@@ -1661,8 +1611,8 @@ class QuoteMuxStocks:
                 key_fields=("code",),
                 sort_fields=("code",),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.profile.company", handlers, ("tushare", "akshare")),
-                source_order=self._settings.get_contract_source_order("stocks.profile.company", ("tushare", "akshare")),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.profile.company", handlers),
+                source_order=None,
                 payload_builder=_payloads_with_as_of_date,
             )
         )
@@ -1682,8 +1632,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "start_date", "end_date", "name"),
                 sort_fields=("code", "start_date", "end_date", "name"),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.profile.name_history", handlers, ("tushare",)),
-                source_order=self._settings.get_contract_source_order("stocks.profile.name_history", ("tushare",)),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.profile.name_history", handlers),
+                source_order=None,
                 base_items=get_local_stock_name_history(code, start_date, end_date),
                 base_source_name="ref.stock_name_history",
                 fact_ref_writer=get_fact_ref_writer("stocks.profile.name_history"),
@@ -1736,8 +1686,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date", "signal", "first_extreme"),
                 sort_fields=("code", "trade_date", "signal"),
                 request_builder=lambda current_items: _build_hl_signal_requests(current_items, trade_date, start_date, end_date, self._settings),
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.signals.hl", handlers, ("derived_core",)),
-                source_order=self._settings.get_contract_source_order("stocks.signals.hl", ("derived_core",)),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.signals.hl", handlers),
+                source_order=None,
                 base_items=get_local_stock_hl_signal(normalized, trade_date, start_date, end_date),
                 base_source_name="fact.stock_daily_1d",
             )
@@ -1747,8 +1697,17 @@ class QuoteMuxStocks:
     def get_nine_turn(self, code: str, freq: str, trade_date: str, start_date: str, end_date: str) -> list[NineTurnItem]:
         code = _strict_stock_code(code)
         if freq not in {"", "D", "daily"}:
-            items = _source_package_call("derived_core", "get_nine_turn", code, freq, trade_date, start_date, end_date)
-            return sorted([item for item in items if isinstance(item, NineTurnItem)], key=lambda item: (item.code, item.trade_time, item.freq)) if isinstance(items, list) else []
+            handlers = {
+                "get_nine_turn": lambda instance: lambda: _source_package_call(
+                    instance.package_id, "get_nine_turn", code, freq, trade_date, start_date, end_date,
+                ),
+            }
+            steps = _manifest_steps(self._settings, "stocks.signals.nine_turn", handlers)
+            items, _ = run_fallback_chain_with_report(
+                "stocks.signals.nine_turn", [], ("code", "trade_time", "freq"),
+                lambda current: [()] if current == [] else [], steps,
+            )
+            return sorted([item for item in items if isinstance(item, NineTurnItem)], key=lambda item: (item.code, item.trade_time, item.freq))
         store_identity = {"code": code, "freq": freq, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_nine_turn": lambda instance: lambda: _source_package_call(instance.package_id, "get_nine_turn", code, freq, trade_date, start_date, end_date),
@@ -1780,8 +1739,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date"),
                 sort_fields=("code", "trade_date"),
                 request_builder=lambda current_items: [()],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.factors.adj", handlers, ("tushare", "akshare")),
-                source_order=self._settings.get_contract_source_order("stocks.factors.adj", ("tushare", "akshare")),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.factors.adj", handlers),
+                source_order=None,
                 base_items=local_items,
                 base_source_name="fact.stock_daily_1d",
                 fact_ref_writer=get_fact_ref_writer("stocks.factors.adj"),
@@ -1821,12 +1780,8 @@ class QuoteMuxStocks:
             [],
             ("code", "trade_date"),
             lambda current_items: [()] if current_items == [] else [],
-            SourceInstanceExecutor(self._settings).build_steps(
-                "stocks.factors.strategy_window", handlers, ("derived_core",)
-            ),
-            self._settings.get_contract_source_order(
-                "stocks.factors.strategy_window", ("derived_core",)
-            ),
+            _manifest_steps(self._settings, "stocks.factors.strategy_window", handlers),
+            None,
         )
         if report.total_error_count() > 0:
             raise RuntimeError("MarketHub strategy factor provider 执行失败")
@@ -1915,8 +1870,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date"),
                 sort_fields=("code", "trade_date"),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps(capability_id, handlers, ("tushare",)),
-                source_order=self._settings.get_contract_source_order(capability_id, ("tushare",)),
+                provider_steps=lambda: _manifest_steps(self._settings, capability_id, handlers),
+                source_order=None,
             )
         )
         return sorted_items
@@ -1958,45 +1913,69 @@ class QuoteMuxStocks:
         actual_trade_date = format_date_value(trade_date)
         if actual_trade_date == "":
             raise ValueError("trade_date 不能为空")
+        capability = LIMIT_ORDER_AMOUNT_CAPABILITY
         store_identity = {"trade_date": actual_trade_date}
-        items, _ = load_store_result(LIMIT_ORDER_AMOUNT_CAPABILITY, store_identity, LimitOrderAmountItem)
-        if items == [] and self._settings.is_source_enabled("crawler_provider"):
-            raw_items = _source_package_call("crawler_provider", "get_limit_order_amount", actual_trade_date)
-            if not isinstance(raw_items, list):
-                raise RuntimeError("crawler_provider 涨跌停封单额返回值不是列表")
-            items = [item for item in raw_items if isinstance(item, LimitOrderAmountItem)]
-            if items != []:
-                report = ContractReport(contract_name=LIMIT_ORDER_AMOUNT_CAPABILITY, source_hit_counts={"crawler_provider": 1}, source_request_counts={"crawler_provider": 1})
-                write_result = store_result(LIMIT_ORDER_AMOUNT_CAPABILITY, store_identity, items, report, report.quarantine_count)
-                report.with_store_stats(miss=True, write=write_result.status == "write")
-        if items == [] and self._settings.is_source_enabled("akshare"):
-            raw_items = _source_package_call("akshare", "get_limit_order_amount", actual_trade_date)
-            if not isinstance(raw_items, list):
-                raise RuntimeError("akshare 涨跌停封单额返回值不是列表")
-            items = [item for item in raw_items if isinstance(item, LimitOrderAmountItem)]
-            if items != []:
-                report = ContractReport(contract_name=LIMIT_ORDER_AMOUNT_CAPABILITY, source_hit_counts={"akshare": 1}, source_request_counts={"akshare": 1})
-                write_result = store_result(LIMIT_ORDER_AMOUNT_CAPABILITY, store_identity, items, report, report.quarantine_count)
-                report.with_store_stats(miss=True, write=write_result.status == "write")
+        items, _ = execute_capability_query(
+            CapabilityQuerySpec(
+                capability_id=capability,
+                store_identity=store_identity,
+                model_type=LimitOrderAmountItem,
+                key_fields=("trade_date", "limit_side", "code"),
+                sort_fields=("trade_date", "limit_side", "code"),
+                request_builder=lambda current_items: [()] if current_items == [] else [],
+                provider_steps=lambda: _limit_order_amount_steps(self._settings, actual_trade_date),
+                source_order=self._settings.contract_source_orders.get(capability) or None,
+                report_adopted_instances=True,
+            )
+        )
         return sorted(items, key=lambda item: (item.trade_date, item.limit_side, item.code))
 
     def build_limit_order_amount_candidates(self, trade_date: str) -> list[LimitOrderAmountItem]:
         actual_trade_date = format_date_value(trade_date)
         if actual_trade_date == "":
             raise ValueError("trade_date 不能为空")
-        candidates = _source_package_call("crawler_provider", "get_limit_stock_candidates", actual_trade_date)
-        if not isinstance(candidates, list):
-            raise RuntimeError("crawler_provider 涨跌停候选返回值不是列表")
+        reject_in_strict_public_read("limit_order_amount_candidates_missing")
+        registry = get_default_source_package_registry()
+        manifests = tuple(registry.list_packages())
+        declared, _ = package_orders(manifests).get(LIMIT_ORDER_AMOUNT_CAPABILITY, ((), ()))
+        handlers = {}
+        for manifest in manifests:
+            if manifest.package_id not in declared or not registry.has_handler(manifest.package_id, "get_limit_stock_candidates"):
+                continue
+
+            def build_fetcher(instance, handler="get_limit_stock_candidates"):
+                def fetch():
+                    rows = _source_package_call(instance.package_id, handler, actual_trade_date)
+                    if not isinstance(rows, list):
+                        raise RuntimeError(f"{instance.package_id} 涨跌停候选返回值不是列表")
+                    return [item for item in rows if isinstance(item, LimitOrderAmountItem)]
+                return fetch
+
+            handlers[manifest.package_id] = (manifest.get_handler_name_for_capability(LIMIT_ORDER_AMOUNT_CAPABILITY), build_fetcher)
+        steps = SourceInstanceExecutor(self._settings).build_steps(LIMIT_ORDER_AMOUNT_CAPABILITY, handlers, declared)
+        candidates, _ = run_fallback_chain_with_report(
+            LIMIT_ORDER_AMOUNT_CAPABILITY, [], ("trade_date", "limit_side", "code"),
+            lambda current: [()] if current == [] else [], steps,
+        )
         return sorted(candidates, key=lambda item: (item.limit_side, item.code))
 
     def run_limit_order_amount_capture(self, trade_date: str) -> dict[str, object]:
         actual_trade_date = format_date_value(trade_date) or datetime.now().strftime("%Y-%m-%d")
-        raw_items = _source_package_call("crawler_provider", "get_limit_order_amount", actual_trade_date)
-        if not isinstance(raw_items, list):
-            raise RuntimeError("crawler_provider 涨跌停封单额返回值不是列表")
-        items = [item for item in raw_items if isinstance(item, LimitOrderAmountItem)]
+        items, report = execute_capability_query(
+            CapabilityQuerySpec(
+                capability_id=LIMIT_ORDER_AMOUNT_CAPABILITY,
+                store_identity={"trade_date": actual_trade_date},
+                model_type=LimitOrderAmountItem,
+                key_fields=("trade_date", "limit_side", "code"),
+                sort_fields=("trade_date", "limit_side", "code"),
+                request_builder=lambda current_items: [] if current_items else [()],
+                provider_steps=lambda: _limit_order_amount_steps(self._settings, actual_trade_date),
+                source_order=self._settings.contract_source_orders.get(LIMIT_ORDER_AMOUNT_CAPABILITY) or None,
+                report_adopted_instances=True,
+                store_enabled=False,
+            )
+        )
         sorted_items = sorted(items, key=lambda item: (item.limit_side, item.code))
-        report = ContractReport(contract_name=LIMIT_ORDER_AMOUNT_CAPABILITY, source_hit_counts={"crawler_provider": 1}, source_request_counts={"crawler_provider": 1})
         if sorted_items == []:
             return {
                 "status": "failed",
@@ -2004,7 +1983,7 @@ class QuoteMuxStocks:
                 "candidate_count": 0,
                 "row_count": len(sorted_items),
                 "items": [item.model_dump() for item in sorted_items],
-                "error_message": "crawler_provider 运行库未找到涨跌停封单额数据，已跳过写入",
+                "error_message": "已配置来源未返回涨跌停封单额数据，已跳过写入",
                 "report": report.to_dict(),
             }
         write_result = store_result(LIMIT_ORDER_AMOUNT_CAPABILITY, {"trade_date": actual_trade_date}, sorted_items, report, report.quarantine_count)
@@ -2385,8 +2364,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "report_period", "rank", "shareholder_name"),
                 sort_fields=("code", "report_period", "rank"),
                 request_builder=lambda current_items: _build_shareholder_top10_requests(current_items, report_period, start_period, end_period),
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.ownership.shareholders.top10", handlers, ("akshare", "tushare")),
-                source_order=self._settings.get_contract_source_order("stocks.ownership.shareholders.top10", ("akshare", "tushare")),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.ownership.shareholders.top10", handlers),
+                source_order=None,
             )
         )
         return list(items)
@@ -2405,8 +2384,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "report_period", "rank", "shareholder_name"),
                 sort_fields=("code", "report_period", "rank"),
                 request_builder=lambda current_items: _build_shareholder_top10_requests(current_items, report_period, start_period, end_period),
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.ownership.shareholders.top10_float", handlers, ("akshare", "tushare")),
-                source_order=self._settings.get_contract_source_order("stocks.ownership.shareholders.top10_float", ("akshare", "tushare")),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.ownership.shareholders.top10_float", handlers),
+                source_order=None,
             )
         )
         return list(items)

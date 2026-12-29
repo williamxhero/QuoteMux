@@ -24,7 +24,8 @@ class CapabilityQuerySpec(Generic[T]):
     sort_fields: tuple[str, ...]
     request_builder: Callable[[list[T]], list[tuple[object, ...]]]
     provider_steps: tuple[ProviderStep[T], ...] | Callable[[], tuple[ProviderStep[T], ...]]
-    source_order: tuple[str, ...]
+    # None preserves the resolved step order, including explicit per-call settings.
+    source_order: tuple[str, ...] | None
     base_items: Sequence[T] = ()
     base_source_name: str = ""
     store_enabled: bool = True
@@ -32,6 +33,7 @@ class CapabilityQuerySpec(Generic[T]):
     payload_builder: Callable[[list[T]], list[object]] | None = None
     fact_ref_writer: Callable[[list[T]], bool] | None = None
     accept_cached_item: Callable[[T], bool] | None = None
+    report_adopted_instances: bool = False
 
 
 def _store_hit_report(capability_id: str) -> ContractReport:
@@ -128,16 +130,20 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
             report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale")
         return sorted_items, report
 
+    steps = _provider_steps(spec)
     merged_items, fallback_report = run_fallback_chain_with_report(
         spec.capability_id,
         base_items,
         spec.key_fields,
         spec.request_builder,
-        _provider_steps(spec),
-        spec.source_order,
+        steps,
+        spec.source_order if spec.source_order is not None else tuple(step.step_id for step in steps),
     )
     sorted_items = sort_items(merged_items, spec.sort_fields) if spec.sort_fields else merged_items
-    report = ContractReport.from_fallback_report(spec.capability_id, fallback_report, spec.base_source_name, _has_items(spec.base_items))
+    report = ContractReport.from_fallback_report(
+        spec.capability_id, fallback_report, spec.base_source_name, _has_items(spec.base_items),
+        report_adopted_instances=spec.report_adopted_instances,
+    )
     if spec.fact_ref_writer is not None:
         provider_items = _changed_items(base_items, sorted_items, spec.key_fields)
         fact_ref_written = _write_fact_ref_items(spec.capability_id, spec.fact_ref_writer, provider_items)
