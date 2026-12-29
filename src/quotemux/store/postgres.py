@@ -23,6 +23,14 @@ from quotemux.news_scope import (
     news_stock_bindings,
 )
 from quotemux.reports import ContractReport
+from quotemux.research_rankings import (
+    RANKING_CAPABILITIES,
+    RANKING_SAMPLE_SCOPE,
+    ranking_request_bounds,
+    ranking_request_identity,
+    ranking_sample_payloads,
+)
+from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE
 from quotemux.store.cache_db import execute_many, execute_sql, query_dataframe
 from quotemux.store.default_update_policy import cache_enabled_from_ttl_days, get_capability_update_policy_default, ttl_seconds_from_days
 from quotemux.store.payload_store import CachePayloadRef, get_payload, put_payload
@@ -857,6 +865,24 @@ class CacheCoverageRepository:
             """,
             (capability_id, scope_identity),
         )
+        return self._from_frame(frame)
+
+    def find_ranking_samples(self, capability_id: str, start: datetime, end: datetime) -> tuple[CacheCoverage, ...]:
+        if not _ensure_schema():
+            return ()
+        frame = query_dataframe(
+            """
+            select scope_identity, time_start, time_end, fresh_until, row_count, source_json
+            from capability_cache_coverage
+            where capability_id = %s and time_start = %s and time_end = %s and scope_identity like %s escape '\\'
+            order by updated_at desc, id desc
+            """,
+            (capability_id, start, end, _sql_like_descendant_prefix(RANKING_SAMPLE_SCOPE)),
+        )
+        return self._from_frame(frame)
+
+    @staticmethod
+    def _from_frame(frame: pd.DataFrame) -> tuple[CacheCoverage, ...]:
         if _is_empty_dataframe(frame):
             return ()
         return tuple(
@@ -1393,6 +1419,84 @@ def _news_page_valid(payloads: Sequence[dict[str, object]], identity: dict[str, 
     return True
 
 
+def _ranking_sample_source(capability_id: str, source: dict[str, object]) -> dict[str, str] | None:
+    report = source.get("report")
+    if not isinstance(report, dict) or report.get("capability_id") != capability_id or report.get("contract_name") != capability_id:
+        return None
+    hits = report.get("source_hit_counts")
+    reported_requests = report.get("source_request_counts")
+    instances = report.get("source_instance_reports")
+    if not isinstance(hits, dict) or not isinstance(reported_requests, dict) or not isinstance(instances, list):
+        return None
+    selected = None
+    request_counts: dict[str, int] = {}
+    requested_instances: list[str] = []
+    seen_instances: set[str] = set()
+    for instance in instances:
+        if not isinstance(instance, dict):
+            return None
+        package, instance_id, handler = (instance.get(key) for key in ("package_id", "source_instance_id", "handler"))
+        if not all(isinstance(value, str) and value.strip() for value in (package, instance_id, handler)):
+            return None
+        if instance_id in seen_instances:
+            return None
+        seen_instances.add(instance_id)
+        requests, successes, errors = (instance.get(key) for key in ("request_count", "success_count", "error_count"))
+        if not all(type(count) is int and count >= 0 for count in (requests, successes, errors)) or requests != successes + errors:
+            return None
+        request_counts[package] = request_counts.get(package, 0) + requests
+        if requests:
+            requested_instances.append(instance_id)
+        adopted = instance.get("adopted", False)
+        if type(adopted) is not bool:
+            return None
+        if adopted:
+            if selected is not None or (requests, successes, errors) != (1, 1, 0):
+                return None
+            selected = {"provider": package, "source_instance_id": instance_id, "handler": handler}
+    if selected is None or any(type(count) is not int for count in (*hits.values(), *reported_requests.values())):
+        return None
+    expected_hits = {package: int(package == selected["provider"]) for package in request_counts}
+    if (
+        hits != expected_hits
+        or reported_requests != request_counts
+        or source.get("packages") != sorted(request_counts)
+        or source.get("source_instances") != requested_instances
+    ):
+        return None
+    return selected
+
+
+def _ranking_sample_digest(value: object) -> str:
+    canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _ranking_sample_receipt(
+    capability_id: str,
+    identity: dict[str, object],
+    payloads: tuple[dict[str, object], ...],
+    source: dict[str, object],
+    selected: dict[str, str],
+) -> dict[str, object]:
+    metadata = {
+        "scope": RANKING_SAMPLE_SCOPE,
+        "capability_id": capability_id,
+        "request": identity,
+        "observed_count": len(payloads),
+        **selected,
+        "source_report_sha256": _ranking_sample_digest(source),
+    }
+    return {**metadata, "rowset_sha256": _ranking_sample_digest({**metadata, "items": payloads})}
+
+
+_RANKING_SAMPLE_LIMIT_PREFIX = f"{RANKING_SAMPLE_SCOPE}|limit="
+
+
+def _ranking_sample_rowset(digest: str) -> str:
+    return f"{RANKING_SAMPLE_SCOPE}|rowset={digest}"
+
+
 class UnifiedPostgresCacheStore:
     def __init__(self) -> None:
         self.policies = CachePolicyRepository()
@@ -1412,6 +1516,8 @@ class UnifiedPostgresCacheStore:
             return self._read_audited_index_members(policy, request_identity)
         if capability_id == NEWS_CAPABILITY:
             return self._read_news_page(policy, request_identity)
+        if capability_id in RANKING_CAPABILITIES:
+            return self._read_ranking_sample(policy, request_identity)
         scopes = _request_scopes(policy, request_identity)
         now = datetime.now()
         full_coverages: list[tuple[CacheScope, CacheCoverage]] = []
@@ -1519,6 +1625,93 @@ class UnifiedPostgresCacheStore:
         coverage_ok = self.coverage.upsert_many(NEWS_CAPABILITY, ((scope, len(rows), fresh_until, receipt),))
         return CacheWriteResult("write" if coverage_ok else CACHE_SKIP, len(rows), int(coverage_ok))
 
+    def _read_ranking_sample(self, policy: CachePolicy, request_identity: dict[str, object]) -> CacheReadResult:
+        capability = policy.capability_id
+        if request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE:
+            return CacheReadResult(CACHE_MISS, (), RANKING_SAMPLE_SCOPE, None, None, {"reason": "market_scope_required"})
+        identity = ranking_request_identity(capability, request_identity)
+        start, end = ranking_request_bounds(identity)
+        limit = int(identity["limit"])
+        miss = CacheReadResult(CACHE_MISS, (), RANKING_SAMPLE_SCOPE, start, end, {})
+        for entry in self.coverage.find_ranking_samples(capability, start, end):
+            suffix = entry.scope_identity.removeprefix(_RANKING_SAMPLE_LIMIT_PREFIX)
+            if not suffix.isascii() or not suffix.isdecimal():
+                continue
+            try:
+                captured_limit = int(suffix)
+            except ValueError:
+                continue
+            if captured_limit >= limit and entry.scope_identity == f"{_RANKING_SAMPLE_LIMIT_PREFIX}{captured_limit}":
+                break
+        else:
+            return miss
+        if (
+            entry.time_start != start or entry.time_end != end
+            or not _is_fresh(policy, entry.fresh_until, datetime.now())
+            or not 0 < entry.row_count <= captured_limit
+        ):
+            return miss
+        source = {key: value for key, value in entry.source_json.items() if key != "research_ranking"}
+        selected = _ranking_sample_source(capability, source)
+        receipt = entry.source_json.get("research_ranking")
+        if selected is None or not isinstance(receipt, dict):
+            return miss
+        digest = receipt.get("rowset_sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            return miss
+        captured_identity = {**identity, "limit": captured_limit}
+        try:
+            payloads = self.rows.read(
+                capability, start, end, _policy_ignores_ttl(policy), _ranking_sample_rowset(digest),
+                source_sha256=_ranking_sample_digest(entry.source_json),
+            )
+            if len(payloads) != entry.row_count or payloads != ranking_sample_payloads(capability, captured_identity, payloads):
+                return miss
+            if receipt != _ranking_sample_receipt(capability, captured_identity, payloads, source, selected):
+                return miss
+        except (TypeError, ValueError):
+            return miss
+        return CacheReadResult(CACHE_HIT, payloads[:limit], entry.scope_identity, start, end, {"research_ranking": receipt})
+
+    def _write_ranking_sample(
+        self, policy: CachePolicy, request_identity: dict[str, object], items: Sequence[object], report: ContractReport,
+    ) -> CacheWriteResult:
+        skip = CacheWriteResult(CACHE_SKIP, 0, 0)
+        capability = policy.capability_id
+        if not policy.enabled or request_identity.get("market_scope") != STOCK_FINANCIAL_MARKET_SCOPE or report.capability_id != capability:
+            return skip
+        identity = ranking_request_identity(capability, request_identity)
+        if not 0 < len(items) <= int(identity["limit"]):
+            return skip
+        source = _source_json(report)
+        selected = _ranking_sample_source(capability, source)
+        payloads = ranking_sample_payloads(capability, identity, items)
+        if selected is None or not payloads or len(payloads) != len(items):
+            return skip
+        try:
+            receipt = _ranking_sample_receipt(capability, identity, payloads, source, selected)
+        except (TypeError, ValueError):
+            return skip
+        source_json = {**source, "research_ranking": receipt}
+        prefix = _ranking_sample_rowset(str(receipt["rowset_sha256"]))
+        start, end = ranking_request_bounds(identity)
+        fresh_until = _fresh_until_from_ttl(datetime.now(), policy.ttl_seconds)
+        rows = [
+            (
+                datetime.fromisoformat(str(payload["trade_date"])) if "trade_date" in payload else start,
+                f"{prefix}|position={position:018d}",
+                payload,
+                source_json,
+                fresh_until,
+            )
+            for position, payload in enumerate(payloads)
+        ]
+        if not self.rows.upsert_many(capability, rows):
+            return skip
+        scope = CacheScope(f"{_RANKING_SAMPLE_LIMIT_PREFIX}{identity['limit']}", {}, start, end)
+        coverage_ok = self.coverage.upsert_many(capability, ((scope, len(rows), fresh_until, source_json),))
+        return CacheWriteResult("write" if coverage_ok else CACHE_SKIP, len(rows), int(coverage_ok))
+
     def _read_audited_index_members(self, policy: CachePolicy, request_identity: dict[str, object]) -> CacheReadResult:
         from quotemux.index_member_capture import AUDIT_NAMESPACE, is_audited_policy, snapshot_receipt
 
@@ -1614,6 +1807,8 @@ class UnifiedPostgresCacheStore:
             return CacheWriteResult(CACHE_SKIP, 0, 0)
         if capability_id == NEWS_CAPABILITY:
             return self._write_news_page(policy, request_identity, items, report)
+        if capability_id in RANKING_CAPABILITIES:
+            return self._write_ranking_sample(policy, request_identity, items, report)
         written_at = datetime.now()
         fresh_until = _fresh_until_from_ttl(written_at, policy.ttl_seconds)
         source_json = _source_json(report)

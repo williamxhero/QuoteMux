@@ -14,6 +14,7 @@ class SourceInstanceReport:
     success_count: int
     error_count: int
     elapsed_ms: float
+    adopted: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -24,6 +25,7 @@ class SourceInstanceReport:
             "success_count": self.success_count,
             "error_count": self.error_count,
             "elapsed_ms": self.elapsed_ms,
+            **({"adopted": True} if self.adopted else {}),
         }
 
 
