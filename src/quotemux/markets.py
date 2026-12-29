@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 
 from platform_models import AuctionItem, BlockTradeItem, ConnectActiveTop10Item, ConnectCapitalFlowItem, ConnectQuotaItem, DragonTigerInstitutionItem, DragonTigerItem, HotMoneyDetailItem, HotMoneyProfileItem, MarketCapitalFlowItem, TradingCalendarItem, TradingSessionItem
+from quotemux.capabilities.inventory import package_orders
 from quotemux.infra.common import format_date_value, parse_date_text
 from quotemux.runtime_core.executor import ProviderStep, SourceInstanceExecutor, run_fallback_chain_with_report
 from quotemux.common import ensure_limit
@@ -116,10 +117,40 @@ def _connect_active_top10_needs_refresh(items: list[ConnectActiveTop10Item]) -> 
     return any(item.market.startswith("northbound") and item.net_amount is None for item in items)
 
 
-def _connect_flow_source_order(settings: QuoteMuxSettings) -> tuple[str, ...]:
-    if settings.enabled_sources != ():
-        return tuple(source_name for source_name in ("akshare", "tushare") if source_name in settings.enabled_sources)
-    return ("akshare", "tushare")
+_CONNECT_FLOW = "markets.connect.capital_flow"
+
+
+def _connect_flow_steps(
+    settings: QuoteMuxSettings, trade_date: str, start_date: str, end_date: str,
+) -> tuple[ProviderStep[ConnectCapitalFlowItem], ...]:
+    reject_in_strict_public_read(f"connect_flow_missing:{_CONNECT_FLOW}")
+    manifests = tuple(get_default_source_package_registry().list_packages())
+    declared, _ = package_orders(manifests).get(_CONNECT_FLOW, ((), ()))
+    registry = get_default_source_package_registry()
+    handlers = {}
+    for manifest in manifests:
+        if manifest.package_id not in declared:
+            continue
+        handler = manifest.get_handler_name_for_capability(_CONNECT_FLOW)
+        has_handler = getattr(registry, "has_handler", None)
+        if has_handler is None or has_handler(manifest.package_id, handler):
+            handlers[manifest.package_id] = handler
+    steps = []
+    for instance in settings.get_contract_source_instances(_CONNECT_FLOW, declared):
+        package_id = instance.package_id
+        handler = handlers.get(package_id)
+        if instance.enabled is not True or not handler:
+            continue
+
+        def fetch(package=package_id, name=handler):
+            return _source_package_call(package, name, trade_date, start_date, end_date)
+
+        steps.append(ProviderStep(
+            name=package_id, source_instance_id=instance.instance_id, handler=handler,
+            fetcher=fetch, planned_capability=_CONNECT_FLOW,
+            requires_active_instance=not settings.enabled_sources,
+        ))
+    return tuple(steps)
 
 
 class QuoteMuxMarkets:
@@ -320,21 +351,17 @@ class QuoteMuxMarkets:
 
     def get_connect_capital_flow(self, trade_date: str, start_date: str, end_date: str) -> list[ConnectCapitalFlowItem]:
         store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date}
-        handlers = {
-            "get_connect_capital_flow": lambda instance: lambda: _source_package_call(instance.package_id, "get_connect_capital_flow", trade_date, start_date, end_date),
-        }
-        package_order = _connect_flow_source_order(self._settings)
-        source_order = self._settings.get_contract_source_order("markets.connect.capital_flow", package_order)
         items, _ = execute_capability_query(
             CapabilityQuerySpec(
-                capability_id="markets.connect.capital_flow",
+                capability_id=_CONNECT_FLOW,
                 store_identity=store_identity,
                 model_type=ConnectCapitalFlowItem,
                 key_fields=("market", "trade_date"),
                 sort_fields=("trade_date", "market"),
                 request_builder=lambda current_items: _build_connect_flow_requests(current_items, trade_date, start_date, end_date),
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("markets.connect.capital_flow", handlers, package_order),
-                source_order=source_order,
+                provider_steps=lambda: _connect_flow_steps(self._settings, trade_date, start_date, end_date),
+                source_order=self._settings.contract_source_orders.get(_CONNECT_FLOW) or None,
+                report_adopted_instances=True,
             )
         )
         return _dedupe_connect_flow_items(items)
