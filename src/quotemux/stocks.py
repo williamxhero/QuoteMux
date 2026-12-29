@@ -964,37 +964,55 @@ def _query_stock_bars(package_id: str, handler: str, *args: object) -> list[Stoc
     return [item for item in items if _accept_stock_bar(item)]
 
 
-def _declared_source_order(capability_id: str) -> tuple[str, ...]:
+def _stock_quote_steps(settings: QuoteMuxSettings, capability_id: str, make_fetcher) -> tuple[ProviderStep[StockQuoteItem], ...]:
     reject_in_strict_public_read(f"capability_missing:{capability_id}")
     registry = get_default_source_package_registry()
-    order, _ = package_orders(tuple(registry.list_packages())).get(capability_id, ((), ()))
-    return order
+    manifests = tuple(registry.list_packages())
+    declared, _ = package_orders(manifests).get(capability_id, ((), ()))
+    handlers = {}
+    for manifest in manifests:
+        if manifest.package_id not in declared:
+            continue
+        name = manifest.get_handler_name_for_capability(capability_id)
+        if not registry.has_handler(manifest.package_id, name):
+            continue
+        handlers[manifest.package_id] = (name, make_fetcher(manifest, name, registry))
+    return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, declared)
 
 
 def _build_steps(freq: str, request_freq: str, request_count: int | None, actual_adjust: str, settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
-    handlers = {
-        "get_stock_quotes": lambda instance: lambda missing_codes, missing_start, missing_end: _query_stock_bars(instance.package_id, "get_stock_quotes", missing_codes, request_freq, "", missing_start, missing_end, "", "", request_count, actual_adjust),
-    }
     capability_id = "stocks.quotes.daily" if freq in {"1d", "1w", "1mo"} else "stocks.quotes.intraday"
-    return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, _declared_source_order(capability_id))
+
+    def make_fetcher(manifest, name, registry):
+        return lambda instance: lambda codes, start, end: _query_stock_bars(
+            instance.package_id, name, codes, request_freq, "", start, end, "", "", request_count, actual_adjust,
+        )
+
+    return _stock_quote_steps(settings, capability_id, make_fetcher)
 
 
 def _build_daily_snapshot_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
-    def fetch_snapshot(package_id: str, missing_codes: list[str], request_trade_date: str) -> list[StockQuoteItem]:
-        snapshot_items = _query_stock_bars(package_id, "get_stock_daily_snapshot_full", request_trade_date)
-        if snapshot_items != [] or missing_codes == []:
-            return snapshot_items
-        return _query_stock_bars(package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none")
+    def make_fetcher(manifest, name, registry):
+        def fetch(missing_codes, request_trade_date):
+            # Legacy quote handlers take a code list. Native snapshots take only a date.
+            if name == "get_stock_quotes":
+                quote_handler = name
+            else:
+                rows = _query_stock_bars(manifest.package_id, name, request_trade_date)
+                if rows or not missing_codes:
+                    return rows
+                try:
+                    quote_handler = manifest.get_handler_name_for_capability("stocks.quotes.daily")
+                except KeyError:
+                    return []
+                if not registry.has_handler(manifest.package_id, quote_handler):
+                    return []
+            return _query_stock_bars(
+                manifest.package_id, quote_handler, missing_codes, "1d", request_trade_date, "", "", "", "", None, "none",
+            )
+        return lambda instance: fetch
 
-    handlers = {
-        "get_stock_daily_snapshot_full": lambda instance: lambda missing_codes, request_trade_date: fetch_snapshot(instance.package_id, missing_codes, request_trade_date),
-        "get_stock_quotes": lambda instance: lambda missing_codes, request_trade_date: _query_stock_bars(instance.package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none"),
-    }
-    return SourceInstanceExecutor(settings).build_steps(
-        "stocks.quotes.daily_snapshot",
-        handlers,
-        _declared_source_order("stocks.quotes.daily_snapshot"),
-    )
+    return _stock_quote_steps(settings, "stocks.quotes.daily_snapshot", make_fetcher)
 
 
 def _indicator_codes_from_params(code: str, codes: str) -> list[str]:
@@ -1250,10 +1268,6 @@ class QuoteMuxStocks:
                 sort_fields=("code", "trade_time"),
                 request_builder=lambda current_items: _build_snapshot_requests(actual_trade_date, current_items, request.limit, request.offset),
                 provider_steps=lambda: _build_daily_snapshot_steps(self._settings),
-                source_order=self._settings.get_contract_source_order(
-                    "stocks.quotes.daily_snapshot",
-                    ("tushare", "efinance", "akshare", "mootdx", "opentdx", "a_stock_data"),
-                ),
                 base_items=base_items,
                 base_source_name="fact.stock_daily_1d",
                 fact_ref_writer=None,
@@ -1903,7 +1917,7 @@ class QuoteMuxStocks:
                 model_type=LimitOrderAmountItem,
                 key_fields=("trade_date", "limit_side", "code"),
                 sort_fields=("trade_date", "limit_side", "code"),
-                request_builder=lambda _current_items: [()],
+                request_builder=lambda current_items: [] if current_items else [()],
                 provider_steps=lambda: _limit_order_amount_steps(self._settings, actual_trade_date),
                 source_order=self._settings.contract_source_orders.get(LIMIT_ORDER_AMOUNT_CAPABILITY) or None,
                 report_adopted_instances=True,
@@ -1918,7 +1932,7 @@ class QuoteMuxStocks:
                 "candidate_count": 0,
                 "row_count": len(sorted_items),
                 "items": [item.model_dump() for item in sorted_items],
-                "error_message": "crawler_provider 运行库未找到涨跌停封单额数据，已跳过写入",
+                "error_message": "已配置来源未返回涨跌停封单额数据，已跳过写入",
                 "report": report.to_dict(),
             }
         write_result = store_result(LIMIT_ORDER_AMOUNT_CAPABILITY, {"trade_date": actual_trade_date}, sorted_items, report, report.quarantine_count)
