@@ -120,37 +120,44 @@ def _connect_active_top10_needs_refresh(items: list[ConnectActiveTop10Item]) -> 
 _CONNECT_FLOW = "markets.connect.capital_flow"
 
 
-def _connect_flow_steps(
-    settings: QuoteMuxSettings, trade_date: str, start_date: str, end_date: str,
-) -> tuple[ProviderStep[ConnectCapitalFlowItem], ...]:
-    reject_in_strict_public_read(f"connect_flow_missing:{_CONNECT_FLOW}")
-    manifests = tuple(get_default_source_package_registry().list_packages())
-    declared, _ = package_orders(manifests).get(_CONNECT_FLOW, ((), ()))
+def _declared_capability_steps(
+    settings: QuoteMuxSettings,
+    capability_id: str,
+    args: tuple[object, ...] = (),
+    *,
+    append_request: bool = False,
+    trailing_args: tuple[object, ...] = (),
+) -> tuple[ProviderStep[object], ...]:
+    reject_in_strict_public_read(f"capability_missing:{capability_id}")
     registry = get_default_source_package_registry()
+    manifests = tuple(registry.list_packages())
+    declared, _ = package_orders(manifests).get(capability_id, ((), ()))
     handlers = {}
+    has_handler = getattr(registry, "has_handler", None)
     for manifest in manifests:
         if manifest.package_id not in declared:
             continue
-        handler = manifest.get_handler_name_for_capability(_CONNECT_FLOW)
-        has_handler = getattr(registry, "has_handler", None)
-        if has_handler is None or has_handler(manifest.package_id, handler):
-            handlers[manifest.package_id] = handler
-    steps = []
-    for instance in settings.get_contract_source_instances(_CONNECT_FLOW, declared):
-        package_id = instance.package_id
-        handler = handlers.get(package_id)
-        if instance.enabled is not True or not handler:
+        handler = manifest.get_handler_name_for_capability(capability_id)
+        if has_handler is not None and not has_handler(manifest.package_id, handler):
             continue
 
-        def fetch(package=package_id, name=handler):
-            return _source_package_call(package, name, trade_date, start_date, end_date)
+        def build_fetcher(instance, name=handler):
+            if append_request:
+                return lambda *request: _source_package_call(
+                    instance.package_id, name, *args, *request, *trailing_args,
+                )
+            return lambda: _source_package_call(instance.package_id, name, *args)
 
-        steps.append(ProviderStep(
-            name=package_id, source_instance_id=instance.instance_id, handler=handler,
-            fetcher=fetch, planned_capability=_CONNECT_FLOW,
-            requires_active_instance=not settings.enabled_sources,
-        ))
-    return tuple(steps)
+        handlers[manifest.package_id] = (handler, build_fetcher)
+    return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, declared)
+
+
+def _connect_flow_steps(
+    settings: QuoteMuxSettings, trade_date: str, start_date: str, end_date: str,
+) -> tuple[ProviderStep[ConnectCapitalFlowItem], ...]:
+    return _declared_capability_steps(
+        settings, _CONNECT_FLOW, (trade_date, start_date, end_date),
+    )
 
 
 _CONNECT_ACTIVE_TOP10 = "markets.connect.active_top10"
@@ -159,23 +166,7 @@ _CONNECT_ACTIVE_TOP10 = "markets.connect.active_top10"
 def _connect_active_top10_steps(
     settings: QuoteMuxSettings, args: tuple[object, ...],
 ) -> tuple[ProviderStep[ConnectActiveTop10Item], ...]:
-    reject_in_strict_public_read(f"connect_active_top10_missing:{_CONNECT_ACTIVE_TOP10}")
-    registry = get_default_source_package_registry()
-    manifests = tuple(registry.list_packages())
-    declared, _ = package_orders(manifests).get(_CONNECT_ACTIVE_TOP10, ((), ()))
-    handlers = {}
-    has_handler = getattr(registry, "has_handler", None)
-    for manifest in manifests:
-        if manifest.package_id not in declared:
-            continue
-        handler = manifest.get_handler_name_for_capability(_CONNECT_ACTIVE_TOP10)
-        if has_handler is not None and not has_handler(manifest.package_id, handler):
-            continue
-        handlers[manifest.package_id] = (
-            handler,
-            lambda instance, name=handler: lambda: _source_package_call(instance.package_id, name, *args),
-        )
-    return SourceInstanceExecutor(settings).build_steps(_CONNECT_ACTIVE_TOP10, handlers, declared)
+    return _declared_capability_steps(settings, _CONNECT_ACTIVE_TOP10, args)
 
 
 class QuoteMuxMarkets:
@@ -207,14 +198,14 @@ class QuoteMuxMarkets:
         )
         return list(items)
 
-    def _source_list(self, capability_id: str, handlers: dict[str, object], source_order: tuple[str, ...], key_fields: tuple[str, ...]) -> list[object]:
+    def _source_list(
+        self, capability_id: str, args: tuple[object, ...], key_fields: tuple[str, ...],
+    ) -> list[object]:
+        steps = _declared_capability_steps(self._settings, capability_id, args)
         items, _ = run_fallback_chain_with_report(
-            capability_id,
-            [],
-            key_fields,
+            capability_id, [], key_fields,
             lambda current_items: [()] if current_items == [] else [],
-            SourceInstanceExecutor(self._settings).build_steps(capability_id, handlers, source_order),
-            self._settings.get_contract_source_order(capability_id, source_order),
+            steps, tuple(step.step_id for step in steps),
         )
         return items
 
@@ -340,9 +331,6 @@ class QuoteMuxMarkets:
             "end_date": actual_end,
             "is_open": None,
         }
-        handlers = {
-            "get_trading_calendar": lambda instance: lambda missing_start, missing_end: _source_package_call(instance.package_id, "get_trading_calendar", request.exchange, missing_start, missing_end, None),
-        }
         merged_items, report = execute_capability_query(
             CapabilityQuerySpec(
                 capability_id="markets.calendar.trading",
@@ -351,8 +339,11 @@ class QuoteMuxMarkets:
                 key_fields=("exchange", "trade_date"),
                 sort_fields=("trade_date",),
                 request_builder=lambda items: [(actual_start, actual_end)] if items == [] else _build_missing_calendar_ranges(actual_start, actual_end, {item.trade_date for item in items}),
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("markets.calendar.trading", handlers, ("tushare", "akshare")),
-                source_order=self._settings.get_contract_source_order("markets.calendar.trading", ("tushare", "akshare")),
+                provider_steps=lambda: _declared_capability_steps(
+                    self._settings, "markets.calendar.trading", (request.exchange,),
+                    append_request=True, trailing_args=(None,),
+                ),
+                source_order=self._settings.contract_source_orders.get("markets.calendar.trading") or None,
                 base_items=local_items,
                 base_source_name="ref.trade_calendar",
                 fact_ref_writer=get_fact_ref_writer("markets.calendar.trading"),
@@ -393,16 +384,13 @@ class QuoteMuxMarkets:
 
     def get_connect_quotas(self, trade_date: str, start_date: str, end_date: str, market_type: str) -> list[ConnectQuotaItem]:
         store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date, "market_type": market_type}
-        handlers = {
-            "get_connect_quotas": lambda instance: lambda: _source_package_call(instance.package_id, "get_connect_quotas", trade_date, start_date, end_date, market_type),
-        }
         return self._store_list(
             "markets.connect.quotas",
             store_identity,
             ConnectQuotaItem,
             ("market", "trade_date"),
             ("trade_date", "market"),
-            lambda: self._source_list("markets.connect.quotas", handlers, ("tushare",), ("market", "trade_date")),
+            lambda: self._source_list("markets.connect.quotas", (trade_date, start_date, end_date, market_type), ("market", "trade_date")),
         )
 
     def get_connect_active_top10(self, trade_date: str, start_date: str, end_date: str, market_type: str, limit: int) -> list[ConnectActiveTop10Item]:
@@ -428,9 +416,6 @@ class QuoteMuxMarkets:
 
     def get_block_trades(self, trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[BlockTradeItem]:
         store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date, "code": code, "limit": limit}
-        handlers = {
-            "get_block_trades": lambda instance: lambda: _source_package_call(instance.package_id, "get_block_trades", trade_date, start_date, end_date, code, ensure_limit(limit)),
-        }
         items, _ = execute_capability_query(
             CapabilityQuerySpec(
                 capability_id="markets.events.block_trades",
@@ -439,54 +424,48 @@ class QuoteMuxMarkets:
                 key_fields=("trade_date", "code", "buyer", "seller"),
                 sort_fields=("trade_date", "code", "buyer", "seller"),
                 request_builder=_build_named_event_requests,
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("markets.events.block_trades", handlers, ("tushare", "akshare")),
-                source_order=self._settings.get_contract_source_order("markets.events.block_trades", ("tushare", "akshare")),
+                provider_steps=lambda: _declared_capability_steps(
+                    self._settings, "markets.events.block_trades",
+                    (trade_date, start_date, end_date, code, ensure_limit(limit)),
+                ),
+                source_order=self._settings.contract_source_orders.get("markets.events.block_trades") or None,
             )
         )
         return list(items)[: ensure_limit(limit)]
 
     def get_dragon_tiger(self, trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[DragonTigerItem]:
         store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date, "code": code, "limit": limit}
-        handlers = {
-            "get_dragon_tiger": lambda instance: lambda: _source_package_call(instance.package_id, "get_dragon_tiger", trade_date, start_date, end_date, code, ensure_limit(limit)),
-        }
         items = self._store_list(
             "markets.participants.dragon_tiger",
             store_identity,
             DragonTigerItem,
             ("trade_date", "code", "reason"),
             ("trade_date", "code", "reason"),
-            lambda: self._source_list("markets.participants.dragon_tiger", handlers, ("tushare", "akshare", "efinance"), ("trade_date", "code", "reason")),
+            lambda: self._source_list("markets.participants.dragon_tiger", (trade_date, start_date, end_date, code, ensure_limit(limit)), ("trade_date", "code", "reason")),
         )
         return items[: ensure_limit(limit)]
 
     def get_dragon_tiger_institutions(self, trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[DragonTigerInstitutionItem]:
         store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date, "code": code, "limit": limit}
-        handlers = {
-            "get_dragon_tiger_institutions": lambda instance: lambda: _source_package_call(instance.package_id, "get_dragon_tiger_institutions", trade_date, start_date, end_date, code, ensure_limit(limit)),
-        }
         items = self._store_list(
             "markets.participants.dragon_tiger.institutions",
             store_identity,
             DragonTigerInstitutionItem,
             ("trade_date", "code", "institution_count"),
             ("trade_date", "code"),
-            lambda: self._source_list("markets.participants.dragon_tiger.institutions", handlers, ("tushare", "akshare"), ("trade_date", "code", "institution_count")),
+            lambda: self._source_list("markets.participants.dragon_tiger.institutions", (trade_date, start_date, end_date, code, ensure_limit(limit)), ("trade_date", "code", "institution_count")),
         )
         return items[: ensure_limit(limit)]
 
     def get_hot_money(self, name: str, tag: str, limit: int, offset: int) -> list[HotMoneyProfileItem]:
         store_identity = {"name": name, "tag": tag, "limit": limit, "offset": offset}
-        handlers = {
-            "get_hot_money_profiles": lambda instance: lambda: _source_package_call(instance.package_id, "get_hot_money_profiles", name),
-        }
         items = self._store_list(
             "markets.participants.hot_money",
             store_identity,
             HotMoneyProfileItem,
             ("name",),
             ("name",),
-            lambda: self._source_list("markets.participants.hot_money", handlers, ("tushare",), ("name",)),
+            lambda: self._source_list("markets.participants.hot_money", (name,), ("name",)),
             _payloads_with_as_of_date,
         )
         if tag:
@@ -496,31 +475,25 @@ class QuoteMuxMarkets:
     def get_hot_money_details(self, trade_date: str, start_date: str, end_date: str, name: str, limit: int, offset: int) -> list[HotMoneyDetailItem]:
         store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date, "name": name, "limit": limit, "offset": offset}
         actual_limit = ensure_limit(limit)
-        handlers = {
-            "get_hot_money_details": lambda instance: lambda: _source_package_call(instance.package_id, "get_hot_money_details", trade_date, start_date, end_date, name, actual_limit),
-        }
         items = self._store_list(
             "markets.participants.hot_money.details",
             store_identity,
             HotMoneyDetailItem,
             ("trade_date", "name", "code"),
             ("trade_date", "name", "code"),
-            lambda: self._source_list("markets.participants.hot_money.details", handlers, ("tushare",), ("trade_date", "name", "code")),
+            lambda: self._source_list("markets.participants.hot_money.details", (trade_date, start_date, end_date, name, actual_limit), ("trade_date", "name", "code")),
         )
         return items[offset: offset + actual_limit]
 
     def get_open_auctions(self, codes: str, trade_date: str) -> list[AuctionItem]:
         store_identity = {"code": codes, "trade_date": trade_date}
-        handlers = {
-            "get_market_open_auctions": lambda instance: lambda: _source_package_call(instance.package_id, "get_market_open_auctions", codes, trade_date),
-        }
         items = self._store_list(
             "markets.trading.open_auctions",
             store_identity,
             AuctionItem,
             ("code", "trade_date", "auction_time", "session"),
             ("trade_date", "code", "auction_time"),
-            lambda: self._source_list("markets.trading.open_auctions", handlers, ("tushare", "akshare"), ("code", "trade_date", "auction_time", "session")),
+            lambda: self._source_list("markets.trading.open_auctions", (codes, trade_date), ("code", "trade_date", "auction_time", "session")),
         )
         if items != [] or codes.strip() != "":
             return items
