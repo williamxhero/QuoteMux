@@ -5,7 +5,7 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
-from quotemux.config_runtime.models import ContractPolicyOverride, RuntimeProfile, RuntimeSnapshot, SourceInstanceConfig, build_runtime_snapshot
+from quotemux.config_runtime.models import ContractPolicyOverride, RuntimeProfile, RuntimeSnapshot, SourceInstanceConfig, build_runtime_snapshot, require_source_enabled
 from quotemux.package_install import PackageInstallResult, install_all_packages
 from quotemux.config_runtime.store import RuntimeConfigStore, RuntimeState, _runtime_root
 from quotemux.config_runtime.validation import ConfigValidationError, ValidationIssue, validate_active_policy_source_instance, validate_instance, validate_profile
@@ -20,8 +20,10 @@ class QuoteMuxConfigRuntime:
         self._store = RuntimeConfigStore(actual_root)
 
     def ensure_initialized(self) -> None:
-        registry = build_source_package_registry(self._store.read_import_roots())
-        self._store.ensure_initialized(registry.list_packages(), list_default_contract_policies())
+        self._store.ensure_initialized(
+            lambda: build_source_package_registry(self._store.read_import_roots()).list_packages(),
+            list_default_contract_policies,
+        )
 
     def list_source_packages(self):
         self.ensure_initialized()
@@ -48,6 +50,8 @@ class QuoteMuxConfigRuntime:
         return self._store.read_import_roots()
 
     def add_import_root(self, path_text: str) -> tuple[str, ...]:
+        self._store.read_instances()
+        self._store.read_profiles()
         installed_root = install_source_package_directory(Path(path_text), self._store.package_install_root())
         current = list(self._store.read_import_roots())
         if installed_root not in current:
@@ -63,6 +67,7 @@ class QuoteMuxConfigRuntime:
         return self._store.read_instances()
 
     def save_source_instance(self, instance: SourceInstanceConfig) -> SourceInstanceConfig:
+        require_source_enabled(instance.enabled)
         self.ensure_initialized()
         registry = build_source_package_registry(self._store.read_import_roots())
         validate_instance(instance, registry, self._store.read_instances())
@@ -76,8 +81,23 @@ class QuoteMuxConfigRuntime:
         self.ensure_initialized()
         instances = tuple(item for item in self._store.read_instances() if item.instance_id != instance_id)
         self._store.write_instances(instances)
+        # Explicit deletion differs from temporary package unavailability.
+        def without_instance(policies):
+            return tuple(
+                replace(policy, source_order=tuple(i for i in policy.source_order if i != instance_id))
+                for policy in policies
+            )
+        self._store.write_draft_policies(without_instance(self._store.read_draft_policies()))
+        profiles = self._store.read_profiles()
+        if len(profiles) == 1 and profiles[0].profile_id == "profile-default":
+            profile = profiles[0]
+            self._store.write_profiles((replace(
+                profile, source_instances=instances,
+                contract_policy_overrides=without_instance(profile.contract_policy_overrides),
+            ),))
 
     def update_source_instance_enabled(self, instance_id: str, enabled: bool) -> SourceInstanceConfig:
+        require_source_enabled(enabled)
         self.ensure_initialized()
         current = {item.instance_id: item for item in self._store.read_instances()}
         instance = current.get(instance_id)
@@ -283,7 +303,7 @@ class QuoteMuxConfigRuntime:
         profile = profiles.get(state.active_profile_id)
         if profile is None:
             profile = next(iter(profiles.values()))
-        return self._store.resolve_profile_for_runtime(profile, list_default_contract_policies())
+        return self._store.resolve_profile_for_runtime(profile, list_default_contract_policies(()))
 
     def get_active_snapshot(self) -> RuntimeSnapshot:
         return build_runtime_snapshot(self.get_active_profile())

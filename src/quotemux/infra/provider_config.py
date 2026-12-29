@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 
-from quotemux.config_runtime.models import SourceInstanceConfig
+from quotemux.config_runtime.models import SourceInstanceConfig, source_config_object
 from quotemux.source_packages.instance_context import current_config_value, current_secret_value, current_source_instance
 
 
@@ -46,9 +46,9 @@ def _env_source_instance() -> SourceInstanceConfig | None:
     if text == "":
         return None
     try:
-        payload = json.loads(text)
-    except Exception:
-        return None
+        payload = json.loads(text, object_pairs_hook=source_config_object)
+    except json.JSONDecodeError:
+        raise ValueError("invalid QUOTEMUX_SOURCE_INSTANCE JSON for enabled validation") from None
     if not isinstance(payload, dict):
-        return None
+        raise ValueError("QUOTEMUX_SOURCE_INSTANCE must be an object for enabled validation")
     return SourceInstanceConfig.from_dict(payload)

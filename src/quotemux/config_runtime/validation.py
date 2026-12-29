@@ -7,7 +7,7 @@ from re import fullmatch
 from quotemux.capabilities import is_derived_capability_id, is_known_capability_id, normalize_capability_id
 from quotemux.config_runtime.models import ContractPolicyOverride, RuntimeProfile, SourceInstanceConfig
 from quotemux.contracts.registry import get_contract_allowed_merge_strategies
-from quotemux.contracts.policies import CONTRACT_POLICIES
+from quotemux.contracts.policies import CONTRACT_POLICY_TEMPLATES
 from quotemux.source_packages.environment import package_uses_isolated_environment
 from quotemux.source_packages.manifest import SourcePackageManifest
 from quotemux.source_packages.registry import SourcePackageRegistry
@@ -37,7 +37,7 @@ class ConfigValidationError(ValueError):
         super().__init__(message)
 
 
-def validate_manifests(manifests: tuple[SourcePackageManifest, ...]) -> None:
+def validate_manifests(manifests: tuple[SourcePackageManifest, ...], *, load_handlers: bool = True) -> None:
     issues: list[ValidationIssue] = []
     seen_package_ids: set[str] = set()
     for manifest in manifests:
@@ -47,7 +47,7 @@ def validate_manifests(manifests: tuple[SourcePackageManifest, ...]) -> None:
         seen_package_ids.add(manifest.package_id)
         issues.extend(_validate_package_version(manifest))
         issues.extend(_validate_capabilities(manifest))
-        issues.extend(_validate_handler_targets(manifest))
+        issues.extend(_validate_handler_targets(manifest, load_handlers=load_handlers))
         issues.extend(_validate_config_schema(manifest))
     _raise_if_needed(issues)
 
@@ -153,12 +153,12 @@ def _validate_capabilities(manifest: SourcePackageManifest) -> tuple[ValidationI
     return tuple(issues)
 
 
-def _validate_handler_targets(manifest: SourcePackageManifest) -> tuple[ValidationIssue, ...]:
+def _validate_handler_targets(manifest: SourcePackageManifest, *, load_handlers: bool) -> tuple[ValidationIssue, ...]:
     issues: list[ValidationIssue] = []
     seen_handler_names: set[str] = set()
     for handler_name, target in manifest.handler_targets:
         module_name, _, attr_name = target.partition(":")
-        if handler_name == "" or module_name == "" or attr_name == "":
+        if not handler_name.strip() or not all(part.isidentifier() for part in module_name.split(".")) or not attr_name.isidentifier():
             issues.append(ValidationIssue("handler_targets", f"非法 handler: {handler_name} -> {target}"))
             continue
         if handler_name in seen_handler_names:
@@ -166,7 +166,7 @@ def _validate_handler_targets(manifest: SourcePackageManifest) -> tuple[Validati
         seen_handler_names.add(handler_name)
         if not _handler_matches_capabilities(handler_name, manifest):
             issues.append(ValidationIssue("handler_targets", f"{handler_name} 不属于 manifest 声明的 capability 能力"))
-        if package_uses_isolated_environment(manifest):
+        if not load_handlers or package_uses_isolated_environment(manifest):
             continue
         try:
             handler = getattr(import_module(module_name), attr_name)
@@ -240,7 +240,7 @@ def _default_value_matches_type(default_value: str, field_type: str) -> bool:
 def _validate_policy(policy: ContractPolicyOverride, instance_ids: set[str], package_ids: set[str]) -> tuple[ValidationIssue, ...]:
     del package_ids
     issues: list[ValidationIssue] = []
-    if policy.contract_name not in CONTRACT_POLICIES:
+    if policy.contract_name not in CONTRACT_POLICY_TEMPLATES:
         issues.append(ValidationIssue("contract_name", f"未知 contract: {policy.contract_name}"))
     if policy.merge_strategy != "":
         try:

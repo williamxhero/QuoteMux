@@ -16,7 +16,7 @@ from quotemux.provider_timeout.metrics import record_capability_timeout_metric
 from quotemux.provider_timeout.policy import CapabilityTimeoutMetric, TIMEOUT_STATUS_EMPTY, TIMEOUT_STATUS_ERROR, TIMEOUT_STATUS_SUCCESS, TIMEOUT_STATUS_TIMEOUT
 from quotemux.provider_timeout.runtime import run_provider_request
 from quotemux.runtime_core.audit import record_provider_event
-from quotemux.contracts.policies import get_contract_policy
+from quotemux.contracts.policies import get_contract_policy_template
 from quotemux.contracts.strategies import MERGE_STRATEGY_APPEND_DEDUPE, MERGE_STRATEGY_FIELD_CONSENSUS, MERGE_STRATEGY_FIRST_SUCCESS, MERGE_STRATEGY_FRESHEST_WINS, MERGE_STRATEGY_PRIORITY_FALLBACK, MERGE_STRATEGY_RAW_PASSTHROUGH, normalize_merge_strategy
 from quotemux.settings import QuoteMuxSettings
 from quotemux.source_packages.registry import get_default_source_package_registry
@@ -32,6 +32,8 @@ class ProviderStep(Generic[T]):
     fetcher: Callable[..., list[T]]
     source_instance_id: str = ""
     handler: str = ""
+    requires_active_instance: bool = False
+    planned_capability: str = ""
 
     @property
     def step_id(self) -> str:
@@ -138,9 +140,14 @@ class SourceInstanceExecutor:
         handlers: Mapping[str, object],
         fallback_order: tuple[str, ...],
     ) -> tuple[ProviderStep[T], ...]:
+        instances = self._settings.get_contract_source_instances(contract_name, fallback_order)
+        if not instances:
+            return ()
         registry = get_default_source_package_registry()
         steps: list[ProviderStep[T]] = []
-        for instance in self._settings.get_contract_source_instances(contract_name, fallback_order):
+        for instance in instances:
+            if instance.enabled is not True:
+                continue
             try:
                 manifest = registry.get_manifest(instance.package_id)
                 handler_name = manifest.get_handler_name_for_capability(contract_name)
@@ -159,6 +166,8 @@ class SourceInstanceExecutor:
                     fetcher=fetcher_builder(instance),
                     source_instance_id=instance.instance_id,
                     handler=handler_name,
+                    planned_capability=contract_name,
+                    requires_active_instance=not getattr(self._settings, "enabled_sources", ()),
                 )
             )
         return tuple(steps)
@@ -190,18 +199,18 @@ def _merge_model_lists(
         for field_name, value in item.model_dump().items():
             if field_name in key_fields:
                 continue
-            if payload[field_name] in {None, ""} and value not in {None, ""}:
+            if _is_empty_value(payload[field_name]) and not _is_empty_value(value):
                 payload[field_name] = value
                 filled_field_count += 1
                 continue
-            if payload[field_name] not in {None, ""} and value not in {None, ""} and payload[field_name] != value:
+            if not _is_empty_value(payload[field_name]) and not _is_empty_value(value) and payload[field_name] != value:
                 conflict_count += 1
         merged[index_map[key]] = type(current)(**payload)
     return merged, added_count, filled_field_count, conflict_count
 
 
 def _is_empty_value(value: object) -> bool:
-    return value in {None, ""}
+    return value is None or value == ""
 
 
 def _is_number(value: object) -> bool:
@@ -224,18 +233,13 @@ def _weighted_median(values: list[tuple[float, float]]) -> float:
 def _result_score(result: ProviderFetchResult[T], order_index: int) -> float:
     if result.fetched_row_count == 0 or result.error_count >= result.request_count:
         return 0.0
-    source_trust = {
-        "tushare": 0.86,
-        "opentdx": 0.82,
-        "efinance": 0.72,
-        "mootdx": 0.68,
-        "akshare": 0.62,
-    }.get(result.step.name, 0.5)
+    # Preserve the former default vote weight for every package.
+    baseline_weight = 0.5 * 0.45
     latency_score = 1.0 / (1.0 + result.elapsed_ms / 1000.0)
     priority_score = 1.0 / (1.0 + order_index)
     error_score = 1.0 - (result.error_count / max(1, result.request_count))
     presence_score = min(1.0, result.fetched_row_count)
-    return round(source_trust * 0.45 + priority_score * 0.2 + latency_score * 0.2 + error_score * 0.1 + presence_score * 0.05, 6)
+    return round(baseline_weight + priority_score * 0.2 + latency_score * 0.2 + error_score * 0.1 + presence_score * 0.05, 6)
 
 
 def _select_best_result(results: Sequence[ProviderFetchResult[T]], strategy: str) -> ProviderFetchResult[T] | None:
@@ -289,11 +293,10 @@ def _merge_consensus_items(results: Sequence[ProviderFetchResult[T]], key_fields
     return merged_items, conflict_count
 
 
-def _fetch_step_requests(contract_name: str, step: ProviderStep[T], requests: list[tuple[object, ...]], snapshot, budget: CapabilityTimeoutBudget, *, remaining_sources: int = 0) -> ProviderFetchResult[T]:
+def _fetch_step_requests(contract_name: str, step: ProviderStep[T], requests: list[tuple[object, ...]], snapshot, budget: CapabilityTimeoutBudget, *, source_instance: SourceInstanceConfig | None, remaining_sources: int = 0) -> ProviderFetchResult[T]:
     fetched_items: list[T] = []
     error_count = 0
     elapsed_ms = 0.0
-    source_instance = next((item for item in snapshot.source_instances if item.instance_id == step.step_id), None)
     # Hold back a share of the original deadline for each later source.
     # Recompute on entry to each source so unused time rolls forward.
     reserve = 0.0
@@ -356,14 +359,17 @@ def _run_consensus_race_internal(
     steps: Sequence[ProviderStep[T]],
     source_order: tuple[str, ...],
     merge_strategy: str,
+    *,
+    snapshot=None,
 ) -> tuple[list[T], FallbackReport]:
-    snapshot = get_config_runtime().get_active_snapshot()
+    if snapshot is None:
+        snapshot = get_config_runtime().get_active_snapshot()
     budget = _start_capability_budget(contract_name)
-    ordered_steps = _order_steps(steps, source_order)
+    ordered_steps = _bound_steps(contract_name, steps, source_order, snapshot)
     results: list[ProviderFetchResult[T]] = []
     merge_strategy = normalize_merge_strategy(merge_strategy)
     merged_probe_items = [item.model_copy(deep=True) for item in base_items]
-    for index, step in enumerate(ordered_steps):
+    for index, (step, source_instance) in enumerate(ordered_steps):
         requests = request_builder(merged_probe_items)
         if requests == []:
             results.append(ProviderFetchResult(step=step, items=(), request_count=0, error_count=0, elapsed_ms=0.0))
@@ -375,6 +381,7 @@ def _run_consensus_race_internal(
         )
         result = _fetch_step_requests(
             contract_name, step, requests, snapshot, budget,
+            source_instance=source_instance,
             remaining_sources=len(ordered_steps) - index if share_deadline else 0,
         )
         results.append(result)
@@ -472,18 +479,17 @@ def _run_fallback_chain_internal(
     steps: Sequence[ProviderStep[T]],
     source_order: tuple[str, ...],
 ) -> tuple[list[T], FallbackReport]:
-    policy = get_contract_policy(contract_name)
-    ordered_names = source_order if source_order != () else policy.source_order
+    policy = get_contract_policy_template(contract_name)
     snapshot = get_config_runtime().get_active_snapshot()
+    ordered_names = source_order or snapshot.get_contract_source_order(contract_name, ())
     merge_strategy = normalize_merge_strategy(snapshot.get_contract_merge_strategy(contract_name, policy.merge_strategy))
     if merge_strategy != MERGE_STRATEGY_PRIORITY_FALLBACK:
-        return _run_consensus_race_internal(contract_name, base_items, key_fields, request_builder, steps, ordered_names, merge_strategy)
+        return _run_consensus_race_internal(contract_name, base_items, key_fields, request_builder, steps, ordered_names, merge_strategy, snapshot=snapshot)
     budget = _start_capability_budget(contract_name)
-    ordered_steps = _order_steps(steps, ordered_names)
+    ordered_steps = _bound_steps(contract_name, steps, ordered_names, snapshot)
     merged_items = [item.model_copy(deep=True) for item in base_items]
     reports: list[ProviderMergeStats] = []
-    source_instances = {item.instance_id: item for item in snapshot.source_instances}
-    for step in ordered_steps:
+    for step, source_instance in ordered_steps:
         requests = request_builder(merged_items)
         if requests == []:
             record_provider_event(
@@ -525,7 +531,6 @@ def _run_fallback_chain_internal(
         for request in requests:
             started_at = time.perf_counter()
             try:
-                source_instance = source_instances.get(step.step_id)
                 fetched_items = run_provider_request(
                     contract_name,
                     step.name,
@@ -653,12 +658,49 @@ def _record_capability_timeout_result(contract_name: str, budget: CapabilityTime
     )
 
 
+def _bound_steps(
+    contract_name: str,
+    steps: Sequence[ProviderStep[T]],
+    ordered_names: tuple[str, ...],
+    snapshot,
+) -> tuple[tuple[ProviderStep[T], SourceInstanceConfig | None], ...]:
+    # Resolve once per execution against the same profile as the audit report.
+    # An unbound legacy step's display name is never an instance identifier.
+    selected = None
+    bound = []
+    for step in _order_steps(steps, ordered_names):
+        matches = [item for item in snapshot.source_instances
+                   if step.source_instance_id and item.instance_id == step.source_instance_id]
+        if len(matches) > 1 or (matches and matches[0].enabled is not True):
+            continue
+        instance = matches[0] if matches and matches[0].package_id == step.name else None
+        if step.requires_active_instance:
+            if instance is None:
+                continue
+            if selected is None:
+                selected = snapshot.get_contract_source_order(contract_name, ())
+            if instance.instance_id not in selected:
+                continue
+        if step.planned_capability:
+            if step.planned_capability != contract_name:
+                continue
+            try:
+                manifest = get_default_source_package_registry().get_manifest(step.name)
+                if manifest.get_handler_name_for_capability(contract_name) != step.handler:
+                    continue
+            except KeyError:
+                continue
+        bound.append((step, instance))
+    return tuple(bound)
+
+
 def _order_steps(steps: Sequence[ProviderStep[T]], ordered_names: tuple[str, ...]) -> tuple[ProviderStep[T], ...]:
     ordered: list[ProviderStep[T]] = []
+    instance_ids = {step.source_instance_id for step in steps if step.source_instance_id}
     for source_id in ordered_names:
-        for step in steps:
-            if step.step_id == source_id and step not in ordered:
-                ordered.append(step)
+        if source_id in instance_ids:
+            ordered.extend(step for step in steps if step.source_instance_id == source_id and step not in ordered)
+            continue
         for step in steps:
             if step.name == source_id and step not in ordered:
                 ordered.append(step)
