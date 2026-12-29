@@ -4409,6 +4409,8 @@ class QuoteMuxCaptureJob:
             declared_order, _ = package_orders(manifests).get(capability, ((), ()))
             handlers = {}
             for manifest in manifests:
+                if not manifest.supports_capability(capability):
+                    continue
                 handler_name = manifest.get_handler_name_for_capability(capability)
                 if handler_name:
                     handlers[handler_name] = (
@@ -4431,6 +4433,8 @@ class QuoteMuxCaptureJob:
                 settings.get_contract_source_order(capability, declared_order),
             )
             items = self._normalize_runtime_items(items)
+            if not items:
+                raise RuntimeError("boards.quotes.daily returned no rows")
             expected_count = _industry_count()
             if expected_count > 0 and len(items) < int(expected_count * 0.9):
                 raise RuntimeError(f"行业板块日线快照覆盖不完整: expected={expected_count} actual={len(items)}")
