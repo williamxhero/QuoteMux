@@ -55,6 +55,19 @@ def _safe_delete_path(path: Path) -> None:
     subprocess.run(["safe-del", str(path)], check=True)
 
 
+def _read_bytes(path: Path) -> bytes | None:
+    for remaining in range(9, -1, -1):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            # Windows can deny an open while another call replaces the file.
+            if os.name != "nt" or not remaining:
+                raise
+            sleep(0.01)
+
+
 def _atomic_write(target: Path, data: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     temp_path: Path | None = None
@@ -63,18 +76,15 @@ def _atomic_write(target: Path, data: bytes) -> None:
             temp_path = Path(temp_file.name)
             temp_file.write(data)
         for remaining in range(9, -1, -1):
+            if _read_bytes(target) == data:
+                return
             try:
                 os.replace(temp_path, target)
             except PermissionError as exc:
                 # Windows readers can temporarily prevent replacement. A
-                # concurrent writer may already have published these bytes.
+                # concurrent writer may publish before the retry.
                 if getattr(exc, "winerror", None) not in (5, 32) or not remaining:
                     raise
-                try:
-                    if target.read_bytes() == data:
-                        return
-                except (FileNotFoundError, PermissionError):
-                    pass
                 sleep(0.01)
             else:
                 temp_path = None
@@ -86,10 +96,7 @@ def _atomic_write(target: Path, data: bytes) -> None:
 
 def _write_compressed_json(relative_path: str, data: bytes) -> None:
     target = _payload_root() / relative_path
-    try:
-        existing = target.read_bytes()
-    except FileNotFoundError:
-        existing = None
+    existing = _read_bytes(target)
     if existing is not None:
         try:
             if gzip.decompress(existing) == data:
@@ -99,8 +106,7 @@ def _write_compressed_json(relative_path: str, data: bytes) -> None:
         # Address the archived bytes independently, so concurrent repairs of
         # the same damage preserve the same original before replacing it.
         archive = target.with_name(f"{target.name}.corrupt-{_sha256(existing)}")
-        if not archive.exists():
-            _atomic_write(archive, existing)
+        _atomic_write(archive, existing)
     _atomic_write(target, gzip.compress(data, mtime=0))
 
 
@@ -119,9 +125,11 @@ def put_payload(capability_id: str, time_key: datetime, payload_json: dict[str, 
 def _read_payload_file(path: str, expected_sha256: str) -> dict[str, object] | None:
     full_path = _payload_root() / path
     try:
-        with gzip.open(full_path, "rb") as payload_file:
-            data = payload_file.read()
-    except Exception:
+        compressed = _read_bytes(full_path)
+        if compressed is None:
+            return None
+        data = gzip.decompress(compressed)
+    except (OSError, EOFError, zlib.error):
         return None
     if _sha256(data) != expected_sha256:
         return None

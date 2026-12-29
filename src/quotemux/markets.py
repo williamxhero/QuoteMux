@@ -20,7 +20,7 @@ from quotemux.source_packages.registry import get_default_source_package_registr
 from quotemux.settings import QuoteMuxSettings
 from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE
 from quotemux.store import load_store_result, store_result
-from quotemux.strict_read import reject_in_strict_public_read
+from quotemux.strict_read import is_strict_public_read, reject_in_strict_public_read
 from quotemux.trading_sessions import (
     TRADING_SESSIONS_CAPABILITY, TRADING_SESSION_KEYS, trading_session_codes, trading_session_payloads,
 )
@@ -183,16 +183,17 @@ class QuoteMuxMarkets:
         span = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).days + 1
         existing = market_capital_flow_rows(cached, start, min(end, today), closed)
         empty = ContractReport.empty(capability)
-        if read.hit and len(existing) + len(closed) == span and (not refresh or len(closed) == span):
+        # A cold SDK query retains the native lookback even on a weekend.
+        # Strict and explicit requests only inspect their requested dates.
+        native_window = not any(request.values()) and not refresh and not existing and not is_strict_public_read()
+        if (read.hit and not native_window and len(existing) + len(closed) == span
+                and (not refresh or len(closed) == span)):
             return [existing[d] for d in sorted(existing)], empty.with_store_stats(hit=True)
         reject_in_strict_public_read(f"market_capital_flow_missing:{capability}")
         if start > today:
             return [], replace(empty, degraded=True).with_store_stats(miss=True)
         if refresh or not read.partial_hit:
             existing = {}
-        # A cold, unqualified SDK query retains the package's native lookback.
-        # A strict public query above only checks the current day.
-        native_window = not any(request.values()) and not refresh and not existing
         args = ("", "", "") if native_window else (start, "", "") if trade_date else ("", start, min(end, today))
         registry = get_default_source_package_registry()
 
