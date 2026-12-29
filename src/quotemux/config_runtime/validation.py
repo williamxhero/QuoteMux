@@ -7,7 +7,7 @@ from re import fullmatch
 from quotemux.capabilities import is_derived_capability_id, is_known_capability_id, normalize_capability_id
 from quotemux.config_runtime.models import ContractPolicyOverride, RuntimeProfile, SourceInstanceConfig
 from quotemux.contracts.registry import get_contract_allowed_merge_strategies
-from quotemux.contracts.policies import CONTRACT_POLICIES
+from quotemux.contracts.policies import CONTRACT_POLICY_TEMPLATES
 from quotemux.source_packages.environment import package_uses_isolated_environment
 from quotemux.source_packages.manifest import SourcePackageManifest
 from quotemux.source_packages.registry import SourcePackageRegistry
@@ -240,7 +240,7 @@ def _default_value_matches_type(default_value: str, field_type: str) -> bool:
 def _validate_policy(policy: ContractPolicyOverride, instance_ids: set[str], package_ids: set[str]) -> tuple[ValidationIssue, ...]:
     del package_ids
     issues: list[ValidationIssue] = []
-    if policy.contract_name not in CONTRACT_POLICIES:
+    if policy.contract_name not in CONTRACT_POLICY_TEMPLATES:
         issues.append(ValidationIssue("contract_name", f"未知 contract: {policy.contract_name}"))
     if policy.merge_strategy != "":
         try:

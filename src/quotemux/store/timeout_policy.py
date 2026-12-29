@@ -5,7 +5,8 @@ import logging
 
 import pandas as pd
 
-from quotemux.capabilities import is_independently_configurable_capability_id, list_capability_definitions
+from quotemux.capabilities.inventory import CAPABILITY_TEMPLATES
+from quotemux.capabilities import is_independently_configurable_capability_id
 from quotemux.provider_timeout.policy import CapabilityTimeoutMetric, CapabilityTimeoutPolicy, ProviderTimeoutMetric, ProviderTimeoutPolicy, TIMEOUT_STATUS_SUCCESS, default_capability_timeout_policy, default_provider_timeout_policy
 from quotemux.store.cache_db import execute_many, execute_sql, query_dataframe
 
@@ -369,7 +370,7 @@ def _insert_default_policies() -> bool:
 
     capability_params: list[tuple[object, ...]] = []
     provider_params: list[tuple[object, ...]] = []
-    for definition in list_capability_definitions():
+    for definition in CAPABILITY_TEMPLATES:
         capability_id = definition.capability_id
         if not is_independently_configurable_capability_id(capability_id):
             continue

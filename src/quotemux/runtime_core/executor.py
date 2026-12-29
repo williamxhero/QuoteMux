@@ -16,7 +16,7 @@ from quotemux.provider_timeout.metrics import record_capability_timeout_metric
 from quotemux.provider_timeout.policy import CapabilityTimeoutMetric, TIMEOUT_STATUS_EMPTY, TIMEOUT_STATUS_ERROR, TIMEOUT_STATUS_SUCCESS, TIMEOUT_STATUS_TIMEOUT
 from quotemux.provider_timeout.runtime import run_provider_request
 from quotemux.runtime_core.audit import record_provider_event
-from quotemux.contracts.policies import get_contract_policy
+from quotemux.contracts.policies import get_contract_policy_template
 from quotemux.contracts.strategies import MERGE_STRATEGY_APPEND_DEDUPE, MERGE_STRATEGY_FIELD_CONSENSUS, MERGE_STRATEGY_FIRST_SUCCESS, MERGE_STRATEGY_FRESHEST_WINS, MERGE_STRATEGY_PRIORITY_FALLBACK, MERGE_STRATEGY_RAW_PASSTHROUGH, normalize_merge_strategy
 from quotemux.settings import QuoteMuxSettings
 from quotemux.source_packages.registry import get_default_source_package_registry
@@ -479,7 +479,7 @@ def _run_fallback_chain_internal(
     steps: Sequence[ProviderStep[T]],
     source_order: tuple[str, ...],
 ) -> tuple[list[T], FallbackReport]:
-    policy = get_contract_policy(contract_name)
+    policy = get_contract_policy_template(contract_name)
     snapshot = get_config_runtime().get_active_snapshot()
     ordered_names = source_order or snapshot.get_contract_source_order(contract_name, ())
     merge_strategy = normalize_merge_strategy(snapshot.get_contract_merge_strategy(contract_name, policy.merge_strategy))

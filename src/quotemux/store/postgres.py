@@ -10,7 +10,9 @@ import pandas as pd
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
-from quotemux.capabilities import get_capability_config_root, get_capability_definition, is_independently_configurable_capability_id, list_capability_definitions
+from quotemux.capabilities.inventory import get_capability_template
+from quotemux.capabilities.inventory import CAPABILITY_TEMPLATES
+from quotemux.capabilities import get_capability_config_root, is_independently_configurable_capability_id
 from quotemux.news_scope import (
     NEWS_CAPABILITY,
     NEWS_FACT_SOURCE,
@@ -441,7 +443,7 @@ def _coverage_mode_for_capability(capability_id: str) -> str:
 
 def _build_default_policy_specs() -> tuple[DefaultCachePolicySpec, ...]:
     specs: list[DefaultCachePolicySpec] = []
-    for definition in list_capability_definitions():
+    for definition in CAPABILITY_TEMPLATES:
         capability_id = definition.capability_id
         if not is_independently_configurable_capability_id(capability_id):
             continue
@@ -1262,7 +1264,7 @@ def _coverage_read_range(policy: CachePolicy, coverage: CacheCoverage, scope: Ca
 
 
 def _source_json(report: ContractReport) -> dict[str, object]:
-    definition = get_capability_definition(report.contract_name)
+    definition = get_capability_template(report.contract_name)
     packages = sorted(report.source_request_counts)
     source_instances = [item.source_instance_id for item in report.source_instance_reports if item.request_count > 0]
     return {

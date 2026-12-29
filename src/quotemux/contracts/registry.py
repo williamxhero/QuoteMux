@@ -3,8 +3,8 @@
 from dataclasses import dataclass
 
 from platform_models import FutureContractCatalogItem, FutureContractRealtimeQuoteItem, FutureMainContractMappingItem, IndexMemberItem, IndexQuoteItem, StockQuoteItem, TradingCalendarItem
-from quotemux.capabilities import get_capability_definition, is_independently_configurable_capability_id, is_known_capability_id, list_capability_definitions, list_capability_ids, normalize_capability_id
-from quotemux.capabilities.inventory import package_orders
+from quotemux.capabilities import is_independently_configurable_capability_id, is_known_capability_id, list_capability_definitions, list_capability_ids, normalize_capability_id
+from quotemux.capabilities.inventory import get_capability_template, package_orders
 from quotemux.contracts.strategies import allowed_merge_strategies
 from quotemux.requests import IndexMembersRequest, IndexQuotesRequest, StockDailySnapshotRequest, StockQuotesRequest, TradingCalendarRequest
 
@@ -66,10 +66,10 @@ _MISSING_REQUEST_BUILDERS = {
 
 
 def _build_definition(capability_id: str, orders) -> ContractDefinition:
-    from quotemux.contracts.policies import get_contract_policy
+    from quotemux.contracts.policies import get_contract_policy_template
 
-    definition = get_capability_definition(capability_id)
-    policy = get_contract_policy(capability_id)
+    definition = get_capability_template(capability_id)
+    policy = get_contract_policy_template(capability_id)
     return ContractDefinition(
         name=definition.capability_id,
         request_type=_REQUEST_TYPES.get(definition.capability_id, object),
@@ -87,7 +87,7 @@ def _build_definition(capability_id: str, orders) -> ContractDefinition:
 
 
 def get_contract_result_shape(contract_name: str) -> str:
-    return get_capability_definition(contract_name).result_shape
+    return get_capability_template(contract_name).result_shape
 
 
 def get_contract_allowed_merge_strategies(contract_name: str) -> tuple[str, ...]:

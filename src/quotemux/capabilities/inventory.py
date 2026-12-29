@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cached_property
 
 
 MODE_AUTO = "auto"
@@ -28,6 +29,28 @@ SUPPORT_LEVEL_IMPORT_ONLY = "import_only"
 DEFAULT_FRESHNESS_SECONDS = 365 * 86400
 
 
+class DeclaredPackages:
+    """Dataclass descriptor. Keep explicit tuples and lazily resolve metadata-only lookups."""
+
+    def __init__(self, index: int):
+        self.index = index
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            raise AttributeError(self.name)  # Required constructor argument.
+        fields = vars(instance)
+        if self.name in fields:
+            return fields[self.name]
+        return instance._declared_packages[self.index]
+
+    def __set__(self, instance, value):
+        if value is not None:
+            vars(instance)[self.name] = value
+
+
 @dataclass(frozen=True)
 class CapabilityDefinition:
     capability_id: str
@@ -35,17 +58,15 @@ class CapabilityDefinition:
     result_shape: str
     key_fields: tuple[str, ...]
     default_merge_strategy: str
+    allowed_packages: tuple[str, ...] = DeclaredPackages(0)
+    default_source_order: tuple[str, ...] = DeclaredPackages(1)
     policy_mode: str
     freshness_seconds: int
     store_enabled: bool
 
-    @property
-    def allowed_packages(self) -> tuple[str, ...]:
-        return package_orders().get(self.capability_id, ((), ()))[0]
-
-    @property
-    def default_source_order(self) -> tuple[str, ...]:
-        return package_orders().get(self.capability_id, ((), ()))[1]
+    @cached_property
+    def _declared_packages(self):
+        return package_orders().get(self.capability_id, ((), ()))
 
 
 @dataclass(frozen=True)
@@ -435,6 +456,8 @@ def _build_capability_definitions() -> tuple[CapabilityDefinition, ...]:
                     if capability_id == "funds.etf.quotes.daily"
                     else _default_merge_strategy(result_shape)
                 ),
+                allowed_packages=(),
+                default_source_order=(),
                 policy_mode=_infer_policy_mode(capability_id),
                 freshness_seconds=_infer_freshness_seconds(capability_id),
                 store_enabled=capability_id in STORE_TARGET_CAPABILITIES,
@@ -443,8 +466,8 @@ def _build_capability_definitions() -> tuple[CapabilityDefinition, ...]:
     return tuple(definitions)
 
 
-CAPABILITY_DEFINITIONS = _build_capability_definitions()
-_CAPABILITY_BY_ID = {definition.capability_id: definition for definition in CAPABILITY_DEFINITIONS}
+CAPABILITY_TEMPLATES = _build_capability_definitions()
+_CAPABILITY_BY_ID = {definition.capability_id: definition for definition in CAPABILITY_TEMPLATES}
 _PUBLIC_API_BY_PATH = {binding.api_path: binding for binding in PUBLIC_API_CAPABILITY_BINDINGS}
 
 
@@ -465,7 +488,7 @@ def is_independently_configurable_capability_id(capability_id: str) -> bool:
     return not is_derived_capability_id(capability_id)
 
 
-def get_capability_definition(capability_id: str) -> CapabilityDefinition:
+def get_capability_template(capability_id: str) -> CapabilityDefinition:
     normalized = normalize_capability_id(capability_id)
     definition = _CAPABILITY_BY_ID.get(normalized)
     if definition is None:
@@ -473,12 +496,22 @@ def get_capability_definition(capability_id: str) -> CapabilityDefinition:
     return definition
 
 
+def _with_packages(template: CapabilityDefinition, orders) -> CapabilityDefinition:
+    allowed, defaults = orders.get(template.capability_id, ((), ()))
+    return replace(template, allowed_packages=allowed, default_source_order=defaults)
+
+
+def get_capability_definition(capability_id: str) -> CapabilityDefinition:
+    return replace(get_capability_template(capability_id), allowed_packages=None, default_source_order=None)
+
+
 def list_capability_definitions() -> tuple[CapabilityDefinition, ...]:
-    return CAPABILITY_DEFINITIONS
+    orders = package_orders()
+    return tuple(_with_packages(template, orders) for template in CAPABILITY_TEMPLATES)
 
 
 def list_capability_ids() -> tuple[str, ...]:
-    return tuple(definition.capability_id for definition in CAPABILITY_DEFINITIONS)
+    return tuple(definition.capability_id for definition in CAPABILITY_TEMPLATES)
 
 
 def is_known_capability_id(capability_id: str) -> bool:
@@ -494,3 +527,9 @@ def get_public_api_binding(api_path: str) -> PublicApiCapabilityBinding:
 
 def list_public_api_bindings() -> tuple[PublicApiCapabilityBinding, ...]:
     return PUBLIC_API_CAPABILITY_BINDINGS
+
+
+def __getattr__(name: str):
+    if name == "CAPABILITY_DEFINITIONS":
+        return list_capability_definitions()
+    raise AttributeError(name)
