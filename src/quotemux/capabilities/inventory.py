@@ -212,6 +212,9 @@ STORE_TARGET_CAPABILITIES = {
 }
 
 INTERNAL_CAPABILITY_IDS = (
+    "stocks.quotes.current.1m",
+    "stocks.quotes.current.30m",
+    "stocks.quotes.current.price",
     "boards.catalog",
     "boards.members.history",
     "boards.quotes.daily",
@@ -251,6 +254,8 @@ def _default_merge_strategy(result_shape: str) -> str:
 
 
 def _infer_result_shape(capability_id: str) -> str:
+    if capability_id in {"stocks.quotes.current.1m", "stocks.quotes.current.30m", "stocks.quotes.current.price"}:
+        return RESULT_SHAPE_KEYED_RECORDS
     if capability_id in {"stocks.indicators.dividend_source_native", "stocks.indicators.volume_ratio_source_native"}:
         return RESULT_SHAPE_KEYED_RECORDS
     if capability_id in {"stocks.indicators.daily_market_value_derived_candidate", "stocks.indicators.daily_valuation_pytdx_derived_candidate"}:
@@ -296,6 +301,10 @@ def _infer_result_shape(capability_id: str) -> str:
 
 
 def _infer_key_fields(capability_id: str) -> tuple[str, ...]:
+    if capability_id in {"stocks.quotes.current.1m", "stocks.quotes.current.30m"}:
+        return ("code", "interval_start")
+    if capability_id == "stocks.quotes.current.price":
+        return ("code",)
     if capability_id == "stocks.indicators.dividend_source_native":
         return ("code", "trade_date", "source", "candidate_field")
     if capability_id == "stocks.indicators.volume_ratio_source_native":
@@ -430,7 +439,7 @@ def _infer_policy_mode(capability_id: str) -> str:
 
 
 def _infer_freshness_seconds(capability_id: str) -> int:
-    if capability_id in {"futures.quotes.main_continuous.realtime", "futures.quotes.contract.realtime"}:
+    if capability_id.startswith("stocks.quotes.current.") or capability_id in {"futures.quotes.main_continuous.realtime", "futures.quotes.contract.realtime"}:
         return 0
     if capability_id == "futures.contracts.catalog":
         return 24 * 3600
@@ -453,7 +462,7 @@ def _build_capability_definitions() -> tuple[CapabilityDefinition, ...]:
                 key_fields=_infer_key_fields(capability_id),
                 default_merge_strategy=(
                     MERGE_STRATEGY_PRIORITY_FALLBACK
-                    if capability_id == "funds.etf.quotes.daily"
+                    if capability_id in {"funds.etf.quotes.daily", "stocks.quotes.current.1m", "stocks.quotes.current.30m", "stocks.quotes.current.price"}
                     else _default_merge_strategy(result_shape)
                 ),
                 allowed_packages=(),
