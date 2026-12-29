@@ -114,7 +114,7 @@ def _dedupe_connect_flow_items(items: list[ConnectCapitalFlowItem]) -> list[Conn
 
 
 def _connect_active_top10_needs_refresh(items: list[ConnectActiveTop10Item]) -> bool:
-    return any(item.market.startswith("northbound") and item.net_amount is None for item in items)
+    return items == [] or any(item.market.startswith("northbound") and item.net_amount is None for item in items)
 
 
 _CONNECT_FLOW = "markets.connect.capital_flow"
@@ -151,6 +151,31 @@ def _connect_flow_steps(
             requires_active_instance=not settings.enabled_sources,
         ))
     return tuple(steps)
+
+
+_CONNECT_ACTIVE_TOP10 = "markets.connect.active_top10"
+
+
+def _connect_active_top10_steps(
+    settings: QuoteMuxSettings, args: tuple[object, ...],
+) -> tuple[ProviderStep[ConnectActiveTop10Item], ...]:
+    reject_in_strict_public_read(f"connect_active_top10_missing:{_CONNECT_ACTIVE_TOP10}")
+    registry = get_default_source_package_registry()
+    manifests = tuple(registry.list_packages())
+    declared, _ = package_orders(manifests).get(_CONNECT_ACTIVE_TOP10, ((), ()))
+    handlers = {}
+    has_handler = getattr(registry, "has_handler", None)
+    for manifest in manifests:
+        if manifest.package_id not in declared:
+            continue
+        handler = manifest.get_handler_name_for_capability(_CONNECT_ACTIVE_TOP10)
+        if has_handler is not None and not has_handler(manifest.package_id, handler):
+            continue
+        handlers[manifest.package_id] = (
+            handler,
+            lambda instance, name=handler: lambda: _source_package_call(instance.package_id, name, *args),
+        )
+    return SourceInstanceExecutor(settings).build_steps(_CONNECT_ACTIVE_TOP10, handlers, declared)
 
 
 class QuoteMuxMarkets:
@@ -381,25 +406,25 @@ class QuoteMuxMarkets:
         )
 
     def get_connect_active_top10(self, trade_date: str, start_date: str, end_date: str, market_type: str, limit: int) -> list[ConnectActiveTop10Item]:
+        capability = _CONNECT_ACTIVE_TOP10
         store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date, "market_type": market_type, "limit": limit}
-        handlers = {
-            "get_connect_active_top10": lambda instance: lambda: _source_package_call(instance.package_id, "get_connect_active_top10", trade_date, start_date, end_date, market_type, ensure_limit(limit)),
-        }
-        items = self._store_list(
-            "markets.connect.active_top10",
-            store_identity,
-            ConnectActiveTop10Item,
-            ("market", "trade_date", "code", "rank"),
-            ("trade_date", "market", "rank", "code"),
-            lambda: self._source_list("markets.connect.active_top10", handlers, ("tushare",), ("market", "trade_date", "code", "rank")),
+        items, _ = execute_capability_query(
+            CapabilityQuerySpec(
+                capability_id=capability,
+                store_identity=store_identity,
+                model_type=ConnectActiveTop10Item,
+                key_fields=("market", "trade_date", "code", "rank"),
+                sort_fields=("trade_date", "market", "rank", "code"),
+                request_builder=lambda current_items: [()] if _connect_active_top10_needs_refresh(current_items) else [],
+                provider_steps=lambda: _connect_active_top10_steps(
+                    self._settings,
+                    (trade_date, start_date, end_date, market_type, ensure_limit(limit)),
+                ),
+                source_order=self._settings.contract_source_orders.get(capability) or None,
+                report_adopted_instances=True,
+            )
         )
-        if _connect_active_top10_needs_refresh(items) and self._settings.is_source_enabled("tushare"):
-            raw_items = _source_package_call("tushare", "get_connect_active_top10", trade_date, start_date, end_date, market_type, ensure_limit(limit))
-            if isinstance(raw_items, list):
-                refreshed_items = [item for item in raw_items if isinstance(item, ConnectActiveTop10Item)]
-                if refreshed_items != []:
-                    items = refreshed_items
-        return items[: ensure_limit(limit)]
+        return list(items)[: ensure_limit(limit)]
 
     def get_block_trades(self, trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[BlockTradeItem]:
         store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date, "code": code, "limit": limit}
