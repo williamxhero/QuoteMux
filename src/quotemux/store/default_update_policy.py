@@ -64,6 +64,9 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     _policy("rankings.research.broker_monthly_picks", True, "weekly", 180),
     _policy("rankings.research.reports", True, "daily", 90),
     _policy("stocks.catalog", False, "daily", 365),
+    # Auditable authority captures are explicit evidence inputs. They are
+    # never scheduled or persisted through the ordinary update loop.
+    _policy("stocks.catalog.authority.capture", False, "daily", 30),
     _policy("stocks.catalog.archive", True, "monthly", 365),
     _policy("stocks.corporate_actions.dividends", False, "daily", CACHE_NEVER_EXPIRE_TTL_DAYS),
     _policy("stocks.corporate_actions.repurchases", False, "daily", 365),
