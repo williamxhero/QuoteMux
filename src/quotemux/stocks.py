@@ -1683,7 +1683,7 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date", "signal", "first_extreme"),
                 sort_fields=("code", "trade_date", "signal"),
                 request_builder=lambda current_items: _build_hl_signal_requests(current_items, trade_date, start_date, end_date, self._settings),
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.signals.hl", handlers, ("derived_core",)),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.signals.hl", handlers),
                 source_order=None,
                 base_items=get_local_stock_hl_signal(normalized, trade_date, start_date, end_date),
                 base_source_name="fact.stock_daily_1d",
