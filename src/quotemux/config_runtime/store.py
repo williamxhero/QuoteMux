@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
 from quotemux.capabilities import get_capability_config_root
-from quotemux.config_runtime.models import ContractPolicyOverride, RuntimeProfile, SourceInstanceConfig
+from quotemux.config_runtime.models import ContractPolicyOverride, RuntimeProfile, SourceInstanceConfig, source_config_object
 from quotemux.source_packages.manifest import SourcePackageManifest
 
 
@@ -72,12 +73,17 @@ class RuntimeConfigStore:
 
     def ensure_initialized(
         self,
-        manifests: tuple[SourcePackageManifest, ...],
+        manifests: tuple[SourcePackageManifest, ...] | Callable[[], tuple[SourcePackageManifest, ...]],
         default_policies: tuple[ContractPolicyOverride, ...],
     ) -> None:
-        self._root.mkdir(parents=True, exist_ok=True)
+        # Decode both drafts and published instances before discovering packages
+        # or writing any defaults. A bad profile must leave the draft untouched.
         instances = self.read_instances()
-        if instances == ():
+        profiles = self.read_profiles()
+        if callable(manifests):
+            manifests = manifests()
+        self._root.mkdir(parents=True, exist_ok=True)
+        if not instances and not profiles and not self._instances_path.exists():
             instances = self._build_default_instances(manifests)
             self.write_instances(instances)
         else:
@@ -93,7 +99,6 @@ class RuntimeConfigStore:
             next_draft_policies = self._merge_missing_default_policies(self._resolve_policy_source_orders(instances, draft_policies), default_policies)
             if next_draft_policies != draft_policies:
                 self.write_draft_policies(next_draft_policies)
-        profiles = self.read_profiles()
         if profiles == ():
             default_profile = self._build_default_profile(instances, default_policies)
             self.write_profiles((default_profile,))
@@ -106,9 +111,23 @@ class RuntimeConfigStore:
             if self.read_state().active_profile_id == "":
                 self.write_state(RuntimeState(active_profile_id=profiles[-1].profile_id, previous_profile_ids=()))
 
+    @staticmethod
+    def _read_source_records(path: Path) -> list[dict[str, object]]:
+        # Only an absent file denotes a new configuration. Never replace
+        # unreadable source records with automatically enabled defaults.
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if path.is_symlink():
+                raise
+            return []
+        payload = json.loads(text, object_pairs_hook=source_config_object)
+        if not isinstance(payload, list) or not all(isinstance(item, dict) for item in payload):
+            raise ValueError(f"invalid source configuration in {path.name}")
+        return payload
+
     def read_instances(self) -> tuple[SourceInstanceConfig, ...]:
-        payload = self._read_json(self._instances_path, [])
-        return tuple(SourceInstanceConfig.from_dict(item) for item in payload if isinstance(item, dict))
+        return tuple(SourceInstanceConfig.from_dict(item) for item in self._read_source_records(self._instances_path))
 
     def write_instances(self, instances: tuple[SourceInstanceConfig, ...]) -> None:
         self._write_json(self._instances_path, [item.to_dict() for item in instances])
@@ -121,8 +140,7 @@ class RuntimeConfigStore:
         self._write_json(self._draft_policies_path, [item.to_dict() for item in policies])
 
     def read_profiles(self) -> tuple[RuntimeProfile, ...]:
-        payload = self._read_json(self._profiles_path, [])
-        return tuple(RuntimeProfile.from_dict(item) for item in payload if isinstance(item, dict))
+        return tuple(RuntimeProfile.from_dict(item) for item in self._read_source_records(self._profiles_path))
 
     def resolve_profile_for_runtime(
         self,
@@ -205,10 +223,12 @@ class RuntimeConfigStore:
     ) -> tuple[SourceInstanceConfig, ...]:
         manifests_by_id = {manifest.package_id: manifest for manifest in manifests}
         resolved = [self._reconcile_instance(instance, manifests_by_id[instance.package_id]) for instance in instances if instance.package_id in manifests_by_id]
+        existing_ids = {instance.instance_id for instance in resolved}
         existing_packages = {instance.package_id for instance in resolved}
         for index, manifest in enumerate(manifests):
-            if manifest.package_id not in existing_packages:
-                resolved.append(self._build_default_instance(index, manifest))
+            if manifest.package_id not in existing_packages and f"{manifest.package_id}-default" not in existing_ids:
+                # Discovery must not silently reactivate a removed source.
+                resolved.append(replace(self._build_default_instance(index, manifest), enabled=False))
         return tuple(sorted(resolved, key=lambda item: (item.priority, item.instance_id)))
 
     def _reconcile_instance(self, instance: SourceInstanceConfig, manifest: SourcePackageManifest) -> SourceInstanceConfig:
