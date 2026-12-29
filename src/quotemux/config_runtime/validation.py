@@ -37,7 +37,7 @@ class ConfigValidationError(ValueError):
         super().__init__(message)
 
 
-def validate_manifests(manifests: tuple[SourcePackageManifest, ...]) -> None:
+def validate_manifests(manifests: tuple[SourcePackageManifest, ...], *, load_handlers: bool = True) -> None:
     issues: list[ValidationIssue] = []
     seen_package_ids: set[str] = set()
     for manifest in manifests:
@@ -47,7 +47,7 @@ def validate_manifests(manifests: tuple[SourcePackageManifest, ...]) -> None:
         seen_package_ids.add(manifest.package_id)
         issues.extend(_validate_package_version(manifest))
         issues.extend(_validate_capabilities(manifest))
-        issues.extend(_validate_handler_targets(manifest))
+        issues.extend(_validate_handler_targets(manifest, load_handlers=load_handlers))
         issues.extend(_validate_config_schema(manifest))
     _raise_if_needed(issues)
 
@@ -153,12 +153,12 @@ def _validate_capabilities(manifest: SourcePackageManifest) -> tuple[ValidationI
     return tuple(issues)
 
 
-def _validate_handler_targets(manifest: SourcePackageManifest) -> tuple[ValidationIssue, ...]:
+def _validate_handler_targets(manifest: SourcePackageManifest, *, load_handlers: bool) -> tuple[ValidationIssue, ...]:
     issues: list[ValidationIssue] = []
     seen_handler_names: set[str] = set()
     for handler_name, target in manifest.handler_targets:
         module_name, _, attr_name = target.partition(":")
-        if handler_name == "" or module_name == "" or attr_name == "":
+        if not handler_name.strip() or not all(part.isidentifier() for part in module_name.split(".")) or not attr_name.isidentifier():
             issues.append(ValidationIssue("handler_targets", f"非法 handler: {handler_name} -> {target}"))
             continue
         if handler_name in seen_handler_names:
@@ -166,7 +166,7 @@ def _validate_handler_targets(manifest: SourcePackageManifest) -> tuple[Validati
         seen_handler_names.add(handler_name)
         if not _handler_matches_capabilities(handler_name, manifest):
             issues.append(ValidationIssue("handler_targets", f"{handler_name} 不属于 manifest 声明的 capability 能力"))
-        if package_uses_isolated_environment(manifest):
+        if not load_handlers or package_uses_isolated_environment(manifest):
             continue
         try:
             handler = getattr(import_module(module_name), attr_name)

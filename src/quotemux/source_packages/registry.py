@@ -16,7 +16,7 @@ from quotemux.source_packages.installed_derived_core import (
     reviewed_derived_core_target,
 )
 from quotemux.source_packages.isolated import IsolatedPackageHandler
-from quotemux.source_packages.loader import load_builtin_manifests, load_external_manifests
+from quotemux.source_packages.loader import activate_handler_import_path, load_builtin_manifests, load_external_manifests
 from quotemux.source_packages.manifest import SourcePackageManifest
 
 
@@ -133,8 +133,7 @@ def _activate_import_roots(import_roots: tuple[str, ...]) -> None:
         root_path = Path(root_text)
         import_path = root_path.parent if root_path.name == "quotemux_packages" else root_path
         import_text = str(import_path)
-        if import_text not in sys.path:
-            sys.path.append(import_text)
+        activate_handler_import_path(import_text)
         if root_path.name == "quotemux_packages":
             namespace_package = import_module("quotemux_packages")
             namespace_path = str(root_path)
@@ -150,15 +149,20 @@ def clear_loaded_source_package_modules() -> None:
     invalidate_caches()
 
 
-def build_source_package_registry(import_roots: tuple[str, ...]) -> SourcePackageRegistry:
-    _activate_import_roots(import_roots)
+def discover_source_manifests(import_roots: tuple[str, ...], *, load_handlers: bool = False) -> tuple[SourcePackageManifest, ...]:
     manifests_by_id: dict[str, SourcePackageManifest] = {manifest.package_id: manifest for manifest in load_builtin_manifests()}
     for manifest in load_external_manifests(import_roots):
         manifests_by_id[manifest.package_id] = manifest
     from quotemux.config_runtime.validation import validate_manifests
 
     manifests = tuple(manifests_by_id.values())
-    validate_manifests(manifests)
+    validate_manifests(manifests, load_handlers=load_handlers)
+    return manifests
+
+
+def build_source_package_registry(import_roots: tuple[str, ...]) -> SourcePackageRegistry:
+    _activate_import_roots(import_roots)
+    manifests = discover_source_manifests(import_roots, load_handlers=True)
     return SourcePackageRegistry(manifests, import_roots)
 
 

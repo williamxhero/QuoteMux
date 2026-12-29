@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 
 import pandas as pd
 
@@ -319,9 +320,7 @@ class ProviderTimeoutStore:
 
 
 def sync_default_timeout_policies() -> bool:
-    if not _ensure_schema():
-        return False
-    return _insert_default_policies()
+    return _ensure_tables() and _insert_default_policies()
 
 
 def get_timeout_store() -> ProviderTimeoutStore:
@@ -329,6 +328,21 @@ def get_timeout_store() -> ProviderTimeoutStore:
 
 
 def _ensure_schema() -> bool:
+    if _SCHEMA_READY:
+        return True
+    if not _ensure_tables():
+        return False
+    # Bad package metadata must not hide existing policies or metrics.
+    # Explicit sync reports errors and can be retried after a repair.
+    try:
+        if not _insert_default_policies():
+            logging.getLogger(__name__).warning("Could not seed timeout policies")
+    except (ValueError, TypeError, OSError, ImportError, AttributeError, KeyError):
+        logging.getLogger(__name__).warning("Could not read timeout policy declarations", exc_info=True)
+    return True
+
+
+def _ensure_tables() -> bool:
     global _SCHEMA_FAILED, _SCHEMA_READY
     if _SCHEMA_READY:
         return True
@@ -338,13 +352,21 @@ def _ensure_schema() -> bool:
         if not execute_sql(statement):
             _SCHEMA_FAILED = True
             return False
-    ok = _insert_default_policies()
-    _SCHEMA_READY = ok
-    _SCHEMA_FAILED = not ok
-    return ok
+    _SCHEMA_READY = True
+    return True
 
 
 def _insert_default_policies() -> bool:
+    from quotemux.config_runtime.store import read_import_roots
+    from quotemux.source_packages.registry import discover_source_manifests
+
+    providers: dict[str, list[str]] = {}
+    for manifest in discover_source_manifests(read_import_roots()):
+        handlers = set(manifest.list_handler_names())
+        for capability in manifest.capabilities:
+            if capability.handler_name in handlers:
+                providers.setdefault(capability.capability_id, []).append(manifest.package_id)
+
     capability_params: list[tuple[object, ...]] = []
     provider_params: list[tuple[object, ...]] = []
     for definition in list_capability_definitions():
@@ -353,7 +375,7 @@ def _insert_default_policies() -> bool:
             continue
         capability_policy = default_capability_timeout_policy(capability_id)
         capability_params.append(_capability_policy_params(capability_policy))
-        for provider in definition.allowed_packages:
+        for provider in providers.get(capability_id, ()):
             provider_policy = default_provider_timeout_policy(capability_id, provider)
             provider_params.append(_provider_policy_params(provider_policy))
     capability_ok = execute_many(
