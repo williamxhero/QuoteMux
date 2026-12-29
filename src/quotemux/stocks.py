@@ -66,16 +66,6 @@ def _limit_order_amount_steps(
     return SourceInstanceExecutor(settings).build_steps(
         LIMIT_ORDER_AMOUNT_CAPABILITY, handlers, declared,
     )
-DAILY_QUOTE_SOURCE_ORDER = (
-    "tushare",
-    "efinance",
-    "mootdx",
-    "akshare",
-    "opentdx",
-    "a_stock_data",
-    "free_stockdb",
-)
-INTRADAY_QUOTE_SOURCE_ORDER = ("opentdx", "mootdx", "efinance", "akshare", "tushare")
 DAILY_SNAPSHOT_DIAGNOSTIC_LIMIT = 50
 DAILY_SNAPSHOT_DIAGNOSTIC_CODE_LENGTH_LIMIT = 32
 
@@ -974,16 +964,19 @@ def _query_stock_bars(package_id: str, handler: str, *args: object) -> list[Stoc
     return [item for item in items if _accept_stock_bar(item)]
 
 
+def _declared_source_order(capability_id: str) -> tuple[str, ...]:
+    reject_in_strict_public_read(f"capability_missing:{capability_id}")
+    registry = get_default_source_package_registry()
+    order, _ = package_orders(tuple(registry.list_packages())).get(capability_id, ((), ()))
+    return order
+
+
 def _build_steps(freq: str, request_freq: str, request_count: int | None, actual_adjust: str, settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
     handlers = {
         "get_stock_quotes": lambda instance: lambda missing_codes, missing_start, missing_end: _query_stock_bars(instance.package_id, "get_stock_quotes", missing_codes, request_freq, "", missing_start, missing_end, "", "", request_count, actual_adjust),
     }
-    if freq in {"1d", "1w", "1mo"}:
-        fallback_order = DAILY_QUOTE_SOURCE_ORDER
-    else:
-        fallback_order = INTRADAY_QUOTE_SOURCE_ORDER
     capability_id = "stocks.quotes.daily" if freq in {"1d", "1w", "1mo"} else "stocks.quotes.intraday"
-    return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, fallback_order)
+    return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, _declared_source_order(capability_id))
 
 
 def _build_daily_snapshot_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
@@ -1000,7 +993,7 @@ def _build_daily_snapshot_steps(settings: QuoteMuxSettings) -> tuple[ProviderSte
     return SourceInstanceExecutor(settings).build_steps(
         "stocks.quotes.daily_snapshot",
         handlers,
-        ("tushare", "efinance", "akshare", "mootdx", "opentdx", "a_stock_data"),
+        _declared_source_order("stocks.quotes.daily_snapshot"),
     )
 
 
@@ -1215,10 +1208,7 @@ class QuoteMuxStocks:
                 sort_fields=("code", "trade_time"),
                 request_builder=lambda items: _build_missing_quote_requests(request.codes, items, request_freq, request.trade_date, request.start_date, request.end_date, request.start_time, request.end_time, request_count, self._settings),
                 provider_steps=lambda: _build_steps(request_freq, request_freq, request_count, actual_adjust, self._settings),
-                source_order=self._settings.get_contract_source_order(
-                    contract_name,
-                    INTRADAY_QUOTE_SOURCE_ORDER if contract_name == "stocks.quotes.intraday" else DAILY_QUOTE_SOURCE_ORDER,
-                ),
+                source_order=None,
                 base_items=base_items,
                 base_source_name="fact.stock_daily_1d" if request_freq == "1d" else ("fact.stock_bar_30m" if request_freq == "30m" else "fact.stock_bar_1m"),
                 store_enabled=store_enabled and write_fact_ref,
