@@ -89,6 +89,12 @@ from quotemux.trading_calendar_capture import (
     calendar_year_requests,
     capture_official_calendar_year,
 )
+from quotemux.trading_sessions import (
+    TRADING_SESSIONS_CAPABILITY,
+    TRADING_SESSIONS_PROOF,
+    trading_session_payloads,
+    trading_session_request_codes,
+)
 
 CAPTURE_RUNNING = "running"
 CAPTURE_SUCCESS = "success"
@@ -97,12 +103,15 @@ CAPTURE_FAILED = "failed"
 CAPTURE_SKIPPED = "skipped"
 _CAPTURE_SCOPE_MARKERS = {
     NEWS_CAPABILITY: ("news_stock_binding_scope", NEWS_CACHE_SCOPE),
+    TRADING_SESSIONS_CAPABILITY: ("session_scope", TRADING_SESSIONS_PROOF),
     **dict.fromkeys(RANKING_CAPABILITIES, ("research_ranking_scope", RANKING_SAMPLE_SCOPE)),
 }
 _CHECKPOINT_GAP_FIELDS = {
     NEWS_CAPABILITY: "news_unresolved_batches",
+    TRADING_SESSIONS_CAPABILITY: "trading_session_unresolved_batches",
     **dict.fromkeys(RANKING_CAPABILITIES, "ranking_unresolved_batches"),
 }
+_PLANNED_SCOPE_CAPABILITIES = RANKING_CAPABILITIES | {TRADING_SESSIONS_CAPABILITY}
 CAPTURE_MARKET_DATA_READY_TIME = time(15, 5)
 DAILY_SNAPSHOT_RETRY_ATTEMPTS_ENV = "QUOTEMUX_DAILY_SNAPSHOT_RETRY_ATTEMPTS"
 DAILY_SNAPSHOT_RETRY_DELAY_SECONDS_ENV = "QUOTEMUX_DAILY_SNAPSHOT_RETRY_DELAY_SECONDS"
@@ -220,6 +229,7 @@ class CaptureRequest:
     capability_id: str
     request_identity: dict[str, object]
     refresh_ranking: bool = False
+    refresh_sessions: bool = False
 
 
 @dataclass(frozen=True)
@@ -299,7 +309,7 @@ def _default_profile_for_capability(capability_id: str) -> str:
         return PROFILE_SINGLE_ENTITY_SNAPSHOT
     if capability_id.startswith("stocks.reference."):
         return PROFILE_STOCK_REFERENCE_SNAPSHOT
-    if capability_id in {"markets.trading.sessions"}:
+    if capability_id == TRADING_SESSIONS_CAPABILITY:
         return PROFILE_TRADING_SESSIONS_SNAPSHOT
     if capability_id.startswith("stocks.finance.") or capability_id in {"stocks.ownership.shareholders.top10", "stocks.ownership.shareholders.top10_float"}:
         return PROFILE_ACTIVE_STOCKS_RECENT_REPORT_PERIODS
@@ -662,8 +672,25 @@ def _ranking_capture_identity(capability_id: str, request: dict[str, object]) ->
         raise CaptureCheckpointError(str(exc)) from exc
 
 
+def _session_capture_codes(request: dict[str, object]) -> tuple[str, ...]:
+    try:
+        codes = trading_session_request_codes(request)
+    except ValueError as exc:
+        raise CaptureCheckpointError(str(exc)) from exc
+    if not codes:
+        raise CaptureCheckpointError("交易时段采集需要显式指定沪深股票代码")
+    return codes
+
+
+def _session_capture_identity(request: dict[str, object]) -> dict[str, object]:
+    codes = _session_capture_codes(request)
+    return {"codes": ",".join(codes), "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
+
+
 def _capture_scope_detail(capability_id: str) -> dict[str, str]:
     marker = _CAPTURE_SCOPE_MARKERS.get(capability_id)
+    if capability_id == TRADING_SESSIONS_CAPABILITY:
+        return {"session_scope": TRADING_SESSIONS_PROOF, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
     return {marker[0]: marker[1]} if marker is not None else {}
 
 
@@ -733,6 +760,10 @@ def _requests_from_manifest(
         raise CaptureCheckpointError("新闻旧请求清单缺少当前沪深股票范围")
     if capability_id in RANKING_CAPABILITIES and manifest.get("research_ranking_scope") != RANKING_SAMPLE_SCOPE:
         raise CaptureCheckpointError("研究排行旧请求清单缺少当前沪深股票范围")
+    if capability_id == TRADING_SESSIONS_CAPABILITY and any(
+        manifest.get(key) != value for key, value in _capture_scope_detail(capability_id).items()
+    ):
+        raise CaptureCheckpointError("交易时段旧请求清单缺少当前沪深样本凭据")
     if manifest.get("planned_time") != _serialize_value(planned_time):
         raise CaptureCheckpointError("request manifest planned_time mismatch")
     rows = manifest.get("requests")
@@ -740,6 +771,8 @@ def _requests_from_manifest(
         raise CaptureCheckpointError("request manifest has invalid requests")
     if capability_id == "stocks.profile.name_history" and not rows:
         raise CaptureCheckpointError("更名历史请求清单为空")
+    if capability_id == TRADING_SESSIONS_CAPABILITY and not rows:
+        raise CaptureCheckpointError("交易时段请求清单没有显式沪深股票代码")
     request_limit = manifest.get("request_limit")
     if not isinstance(request_limit, int) or isinstance(request_limit, bool) or request_limit < 1:
         raise CaptureCheckpointError("request manifest has invalid request_limit")
@@ -755,6 +788,8 @@ def _requests_from_manifest(
             raise CaptureCheckpointError("新闻请求清单包含未规范化的请求")
         if capability_id in RANKING_CAPABILITIES and _ranking_capture_identity(capability_id, request_identity) != request_identity:
             raise CaptureCheckpointError("研究排行请求清单包含未规范化的请求")
+        if capability_id == TRADING_SESSIONS_CAPABILITY and _session_capture_identity(request_identity) != request_identity:
+            raise CaptureCheckpointError("交易时段请求清单包含未规范化的请求")
         identity_key = json.dumps(request_identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if identity_key in seen_identities:
             raise CaptureCheckpointError("request manifest contains duplicate request identities")
@@ -1136,6 +1171,7 @@ class CaptureRunRepository:
         if not _ensure_capture_schema():
             return None
         root_capability_id = get_capability_config_root(capability_id)
+        marker = _CAPTURE_SCOPE_MARKERS.get(root_capability_id) if root_capability_id in _PLANNED_SCOPE_CAPABILITIES else None
         frame = query_dataframe(
             """
             select id, capability_id, status, planned_time, started_at, finished_at,
@@ -1146,13 +1182,15 @@ class CaptureRunRepository:
                 detail_json ->> 'mode' is distinct from 'repair'
                 and (status <> 'skipped' or detail_json ->> 'reason' is distinct from 'advisory_lock_busy')
               ))
-              and (not %s or detail_json ->> 'research_ranking_scope' = %s)
+              and (not %s or detail_json ->> cast(%s as text) = %s)
+              and (not %s or detail_json ->> 'market_scope' = %s)
             order by started_at desc, id desc
             limit 1
             """,
             (
                 root_capability_id, planned_time, root_capability_id in _CAPTURE_SCOPE_MARKERS,
-                root_capability_id in RANKING_CAPABILITIES, RANKING_SAMPLE_SCOPE,
+                marker is not None, *(marker or ("", "")),
+                root_capability_id == TRADING_SESSIONS_CAPABILITY, STOCK_FINANCIAL_MARKET_SCOPE,
             ),
         )
         if _is_empty_dataframe(frame):
@@ -1163,6 +1201,7 @@ class CaptureRunRepository:
         if not _ensure_capture_schema():
             return None
         root_capability_id = get_capability_config_root(capability_id)
+        marker = _CAPTURE_SCOPE_MARKERS.get(root_capability_id) if root_capability_id in _PLANNED_SCOPE_CAPABILITIES else None
         frame = query_dataframe(
             """
             select id, capability_id, status, planned_time, started_at, finished_at,
@@ -1173,13 +1212,15 @@ class CaptureRunRepository:
                 detail_json ->> 'mode' is distinct from 'repair'
                 and (status <> 'skipped' or detail_json ->> 'reason' is distinct from 'advisory_lock_busy')
               ))
-              and (not %s or detail_json ->> 'research_ranking_scope' = %s)
+              and (not %s or detail_json ->> cast(%s as text) = %s)
+              and (not %s or detail_json ->> 'market_scope' = %s)
             order by started_at desc, id desc
             limit 1
             """,
             (
                 root_capability_id, root_capability_id in _CAPTURE_SCOPE_MARKERS,
-                root_capability_id in RANKING_CAPABILITIES, RANKING_SAMPLE_SCOPE,
+                marker is not None, *(marker or ("", "")),
+                root_capability_id == TRADING_SESSIONS_CAPABILITY, STOCK_FINANCIAL_MARKET_SCOPE,
             ),
         )
         return None if _is_empty_dataframe(frame) else _run_from_row(frame.iloc[0].to_dict())
@@ -1198,6 +1239,7 @@ class CaptureRunRepository:
                 detail_json ->> %s::text = %s
                 and detail_json ->> 'mode' is distinct from 'repair'
               ))
+              and (not %s or detail_json ->> 'market_scope' = %s)
               and (not %s or planned_time = %s)
               -- Match _has_pending_request_checkpoint. Missing evidence counts as failure.
               and (
@@ -1220,7 +1262,8 @@ class CaptureRunRepository:
             """,
             (
                 root_capability_id, marker is not None, *(marker or ("", "")),
-                root_capability_id in RANKING_CAPABILITIES, planned_time, retry_day, planned_time,
+                root_capability_id == TRADING_SESSIONS_CAPABILITY, STOCK_FINANCIAL_MARKET_SCOPE,
+                root_capability_id in _PLANNED_SCOPE_CAPABILITIES, planned_time, retry_day, planned_time,
             ),
         )
         if _is_empty_dataframe(frame):
@@ -2663,12 +2706,6 @@ def _stock_reference_requests(policy: CapturePolicy, capability_id: str, now: da
     return ()
 
 
-def _trading_session_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
-    if capability_id == "markets.trading.sessions":
-        return (CaptureRequest(capability_id, {"codes": ""}),)
-    return ()
-
-
 def _news_event_requests(policy: CapturePolicy, capability_id: str, now: datetime) -> tuple[CaptureRequest, ...]:
     if capability_id != NEWS_CAPABILITY:
         return ()
@@ -2684,6 +2721,8 @@ def _news_event_requests(policy: CapturePolicy, capability_id: str, now: datetim
 
 def build_capture_requests(policy: CapturePolicy, now: datetime) -> tuple[CaptureRequest, ...]:
     _require_active_capture(policy.capability_id)
+    if policy.capability_id == TRADING_SESSIONS_CAPABILITY:
+        raise CaptureCheckpointError("交易时段采集需要显式指定沪深股票代码")
     if policy.capability_id == "futures.quotes.main_continuous.1m":
         return (CaptureRequest(policy.capability_id, {"overlap_days": max(1, policy.window_count)}),)
     if policy.scope_profile == PROFILE_ACTIVE_STOCKS_RECENT_TRADING_DAYS and policy.capability_id in {"stocks.quotes.daily", "stocks.quotes.intraday"}:
@@ -2727,8 +2766,6 @@ def build_capture_requests(policy: CapturePolicy, now: datetime) -> tuple[Captur
         return _research_date_requests(policy, policy.capability_id, now)
     if policy.scope_profile == PROFILE_RESEARCH_RECENT_MONTHS:
         return _research_month_requests(policy, policy.capability_id, now)
-    if policy.scope_profile == PROFILE_TRADING_SESSIONS_SNAPSHOT:
-        return _trading_session_requests(policy, policy.capability_id, now)
     if policy.scope_profile == PROFILE_STOCK_REFERENCE_SNAPSHOT:
         return _stock_reference_requests(policy, policy.capability_id, now)
     if policy.scope_profile == PROFILE_NEWS_EVENT_UPDATE:
@@ -2874,7 +2911,6 @@ RUNTIME_METHODS: dict[str, tuple[str, str]] = {
     "markets.participants.hot_money": ("markets", "get_hot_money"),
     "markets.participants.hot_money.details": ("markets", "get_hot_money_details"),
     "markets.trading.open_auctions": ("markets", "get_open_auctions"),
-    "markets.trading.sessions": ("markets", "get_sessions"),
     "stocks.catalog.archive": ("stocks", "get_archive"),
     "stocks.corporate_actions.dividends": ("stocks", "get_dividends"),
     "stocks.corporate_actions.repurchases": ("stocks", "get_repurchases"),
@@ -3313,8 +3349,7 @@ class QuoteMuxCaptureJob:
     @staticmethod
     def repair_fingerprint(dataset: str, scope: dict[str, object], dataset_version: str = "") -> str:
         root_capability_id = get_capability_config_root(dataset)
-        canonical_scope, actual_dataset_version = _repair_scope_and_version(scope, dataset_version)
-        canonical_scope = _normalize_repair_scope_for_capability(root_capability_id, canonical_scope)
+        canonical_scope, actual_dataset_version = _repair_scope_and_version(root_capability_id, scope, dataset_version)
         if root_capability_id == "futures.quotes.back_adjusted_continuous.1m":
             canonical_scope = QuoteMuxCaptureJob._validate_back_adjusted_repair_scope(canonical_scope)
         payload_data = {"dataset": root_capability_id, "dataset_version": actual_dataset_version, "scope": canonical_scope}
@@ -3342,8 +3377,7 @@ class QuoteMuxCaptureJob:
         root_capability_id = get_capability_config_root(dataset)
         _require_active_capture(root_capability_id)
         policy = self._get_policy(root_capability_id)
-        canonical_scope, actual_dataset_version = _repair_scope_and_version(scope, dataset_version)
-        canonical_scope = _normalize_repair_scope_for_capability(root_capability_id, canonical_scope)
+        canonical_scope, actual_dataset_version = _repair_scope_and_version(root_capability_id, scope, dataset_version)
         if root_capability_id == "futures.quotes.back_adjusted_continuous.1m":
             canonical_scope = self._validate_back_adjusted_repair_scope(canonical_scope)
         fingerprint = self.repair_fingerprint(root_capability_id, canonical_scope, actual_dataset_version)
@@ -3378,6 +3412,10 @@ class QuoteMuxCaptureJob:
                 read = self._cache_store.read(root_capability_id, canonical_scope) if _has_current_capture_scope(existing) else None
                 if read is None or not read.hit or (root_capability_id in RANKING_CAPABILITIES and not read.items):
                     existing = None
+                elif root_capability_id == TRADING_SESSIONS_CAPABILITY and not trading_session_payloads(
+                    read.items, trading_session_request_codes(canonical_scope),
+                ):
+                    existing = None
             if existing is not None:
                 lock.release()
                 return {**self._run_to_dict(existing), "repair_reused": True}
@@ -3394,7 +3432,11 @@ class QuoteMuxCaptureJob:
                 request_scope = {**canonical_scope, "_repair_dataset_version": actual_dataset_version}
             return self._run_capture_requests(
                 policy,
-                (CaptureRequest(root_capability_id, request_scope, refresh_ranking=root_capability_id in RANKING_CAPABILITIES),),
+                (CaptureRequest(
+                    root_capability_id, request_scope,
+                    refresh_ranking=root_capability_id in RANKING_CAPABILITIES,
+                    refresh_sessions=root_capability_id == TRADING_SESSIONS_CAPABILITY,
+                ),),
                 detail,
                 planned_time,
                 lock,
@@ -3973,6 +4015,19 @@ class QuoteMuxCaptureJob:
 
     def _run_capture_batch(self, request: CaptureRequest) -> _CaptureBatchResult:
         _require_active_capture(request.capability_id)
+        if request.capability_id == TRADING_SESSIONS_CAPABILITY:
+            codes = _session_capture_codes(request.request_identity)
+            items, report = self._runtime.markets.get_sessions_with_report(
+                ",".join(codes), refresh=request.refresh_sessions,
+            )
+            written = report.store_write_count
+            if report.store_hit:
+                confirmed = not request.refresh_sessions and written == 0
+            else:
+                confirmed = (len(codes) if request.refresh_sessions else 1) <= written <= len(codes)
+            if not confirmed or report.degraded or not trading_session_payloads(items, codes):
+                return _CaptureBatchResult(tuple(items), 0, ("交易时段缺少完整沪深样本凭据",))
+            return _CaptureBatchResult(tuple(items), written)
         if request.capability_id == "futures.quotes.back_adjusted_continuous.1m":
             return self._run_back_adjusted_repair_batch(request)
         if request.capability_id == "futures.contracts.catalog":
@@ -4452,6 +4507,7 @@ class QuoteMuxCaptureJob:
             "boards.quotes.daily",
             "concepts.members",
             NEWS_CAPABILITY,
+            TRADING_SESSIONS_CAPABILITY,
             *RANKING_CAPABILITIES,
         } or capability_id in RUNTIME_METHODS
 
@@ -4556,17 +4612,21 @@ def _canonical_repair_scope(scope: dict[str, object]) -> dict[str, object]:
     return normalize(scope)  # type: ignore[return-value]
 
 
-def _repair_scope_and_version(scope: dict[str, object], dataset_version: str) -> tuple[dict[str, object], str]:
+def _repair_scope_and_version(capability_id: str, scope: dict[str, object], dataset_version: str) -> tuple[dict[str, object], str]:
     raw_scope = dict(scope)
     scope_version = str(raw_scope.pop("dataset_version", ""))
     explicit_version = str(dataset_version)
     if explicit_version != "" and scope_version != "" and explicit_version != scope_version:
         raise ValueError("conflicting repair dataset_version values")
-    return _canonical_repair_scope(raw_scope), explicit_version or scope_version
+    if capability_id != TRADING_SESSIONS_CAPABILITY:
+        raw_scope = _canonical_repair_scope(raw_scope)
+    return _normalize_repair_scope_for_capability(capability_id, raw_scope), explicit_version or scope_version
 
 
 def _normalize_repair_scope_for_capability(capability_id: str, scope: dict[str, object]) -> dict[str, object]:
     """Keep explicit repairs aligned with the fact table they are meant to write."""
+    if capability_id == TRADING_SESSIONS_CAPABILITY:
+        return _session_capture_identity(scope)
     if capability_id == NEWS_CAPABILITY:
         return _news_capture_identity(scope)
     if capability_id in RANKING_CAPABILITIES:

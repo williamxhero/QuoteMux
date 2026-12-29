@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from platform_models import AuctionItem, BlockTradeItem, ConnectActiveTop10Item, ConnectCapitalFlowItem, ConnectQuotaItem, DragonTigerInstitutionItem, DragonTigerItem, HotMoneyDetailItem, HotMoneyProfileItem, MarketCapitalFlowItem, TradingCalendarItem, TradingSessionItem
@@ -13,7 +14,12 @@ from quotemux.reports import ContractReport
 from quotemux.requests.markets import NextTradingDaysRequest, PreviousTradingDaysRequest, TradingCalendarRequest, YearlyTradingCalendarRequest
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.settings import QuoteMuxSettings
-from quotemux.store import load_store_result
+from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE
+from quotemux.store import load_store_result, store_result
+from quotemux.strict_read import reject_in_strict_public_read
+from quotemux.trading_sessions import (
+    TRADING_SESSIONS_CAPABILITY, TRADING_SESSION_KEYS, trading_session_codes, trading_session_payloads,
+)
 
 
 def _source_package_call(package_id: str, handler_name: str, *args: object) -> object:
@@ -400,16 +406,64 @@ class QuoteMuxMarkets:
         return fallback_items
 
     def get_sessions(self, codes: str) -> list[TradingSessionItem]:
-        store_identity = {"codes": codes}
-        handlers = {
-            "get_market_sessions": lambda instance: lambda: _source_package_call(instance.package_id, "get_market_sessions", codes),
-        }
-        return self._store_list(
-            "markets.trading.sessions",
-            store_identity,
-            TradingSessionItem,
-            ("code", "session_name", "start_time"),
-            ("code", "start_time", "session_name"),
-            lambda: self._source_list("markets.trading.sessions", handlers, ("tushare",), ("code", "session_name", "start_time")),
-            _payloads_with_as_of_date,
+        return self.get_sessions_with_report(codes)[0]
+
+    def get_sessions_with_report(self, codes: str, *, refresh: bool = False) -> tuple[list[TradingSessionItem], ContractReport]:
+        capability = TRADING_SESSIONS_CAPABILITY
+        requested = trading_session_codes(codes)
+        report = ContractReport.empty(capability)
+        if not requested:
+            reject_in_strict_public_read(f"session_sample_missing:{capability}")
+            return [], replace(report, degraded=True).with_store_stats(miss=True)
+        identity = {"codes": requested, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE}
+        cached: list[TradingSessionItem] = []
+        if not refresh:
+            rows, read = load_store_result(capability, identity, TradingSessionItem)
+            if read.hit and (payloads := trading_session_payloads(rows, requested)):
+                return [TradingSessionItem(**row) for row in payloads], report.with_store_stats(hit=True)
+            if not read.hit and read.partial_hit and rows:
+                partial = tuple(sorted({item.code for item in rows}))
+                if set(partial) < set(requested) and (payloads := trading_session_payloads(rows, partial)):
+                    cached = [TradingSessionItem(**row) for row in payloads]
+        reject_in_strict_public_read(f"session_sample_missing:{capability}")
+
+        found = {item.code for item in cached}
+        missing = tuple(code for code in requested if code not in found)
+        registry = get_default_source_package_registry()
+
+        def fetch(package_id: str, handler: str) -> list[TradingSessionItem]:
+            active_registry = get_default_source_package_registry()
+            manifest = active_registry.get_manifest(package_id)
+            if manifest.get_handler_name_for_capability(capability) != handler or handler not in manifest.list_handler_names():
+                raise ValueError("session handler changed before dispatch")
+            observations = active_registry.get_handler(package_id, handler)(",".join(missing))
+            payloads = trading_session_payloads(observations, missing)
+            if observations and not payloads:
+                raise ValueError("invalid trading session sample")
+            return [TradingSessionItem(**row) for row in payloads or ()]
+
+        handlers = {}
+        for manifest in registry.list_packages():
+            if manifest.supports_capability(capability):
+                name = manifest.get_handler_name_for_capability(capability)
+                if name in manifest.list_handler_names():
+                    handlers[name] = lambda instance, handler=name: lambda: fetch(instance.package_id, handler)
+        steps = SourceInstanceExecutor(self._settings).build_steps(capability, handlers, self._settings.enabled_sources)
+        if not steps:
+            return cached, replace(report, degraded=True).with_store_stats(miss=True)
+        items, fallback = run_fallback_chain_with_report(
+            capability, [], TRADING_SESSION_KEYS, lambda current: [] if current else [()],
+            steps, tuple(step.step_id for step in steps) if self._settings.enabled_sources else (),
+        )
+        report = ContractReport.from_fallback_report(capability, fallback, degraded=not items)
+        if not items:
+            return cached, report.with_store_stats(miss=True)
+        report = replace(report, source_instance_reports=tuple(
+            replace(instance, adopted=step.provider_hit)
+            for instance, step in zip(report.source_instance_reports, fallback.steps, strict=True)
+        ))
+        written = store_result(capability, {**identity, "codes": missing}, items, report)
+        return (
+            sorted([*cached, *items], key=lambda item: (item.code, item.start_time)),
+            replace(report.with_store_stats(miss=True), store_write_count=written.coverage_count if written.status == "write" else 0),
         )
