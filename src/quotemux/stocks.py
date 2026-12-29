@@ -980,6 +980,29 @@ def _stock_quote_steps(settings: QuoteMuxSettings, capability_id: str, make_fetc
     return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, declared)
 
 
+def _manifest_steps(
+    settings: QuoteMuxSettings,
+    capability_id: str,
+    builders: dict[str, object],
+) -> tuple[ProviderStep[object], ...]:
+    reject_in_strict_public_read(f"capability_missing:{capability_id}")
+    registry = get_default_source_package_registry()
+    manifests = tuple(registry.list_packages())
+    declared, _ = package_orders(manifests).get(capability_id, ((), ()))
+    handlers: dict[str, tuple[str, object]] = {}
+    for manifest in manifests:
+        if manifest.package_id not in declared:
+            continue
+        handler = manifest.get_handler_name_for_capability(capability_id)
+        builder = builders.get(handler)
+        if builder is None and len(builders) == 1:
+            builder = next(iter(builders.values()))
+        if builder is None or not registry.has_handler(manifest.package_id, handler):
+            continue
+        handlers[manifest.package_id] = (handler, builder)
+    return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, declared)
+
+
 def _build_steps(freq: str, request_freq: str, request_count: int | None, actual_adjust: str, settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
     capability_id = "stocks.quotes.daily" if freq in {"1d", "1w", "1mo"} else "stocks.quotes.intraday"
 
@@ -1338,8 +1361,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date", "view"),
                 sort_fields=("code", "trade_date"),
                 request_builder=lambda items: self._build_missing_money_flow_requests(items, trade_date, start_date, end_date),
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.indicators.money_flow", handlers, ("tushare", "akshare")),
-                source_order=self._settings.get_contract_source_order("stocks.indicators.money_flow", ("tushare", "akshare")),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.indicators.money_flow", handlers),
+                source_order=None,
             )
         )
         return sorted_items
@@ -1374,8 +1397,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date", "view"),
                 sort_fields=("code", "trade_date"),
                 request_builder=build_missing_batch_requests,
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.indicators.money_flow.batch", handlers, ("tushare", "akshare")),
-                source_order=self._settings.get_contract_source_order("stocks.indicators.money_flow.batch", ("tushare", "akshare")),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.indicators.money_flow.batch", handlers),
+                source_order=None,
             )
         )
         return [item for item in sorted_items if item.code in requested_codes and item.trade_date == actual_trade_date and item.view == view]
@@ -1562,8 +1585,8 @@ class QuoteMuxStocks:
                 key_fields=("code",),
                 sort_fields=("code",),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.profile.basic", handlers, ("tushare",)),
-                source_order=self._settings.get_contract_source_order("stocks.profile.basic", ("tushare",)),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.profile.basic", handlers),
+                source_order=None,
                 base_items=get_local_stock_catalog([code], "", "", "", True),
                 base_source_name="ref.stock",
                 fact_ref_writer=get_fact_ref_writer("stocks.profile.basic"),
@@ -1585,8 +1608,8 @@ class QuoteMuxStocks:
                 key_fields=("code",),
                 sort_fields=("code",),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.profile.company", handlers, ("tushare", "akshare")),
-                source_order=self._settings.get_contract_source_order("stocks.profile.company", ("tushare", "akshare")),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.profile.company", handlers),
+                source_order=None,
                 payload_builder=_payloads_with_as_of_date,
             )
         )
@@ -1606,8 +1629,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "start_date", "end_date", "name"),
                 sort_fields=("code", "start_date", "end_date", "name"),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.profile.name_history", handlers, ("tushare",)),
-                source_order=self._settings.get_contract_source_order("stocks.profile.name_history", ("tushare",)),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.profile.name_history", handlers),
+                source_order=None,
                 base_items=get_local_stock_name_history(code, start_date, end_date),
                 base_source_name="ref.stock_name_history",
                 fact_ref_writer=get_fact_ref_writer("stocks.profile.name_history"),
@@ -1661,7 +1684,7 @@ class QuoteMuxStocks:
                 sort_fields=("code", "trade_date", "signal"),
                 request_builder=lambda current_items: _build_hl_signal_requests(current_items, trade_date, start_date, end_date, self._settings),
                 provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.signals.hl", handlers, ("derived_core",)),
-                source_order=self._settings.get_contract_source_order("stocks.signals.hl", ("derived_core",)),
+                source_order=None,
                 base_items=get_local_stock_hl_signal(normalized, trade_date, start_date, end_date),
                 base_source_name="fact.stock_daily_1d",
             )
@@ -1704,8 +1727,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date"),
                 sort_fields=("code", "trade_date"),
                 request_builder=lambda current_items: [()],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.factors.adj", handlers, ("tushare", "akshare")),
-                source_order=self._settings.get_contract_source_order("stocks.factors.adj", ("tushare", "akshare")),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.factors.adj", handlers),
+                source_order=None,
                 base_items=local_items,
                 base_source_name="fact.stock_daily_1d",
                 fact_ref_writer=get_fact_ref_writer("stocks.factors.adj"),
@@ -1745,12 +1768,8 @@ class QuoteMuxStocks:
             [],
             ("code", "trade_date"),
             lambda current_items: [()] if current_items == [] else [],
-            SourceInstanceExecutor(self._settings).build_steps(
-                "stocks.factors.strategy_window", handlers, ("derived_core",)
-            ),
-            self._settings.get_contract_source_order(
-                "stocks.factors.strategy_window", ("derived_core",)
-            ),
+            _manifest_steps(self._settings, "stocks.factors.strategy_window", handlers),
+            None,
         )
         if report.total_error_count() > 0:
             raise RuntimeError("MarketHub strategy factor provider 执行失败")
@@ -1839,8 +1858,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date"),
                 sort_fields=("code", "trade_date"),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps(capability_id, handlers, ("tushare",)),
-                source_order=self._settings.get_contract_source_order(capability_id, ("tushare",)),
+                provider_steps=lambda: _manifest_steps(self._settings, capability_id, handlers),
+                source_order=None,
             )
         )
         return sorted_items
@@ -2313,8 +2332,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "report_period", "rank", "shareholder_name"),
                 sort_fields=("code", "report_period", "rank"),
                 request_builder=lambda current_items: _build_shareholder_top10_requests(current_items, report_period, start_period, end_period),
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.ownership.shareholders.top10", handlers, ("akshare", "tushare")),
-                source_order=self._settings.get_contract_source_order("stocks.ownership.shareholders.top10", ("akshare", "tushare")),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.ownership.shareholders.top10", handlers),
+                source_order=None,
             )
         )
         return list(items)
@@ -2333,8 +2352,8 @@ class QuoteMuxStocks:
                 key_fields=("code", "report_period", "rank", "shareholder_name"),
                 sort_fields=("code", "report_period", "rank"),
                 request_builder=lambda current_items: _build_shareholder_top10_requests(current_items, report_period, start_period, end_period),
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("stocks.ownership.shareholders.top10_float", handlers, ("akshare", "tushare")),
-                source_order=self._settings.get_contract_source_order("stocks.ownership.shareholders.top10_float", ("akshare", "tushare")),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.ownership.shareholders.top10_float", handlers),
+                source_order=None,
             )
         )
         return list(items)
