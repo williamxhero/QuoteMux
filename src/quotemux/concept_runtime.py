@@ -9,7 +9,7 @@ from platform_models import BoardCatalogItem, BoardCategoryItem, BoardMemberHist
 from quotemux.infra.common import format_date_value, parse_date_text
 from quotemux.infra.db.reference_reads import load_derivable_concept_ids_frame
 from quotemux.common import MARKET_DAILY_SNAPSHOT_LIMIT, build_missing_expected_date_ranges, ensure_limit, has_enough_stock_quote_rows, trim_items_per_key
-from quotemux.concepts import ConceptBoardAlias, QuoteMuxConcepts, _source_instance, is_concept_id
+from quotemux.concepts import ConceptBoardAlias, QuoteMuxConcepts, is_concept_id
 from quotemux.scoped_concept_reports import ScopedConceptReport, ScopedConceptReportUnavailable, load_scoped_concept_report
 from quotemux.fact_ref_writes import write_scoped_concept_quotes
 from quotemux.fact_ref_writes import get_fact_ref_writer
@@ -18,6 +18,7 @@ from quotemux.provider_timeout.runtime import run_provider_request
 from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query
 from quotemux.runtime_core.executor import SourceInstanceExecutor
 from quotemux.source_packages.registry import get_default_source_package_registry
+from quotemux.strict_read import StrictReadViolation, is_strict_public_read, reject_in_strict_public_read
 from quotemux.settings import QuoteMuxSettings
 from quotemux.config_runtime.models import SourceInstanceConfig
 from quotemux.reports import ContractReport, SourceInstanceReport
@@ -40,22 +41,7 @@ def _source_package_call(package_id: str, handler_name: str, *args: object) -> o
     return handler(*args)
 
 
-def _timed_source_package_call(settings: QuoteMuxSettings, capability_id: str, package_id: str, handler_name: str, *args: object) -> object:
-    handler = get_default_source_package_registry().get_handler(package_id, handler_name)
-    source_instance = _source_instance(settings, capability_id, package_id)
-    step_id = package_id if source_instance is None or source_instance.instance_id == "" else source_instance.instance_id
-    return run_provider_request(
-        capability_id,
-        package_id,
-        step_id,
-        handler_name,
-        source_instance,
-        lambda: handler(*args),
-        None,
-    )
-
-
-def _flow_instances(settings: QuoteMuxSettings, capability: str, fallback: tuple[str, ...]):
+def _capability_instances(settings: QuoteMuxSettings, capability: str, fallback: tuple[str, ...]):
     seen: set[str] = set()
     for instance in settings.get_contract_source_instances(capability, fallback):
         if not instance.enabled or not instance.instance_id or instance.instance_id in seen:
@@ -70,7 +56,7 @@ def _flow_instances(settings: QuoteMuxSettings, capability: str, fallback: tuple
             yield instance, handler
 
 
-def _flow_call(settings: QuoteMuxSettings, capability: str, fallback: tuple[str, ...],
+def _call_instance(settings: QuoteMuxSettings, capability: str, fallback: tuple[str, ...],
                planned: SourceInstanceConfig, handler_name: str, *args: object) -> object:
     registry = get_default_source_package_registry()
     handler = registry.get_handler(planned.package_id, handler_name)
@@ -110,7 +96,7 @@ class _FlowRun:
         start = perf_counter()
         failed = 0
         try:
-            rows = _flow_call(settings, self.capability, fallback, instance, handler, *args)
+            rows = _call_instance(settings, self.capability, fallback, instance, handler, *args)
             if isinstance(rows, list) and any(isinstance(row, BoardMoneyFlowItem) and _has_flow_amount(row) for row in rows):
                 self.hits[instance.package_id] += 1
             return rows
@@ -391,6 +377,14 @@ def _concept_scope_for_provider(scope: str, alias: ConceptBoardAlias) -> str:
     return scope
 
 
+def _in_date_window(value: str, first: str, last: str) -> bool:
+    try:
+        day = parse_date_text(value)
+    except ValueError:
+        return False
+    return day is not None and (not first or day.isoformat() >= first) and (not last or day.isoformat() <= last)
+
+
 def _rewrite_provider_quote_items(items: list[BoardQuoteItem], alias: ConceptBoardAlias) -> list[ConceptQuoteItem]:
     return [ConceptQuoteItem(concept_id=alias.concept_id, concept_name=alias.canonical_name, trade_time=item.trade_time, freq=item.freq, open=item.open, high=item.high, low=item.low, close=item.close, pre_close=item.pre_close, change=item.change, pct_chg=item.pct_chg, volume=item.volume, amount=item.amount) for item in items]
 
@@ -495,29 +489,66 @@ class QuoteMuxConceptRuntime:
             return ()
         return self._concepts.list_concept_aliases(normalized, trade_date, self._source_order(capability_id, fallback))
 
-    def _get_derived_quote_items(
-        self,
-        concept_id: str,
-        freq: str,
-        trade_date: str,
-        start_date: str,
-        end_date: str,
-        start_time: str,
-        end_time: str,
-        count: int | None,
-    ) -> list[ConceptQuoteItem]:
-        if not self._settings.is_source_enabled("derived_core"):
-            return []
-        aliases = self._concept_aliases(concept_id, trade_date or start_date or end_date, "concepts.quotes.daily", CONCEPT_QUOTES_SOURCE_ORDER)
-        items: list[ConceptQuoteItem] = []
-        for alias in aliases:
-            raw_items = _source_package_call("derived_core", "get_concept_quotes", [alias.board_code], freq, trade_date, start_date, end_date, start_time, end_time, count)
-            if isinstance(raw_items, list):
-                items.extend(_rewrite_provider_quote_items([item for item in raw_items if isinstance(item, BoardQuoteItem)], alias))
-        return items
+    def _alias_results(self, aliases, capability, fallback, row_type, *args):
+        """Try instances in policy order, retaining the first usable result per alias and package."""
+        quotes = capability == "concepts.quotes.daily"
+        resolved = set()
+        crawler_hit = False
+        for instance, handler in _capability_instances(self._settings, capability, fallback):
+            package = instance.package_id
+            if crawler_hit and package != "crawler_provider":
+                continue
+            if package == "crawler_provider":
+                candidates = _crawler_provider_aliases(aliases)
+            elif quotes and package == "derived_core":
+                candidates = aliases
+            else:
+                candidates = (alias for alias in aliases if alias.provider == package)
+            for alias in candidates:
+                code = alias.board_code
+                if package == "crawler_provider":
+                    code = f"{alias.board_type}:{code}"
+                key = (package, code)
+                if key in resolved:
+                    continue
+                reject_in_strict_public_read(capability)
+                try:
+                    raw = _call_instance(self._settings, capability, fallback, instance, handler,
+                                         [code] if quotes else code, *args)
+                except StrictReadViolation:
+                    raise
+                except Exception:
+                    continue
+                if not isinstance(raw, list):
+                    continue
+                expected = {alias.board_code.upper(), code.upper()}
+                rows = [row for row in raw if isinstance(row, row_type)
+                        and row.board_code.strip().upper() in expected]
+                if quotes:
+                    freq, day, start, end = args[:4]
+                    first = format_date_value(day or start)
+                    last = format_date_value(day or end)
+                    rows = [row for row in rows if row.freq == freq and row.trade_time
+                            and any(value is not None for value in (
+                                row.open, row.high, row.low, row.close, row.pre_close,
+                                row.change, row.pct_chg, row.volume, row.amount))
+                            and _in_date_window(row.trade_time[:10], first, last)]
+                else:
+                    rows = [row for row in rows if row.code.strip()]
+                    if row_type is BoardMemberHistoryItem:
+                        first, last = map(format_date_value, args)
+                        rows = [row for row in rows if _in_date_window(row.effective_date, first, last)]
+                if rows:
+                    crawler_hit = crawler_hit or package == "crawler_provider"
+                    resolved.add(key)
+                    yield alias, rows
 
     def _get_derived_snapshot_items(self, concept_ids: list[str], trade_date: str) -> list[ConceptQuoteItem]:
-        if not self._settings.is_source_enabled("derived_core"):
+        capability = "concepts.quotes.daily"
+        plans = [(instance, handler) for instance, handler in
+                 _capability_instances(self._settings, capability, CONCEPT_QUOTES_SOURCE_ORDER)
+                 if instance.package_id == "derived_core"]
+        if not plans:
             return []
         groups_by_id = {group.concept_id: group for group in self._concepts.list_alias_groups(trade_date)}
         requested_ids = [concept_id for concept_id in concept_ids if concept_id in groups_by_id]
@@ -526,9 +557,24 @@ class QuoteMuxConceptRuntime:
         raw_items: list[object] = []
         for index in range(0, len(requested_ids), DERIVED_CONCEPT_SNAPSHOT_BATCH_SIZE):
             batch_ids = requested_ids[index: index + DERIVED_CONCEPT_SNAPSHOT_BATCH_SIZE]
-            batch_items = _source_package_call("derived_core", "get_concept_quotes", batch_ids, "1d", trade_date, "", "", "", "", None)
-            if isinstance(batch_items, list):
-                raw_items.extend(batch_items)
+            for instance, handler in plans:
+                reject_in_strict_public_read(capability)
+                try:
+                    batch_items = _call_instance(self._settings, capability, CONCEPT_QUOTES_SOURCE_ORDER,
+                                                 instance, handler, batch_ids, "1d", trade_date, "", "", "", "", None)
+                except StrictReadViolation:
+                    raise
+                except Exception:
+                    continue
+                if isinstance(batch_items, list):
+                    valid = [item for item in batch_items if isinstance(item, BoardQuoteItem)
+                             and item.board_code.upper() in batch_ids and item.trade_time == trade_date
+                             and item.freq == "1d" and item.pct_chg is not None and item.amount is not None]
+                    raw_items.extend(valid)
+                    found = {item.board_code.upper() for item in valid}
+                    batch_ids = [code for code in batch_ids if code not in found]
+                    if not batch_ids:
+                        break
         items: list[ConceptQuoteItem] = []
         for item in raw_items:
             if not isinstance(item, BoardQuoteItem):
@@ -598,25 +644,15 @@ class QuoteMuxConceptRuntime:
                 items = trim_items_per_key(items, "concept_id", "trade_time", count)
             return sorted(items, key=lambda item: (item.concept_id, item.trade_time))[: ensure_limit(limit)]
         items: list[ConceptQuoteItem] = []
-        for concept_id in concept_ids:
-            concept_items: list[ConceptQuoteItem] = []
-            aliases = self._concept_aliases(concept_id, trade_date or start_date or end_date, "concepts.quotes.daily", CONCEPT_QUOTES_SOURCE_ORDER)
-            crawler_aliases = _crawler_provider_aliases(aliases) if self._settings.is_source_enabled("crawler_provider") else ()
-            for alias in crawler_aliases:
-                raw_items = _source_package_call("crawler_provider", "get_concept_quotes", [f"{alias.board_type}:{alias.board_code}"], freq, trade_date, start_date, end_date, start_time, end_time, count)
-                if isinstance(raw_items, list):
-                    concept_items.extend(_rewrite_provider_quote_items([item for item in raw_items if isinstance(item, BoardQuoteItem)], alias))
-            if concept_items != []:
-                items.extend(_merge_time_series_items(concept_items))
-                continue
-            for alias in aliases:
-                if alias.provider in {"derived_core", "crawler_provider"}:
-                    continue
-                raw_items = _source_package_call(alias.provider, "get_concept_quotes", [alias.board_code], freq, trade_date, start_date, end_date, start_time, end_time, count)
-                if isinstance(raw_items, list):
-                    concept_items.extend(_rewrite_provider_quote_items([item for item in raw_items if isinstance(item, BoardQuoteItem)], alias))
-            concept_items.extend(self._get_derived_quote_items(concept_id, freq, trade_date, start_date, end_date, start_time, end_time, count))
-            items.extend(_merge_time_series_items(concept_items))
+        for request_ids, first, last in missing_requests:
+            for concept_id in request_ids:
+                capability = "concepts.quotes.daily"
+                aliases = self._concept_aliases(concept_id, trade_date or first or last, capability, CONCEPT_QUOTES_SOURCE_ORDER)
+                for alias, rows in self._alias_results(
+                    aliases, capability, CONCEPT_QUOTES_SOURCE_ORDER, BoardQuoteItem,
+                    freq, trade_date, "" if trade_date else first, "" if trade_date else last, start_time, end_time, count,
+                ):
+                    items.extend(_rewrite_provider_quote_items(rows, alias))
         items = _merge_time_series_items([*local_items, *items])
         if count:
             items = trim_items_per_key(items, "concept_id", "trade_time", count)
@@ -644,29 +680,16 @@ class QuoteMuxConceptRuntime:
 
     def _get_members(self, concept_id: str, trade_date: str, refresh: bool) -> list[ConceptMemberItem]:
         local_items = get_local_concept_members(concept_id, trade_date)
-        if not refresh and local_items != [] and not any(item.name == "" for item in local_items):
+        if not refresh and (is_strict_public_read() or (local_items and all(item.name for item in local_items))):
             return local_items
         aliases = self._concept_aliases(concept_id, trade_date, "concepts.members", CONCEPT_MEMBERS_SOURCE_ORDER)
         items: list[ConceptMemberItem] = []
-        crawler_aliases = _crawler_provider_aliases(aliases) if self._settings.is_source_enabled("crawler_provider") else ()
-        for alias in crawler_aliases:
-            try:
-                raw_items = _timed_source_package_call(self._settings, "concepts.members", "crawler_provider", "get_concept_members", f"{alias.board_type}:{alias.board_code}", trade_date)
-            except Exception:
-                continue
-            if isinstance(raw_items, list):
-                items.extend(_rewrite_provider_member_items([item for item in raw_items if isinstance(item, BoardMemberItem)], alias))
-        if items != []:
-            return _dedupe_member_union(items)
-        for alias in aliases:
-            if alias.provider == "crawler_provider":
-                continue
-            try:
-                raw_items = _timed_source_package_call(self._settings, "concepts.members", alias.provider, "get_concept_members", alias.board_code, trade_date)
-            except Exception:
-                continue
-            if isinstance(raw_items, list):
-                items.extend(_rewrite_provider_member_items([item for item in raw_items if isinstance(item, BoardMemberItem)], alias))
+        for alias, rows in self._alias_results(
+            aliases, "concepts.members", CONCEPT_MEMBERS_SOURCE_ORDER, BoardMemberItem, trade_date,
+        ):
+            if alias.provider == "crawler_provider" and not items:
+                local_items = []
+            items.extend(_rewrite_provider_member_items(rows, alias))
         if items != []:
             return _dedupe_member_union(items if refresh else [*local_items, *items])
         return local_items
@@ -678,18 +701,16 @@ class QuoteMuxConceptRuntime:
         return self._get_members(concept_id, trade_date, True)
 
     def get_member_history(self, concept_id: str, start_date: str, end_date: str) -> list[ConceptMemberHistoryItem]:
+        if is_strict_public_read():
+            return get_local_concept_member_history(concept_id, start_date, end_date)
         aliases = self._concept_aliases(concept_id, start_date or end_date, "concepts.members.history", CONCEPT_MEMBER_HISTORY_SOURCE_ORDER)
-        for alias in aliases:
-            if not get_default_source_package_registry().has_handler(alias.provider, "get_concept_member_history"):
-                continue
-            try:
-                raw_items = _timed_source_package_call(self._settings, "concepts.members.history", alias.provider, "get_concept_member_history", alias.board_code, start_date, end_date)
-            except Exception:
-                continue
-            if isinstance(raw_items, list):
-                items = _rewrite_provider_member_history_items([item for item in raw_items if isinstance(item, BoardMemberHistoryItem)], alias)
-                if items != []:
-                    return sorted(items, key=lambda item: (item.effective_date, item.code, item.action))
+        for alias, rows in self._alias_results(
+            aliases, "concepts.members.history", CONCEPT_MEMBER_HISTORY_SOURCE_ORDER,
+            BoardMemberHistoryItem, start_date, end_date,
+        ):
+            items = _rewrite_provider_member_history_items(rows, alias)
+            if items:
+                return sorted(items, key=lambda item: (item.effective_date, item.code, item.action))
         return get_local_concept_member_history(concept_id, start_date, end_date)
 
     def _scoped_concept_report(
@@ -754,7 +775,7 @@ class QuoteMuxConceptRuntime:
             return cached
         capability = "concepts.indicators.money_flow"
         fallback = CONCEPT_MONEY_FLOW_SOURCE_ORDER
-        plans = tuple(_flow_instances(self._settings, capability, fallback))
+        plans = tuple(_capability_instances(self._settings, capability, fallback))
         if not plans:
             raise ScopedConceptReportUnavailable(f"{capability}: no enabled capable instance")
         run = _run or _FlowRun(capability)
@@ -809,7 +830,7 @@ class QuoteMuxConceptRuntime:
         items: list[ConceptMoneyFlowItem] = []
         capability = "concepts.indicators.money_flow.snapshot"
         fallback = CONCEPT_MONEY_FLOW_SNAPSHOT_SOURCE_ORDER
-        plans = tuple(_flow_instances(self._settings, capability, fallback))
+        plans = tuple(_capability_instances(self._settings, capability, fallback))
         if not plans:
             raise ScopedConceptReportUnavailable(f"{capability}: no enabled capable instance")
         run = _run or _FlowRun(capability)
