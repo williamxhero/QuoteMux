@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 import hashlib
 import json
 import math
@@ -19,18 +19,9 @@ from quotemux.local_store import get_local_stock_catalog, get_local_stock_hl_sig
 from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query
 from quotemux.reports import ContractReport
 from quotemux.requests.stocks import StockDailyLocalWindowRequest, StockDailySnapshotRequest, StockQuotesRequest
-from quotemux.provider_timeout.runtime import run_provider_request
 from quotemux.source_packages.registry import get_default_source_package_registry
-from quotemux.stock_reference_authority import (
-    REQUIRED_AUTHORITY_SHARDS,
-    StockAuthorityInputError,
-    StockReferenceReconciliationResult,
-    freeze_stock_authority_input,
-    load_latest_completed_trading_day,
-    reconcile_stock_authority_input,
-    record_rejected_stock_authority_input,
-)
-from quotemux.stock_scope import scoped_stock_code, scoped_stock_item_code
+from quotemux.stock_reference_authority import LEGACY_CATALOG_REFRESH_PAUSED, StockAuthorityInputError
+from quotemux.stock_scope import scoped_stock_code, scoped_stock_item_code, catalog_stock_code
 from quotemux.store import load_store_result, store_result
 from quotemux.store.postgres import get_postgres_cache_store
 from quotemux.settings import QuoteMuxSettings
@@ -65,10 +56,6 @@ class StockDailySnapshotCoverageError(RuntimeError):
     def __init__(self, message: str, diagnostics: dict[str, object]) -> None:
         super().__init__(message)
         self.capture_diagnostics = diagnostics
-
-
-def _is_standard_stock_code(code: str) -> bool:
-    return len(code) == 6 and code.isascii() and code.isdigit()
 
 
 def _today_text() -> str:
@@ -160,95 +147,6 @@ def _strict_stock_codes(value: str) -> list[str]:
 def _source_package_singleton(package_id: str, handler_name: str, *args: object) -> list[object]:
     item = _source_package_call(package_id, handler_name, *args)
     return [item] if item is not None else []
-
-
-def _fetch_tushare_authority_shards(
-    settings: QuoteMuxSettings,
-) -> dict[str, list[StockBasicInfo]]:
-    instances = tuple(
-        instance
-        for instance in settings.get_contract_source_instances("stocks.catalog", ("tushare",))
-        if instance.package_id == "tushare"
-    )
-    if instances == ():
-        raise StockAuthorityInputError("stocks.catalog has no configured Tushare authority instance")
-    authority_instance = instances[0]
-    shards: dict[str, list[StockBasicInfo]] = {}
-    for status in REQUIRED_AUTHORITY_SHARDS:
-        try:
-            def fetch_shard(current_status: str = status) -> list[StockBasicInfo]:
-                result = _source_package_call(
-                    authority_instance.package_id,
-                    "get_stock_catalog",
-                    [],
-                    "",
-                    "",
-                    current_status,
-                    True,
-                    10_000,
-                    0,
-                    True,
-                )
-                if not isinstance(result, (list, tuple)):
-                    raise TypeError(
-                        f"Tushare authority shard returned an invalid payload: {current_status}"
-                    )
-                return list(result)
-
-            result = run_provider_request(
-                "stocks.catalog",
-                authority_instance.package_id,
-                authority_instance.instance_id,
-                "get_stock_catalog",
-                authority_instance,
-                fetch_shard,
-                None,
-            )
-        except Exception as exc:
-            counts = {name: len(items) for name, items in shards.items()}
-            raise StockAuthorityInputError(
-                f"Tushare authority shard request failed: {status}: {exc}",
-                shard_counts=counts,
-            ) from exc
-        shards[status] = list(result)
-    return shards
-
-
-def _refresh_tushare_authoritative_catalog(
-    settings: QuoteMuxSettings,
-) -> StockReferenceReconciliationResult:
-    try:
-        shards = _fetch_tushare_authority_shards(settings)
-    except StockAuthorityInputError as exc:
-        failed_at = datetime.now(UTC)
-        record_rejected_stock_authority_input(
-            exc,
-            source_refreshed_at_utc=failed_at,
-            fresh_through=None,
-        )
-        raise
-
-    refreshed_at = datetime.now(UTC)
-    shard_counts = {name: len(items) for name, items in shards.items()}
-    try:
-        fresh_through = load_latest_completed_trading_day(refreshed_at)
-    except Exception as exc:
-        authority_error = StockAuthorityInputError(
-            f"authoritative trading calendar unavailable: {exc}",
-            shard_counts=shard_counts,
-        )
-        record_rejected_stock_authority_input(
-            authority_error,
-            source_refreshed_at_utc=refreshed_at,
-            fresh_through=None,
-        )
-        raise authority_error from exc
-    authority_input = freeze_stock_authority_input(
-        shards,
-        source_refreshed_at_utc=refreshed_at,
-        fresh_through=fresh_through,
-    )
-    return reconcile_stock_authority_input(authority_input)
 
 
 def _fallback_quote_freq(freq: str) -> str:
@@ -1573,11 +1471,9 @@ class QuoteMuxStocks:
         )
 
     def get_catalog(self, codes: list[str], name: str, exchange: str, list_status: str, include_delisted: bool, limit: int, offset: int, refresh: bool = False, data_version: str = "") -> list[StockBasicInfo]:
-        if data_version != "":
-            items = [item for item in get_local_stock_catalog(codes, name, exchange, list_status, include_delisted) if _is_standard_stock_code(item.code)]
-            return items[offset: offset + ensure_limit(limit)]
         is_authority_refresh = (
-            refresh
+            not data_version
+            and refresh
             and not codes
             and not name
             and not exchange
@@ -1587,15 +1483,7 @@ class QuoteMuxStocks:
             and offset == 0
         )
         if is_authority_refresh:
-            reconciliation = _refresh_tushare_authoritative_catalog(self._settings)
-            items = [
-                item
-                for item in get_local_stock_catalog([], "", "", "", True)
-                if _is_standard_stock_code(item.code)
-            ]
-            if reconciliation.candidate_count > 0 and items == []:
-                raise RuntimeError("authoritative stock catalog committed but could not be read")
-            return items[: ensure_limit(limit)]
+            raise StockAuthorityInputError(LEGACY_CATALOG_REFRESH_PAUSED)
         items = [
             item
             for item in get_local_stock_catalog(
@@ -1605,7 +1493,7 @@ class QuoteMuxStocks:
                 list_status,
                 include_delisted,
             )
-            if _is_standard_stock_code(item.code)
+            if catalog_stock_code(item)
         ]
         return items[offset: offset + ensure_limit(limit)]
 

@@ -20,6 +20,7 @@ from quotemux.strict_read import reject_in_strict_public_read
 IDENTITY_PROVISIONAL = "provisional"
 IDENTITY_AUTHORITATIVE = "authoritative"
 AUTHORITY_PROVIDER = "tushare"
+LEGACY_CATALOG_REFRESH_PAUSED = "旧股票权威目录刷新已暂停"
 REQUIRED_AUTHORITY_SHARDS = ("listed", "pending", "delisted")
 SHANGHAI_TIMEZONE = ZoneInfo("Asia/Shanghai")
 MARKET_CLOSE = time(15, 0)

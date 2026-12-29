@@ -87,6 +87,31 @@ def stock_in_scope(value: object, market: object = "") -> bool:
 _A_SHARE_LISTING_BOARDS = {"MAIN", "主板", "科创板", "创业板", "中小板", "STAR", "CHINEXT", "SME", "A股"}
 
 
+def catalog_stock_code(item: object) -> str:
+    """Return the canonical A-share code only after checking original identities."""
+    try:
+        code = scoped_stock_code(getattr(item, "code", ""), getattr(item, "exchange", ""))
+    except ValueError:
+        return ""
+    for field in ("market", "listing_board"):
+        label = str(getattr(item, field, "") or "").strip().upper()
+        if label in {"STAR_MARKET", "STAR", "科创板", "2"}:
+            if not code.startswith("688"):
+                return ""
+        elif label in {"CHI_NEXT", "CHINEXT", "创业板"}:
+            if not code.startswith(("300", "301", "302")):
+                return ""
+        elif label in {"MAIN", "MAIN_BOARD", "主板", "1"}:
+            if code.startswith(("688", "300", "301", "302")) or (label == "1" and not code.startswith("6")):
+                return ""
+        elif label in {"SME", "中小板"}:
+            if not code.startswith("002"):
+                return ""
+        elif label != "A股" and not stock_in_scope(code, label):
+            return ""
+    return code
+
+
 def scoped_stock_item_code(item: object) -> str:
     """Read a row's original identities before model or provider normalization."""
     def field(name: str) -> object:
