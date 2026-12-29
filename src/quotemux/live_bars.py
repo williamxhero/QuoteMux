@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from quotemux.infra.common import normalize_stock_code, stock_market_name
 from quotemux.infra.db import client as db_client
+from quotemux.config_runtime.runtime import get_config_runtime
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.stock_scope import stock_in_scope, valid_stock_minute
 from quotemux.strict_read import reject_in_strict_public_read
