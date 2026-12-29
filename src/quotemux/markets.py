@@ -355,16 +355,22 @@ class QuoteMuxMarkets:
         return sorted(merged_items, key=lambda item: item.trade_date), report
 
     def get_previous_trading_days(self, request: PreviousTradingDaysRequest) -> list[TradingCalendarItem]:
-        items = _source_package_call("derived_core", "get_previous_trading_days", request.exchange, request.trade_date, request.n)
-        return items if isinstance(items, list) else []
+        capability = "markets.calendar.trading.previous"
+        steps = _declared_capability_steps(self._settings, capability, (request.exchange, request.trade_date, request.n))
+        items, _ = run_fallback_chain_with_report(capability, [], ("exchange", "trade_date"), lambda rows: [()] if rows == [] else [], steps)
+        return [item for item in items if isinstance(item, TradingCalendarItem)]
 
     def get_next_trading_days(self, request: NextTradingDaysRequest) -> list[TradingCalendarItem]:
-        items = _source_package_call("derived_core", "get_next_trading_days", request.exchange, request.trade_date, request.n)
-        return items if isinstance(items, list) else []
+        capability = "markets.calendar.trading.next"
+        steps = _declared_capability_steps(self._settings, capability, (request.exchange, request.trade_date, request.n))
+        items, _ = run_fallback_chain_with_report(capability, [], ("exchange", "trade_date"), lambda rows: [()] if rows == [] else [], steps)
+        return [item for item in items if isinstance(item, TradingCalendarItem)]
 
     def get_yearly_trading_calendar(self, request: YearlyTradingCalendarRequest) -> list[TradingCalendarItem]:
-        items = _source_package_call("derived_core", "get_yearly_trading_calendar", request.exchange, request.start_year, request.end_year)
-        return items if isinstance(items, list) else []
+        capability = "markets.calendar.trading.yearly"
+        steps = _declared_capability_steps(self._settings, capability, (request.exchange, request.start_year, request.end_year))
+        items, _ = run_fallback_chain_with_report(capability, [], ("exchange", "trade_date"), lambda rows: [()] if rows == [] else [], steps)
+        return [item for item in items if isinstance(item, TradingCalendarItem)]
 
     def get_connect_capital_flow(self, trade_date: str, start_date: str, end_date: str) -> list[ConnectCapitalFlowItem]:
         store_identity = {"trade_date": trade_date, "start_date": start_date, "end_date": end_date}
