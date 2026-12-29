@@ -6,6 +6,7 @@ from typing import Literal
 from datetime import timedelta
 
 from platform_models import BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, ConceptCatalogItem, ConceptCategoryItem, ConceptMemberHistoryItem, ConceptMemberItem, ConceptMoneyFlowItem, ConceptQuoteItem
+from quotemux.capabilities.inventory import package_orders
 from quotemux.infra.common import format_date_value, parse_date_text
 from quotemux.infra.db.reference_reads import load_derivable_concept_ids_frame
 from quotemux.common import MARKET_DAILY_SNAPSHOT_LIMIT, build_missing_expected_date_ranges, ensure_limit, has_enough_stock_quote_rows, trim_items_per_key
@@ -42,6 +43,15 @@ def _source_package_call(package_id: str, handler_name: str, *args: object) -> o
 
 
 def _capability_instances(settings: QuoteMuxSettings, capability: str, fallback: tuple[str, ...]):
+    contract_orders = getattr(settings, "contract_source_orders", {})
+    if capability in contract_orders and contract_orders[capability] == ():
+        return
+    registry = get_default_source_package_registry()
+    list_packages = getattr(registry, "list_packages", None)
+    if list_packages is not None:
+        manifests = tuple(list_packages())
+        declared, _ = package_orders(manifests).get(capability, ((), ()))
+        fallback = declared or fallback
     seen: set[str] = set()
     for instance in settings.get_contract_source_instances(capability, fallback):
         if not instance.enabled or not instance.instance_id or instance.instance_id in seen:
@@ -79,6 +89,16 @@ def _call_instance(settings: QuoteMuxSettings, capability: str, fallback: tuple[
         capability, current.package_id, current.instance_id, handler_name, current,
         fetch, None,
     )
+
+
+def _declared_source_order(capability: str, fallback: tuple[str, ...]) -> tuple[str, ...]:
+    registry = get_default_source_package_registry()
+    list_packages = getattr(registry, "list_packages", None)
+    if list_packages is None:
+        return fallback
+    manifests = tuple(list_packages())
+    declared, _ = package_orders(manifests).get(capability, ((), ()))
+    return declared or fallback
 
 
 class _FlowRun:
@@ -968,8 +988,8 @@ class QuoteMuxConceptRuntime:
                 key_fields=("category_code",),
                 sort_fields=("category_code",),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("concepts.reference.categories", handlers, CONCEPT_CATEGORIES_SOURCE_ORDER),
-                source_order=self._settings.get_contract_source_order("concepts.reference.categories", CONCEPT_CATEGORIES_SOURCE_ORDER),
+                provider_steps=lambda: SourceInstanceExecutor(self._settings).build_steps("concepts.reference.categories", handlers, _declared_source_order("concepts.reference.categories", CONCEPT_CATEGORIES_SOURCE_ORDER)),
+                source_order=None,
                 payload_builder=_payloads_with_as_of_date,
             )
         )
