@@ -1113,6 +1113,9 @@ class QuoteMuxStocks:
         return list(items), report
 
     def _source_list(self, capability_id: str, handlers: dict[str, object], source_order: tuple[str, ...], key_fields: tuple[str, ...]) -> list[object]:
+        registry = get_default_source_package_registry()
+        declared, _ = package_orders(tuple(registry.list_packages())).get(capability_id, ((), ()))
+        source_order = declared or source_order
         items, _ = run_fallback_chain_with_report(
             capability_id,
             [],

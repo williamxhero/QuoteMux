@@ -272,7 +272,8 @@ class QuoteMuxMarkets:
                 name = manifest.get_handler_name_for_capability(capability)
                 if name in manifest.list_handler_names():
                     handlers[name] = lambda instance, handler=name: lambda: fetch(instance, handler)
-        steps = SourceInstanceExecutor(self._settings).build_steps(capability, handlers, self._settings.enabled_sources)
+        declared, _ = package_orders(tuple(registry.list_packages())).get(capability, ((), ()))
+        steps = SourceInstanceExecutor(self._settings).build_steps(capability, handlers, declared or self._settings.enabled_sources)
         steps = tuple(step for step in steps if MARKET_CAPITAL_FLOW_NET_TAG in registry.get_manifest(step.name).capability_tags)
         if not steps:
             return [existing[d] for d in sorted(existing)], replace(empty, degraded=True).with_store_stats(miss=True)
@@ -552,7 +553,8 @@ class QuoteMuxMarkets:
                 name = manifest.get_handler_name_for_capability(capability)
                 if name in manifest.list_handler_names():
                     handlers[name] = lambda instance, handler=name: lambda: fetch(instance.package_id, handler)
-        steps = SourceInstanceExecutor(self._settings).build_steps(capability, handlers, self._settings.enabled_sources)
+        declared, _ = package_orders(tuple(registry.list_packages())).get(capability, ((), ()))
+        steps = SourceInstanceExecutor(self._settings).build_steps(capability, handlers, declared or self._settings.enabled_sources)
         if not steps:
             return cached, replace(report, degraded=True).with_store_stats(miss=True)
         items, fallback = run_fallback_chain_with_report(
