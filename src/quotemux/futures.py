@@ -43,7 +43,6 @@ REALTIME_MAIN_CONTINUOUS_CAPABILITY_ID = "futures.quotes.main_continuous.realtim
 FUTURE_CONTRACT_CATALOG_CAPABILITY_ID = "futures.contracts.catalog"
 FUTURE_MAIN_CONTRACT_MAPPING_CAPABILITY_ID = "futures.contracts.main_mapping"
 FUTURE_CONTRACT_REALTIME_CAPABILITY_ID = "futures.quotes.contract.realtime"
-REALTIME_MAIN_CONTINUOUS_PROVIDER_ID = "shinny_tqsdk"
 CHINA_TIMEZONE = ZoneInfo("Asia/Shanghai")
 
 FUTURE_EXCHANGE_PRODUCTS: dict[str, tuple[str, ...]] = {
@@ -779,22 +778,23 @@ class QuoteMuxFutures:
     def __init__(self, settings: QuoteMuxSettings | None = None) -> None:
         self._settings = settings or QuoteMuxSettings()
 
-    def _tqsdk_handler(self, capability_id: str, handler_name: str):
-        source_instance = next(
-            (
-                instance
-                for instance in self._settings.get_contract_source_instances(
-                    capability_id,
-                    (REALTIME_MAIN_CONTINUOUS_PROVIDER_ID,),
-                )
-                if instance.package_id == REALTIME_MAIN_CONTINUOUS_PROVIDER_ID and instance.enabled
-            ),
-            None,
-        )
-        if source_instance is None:
-            raise RuntimeError("未配置或未启用 shinny_tqsdk 的期货 source instance")
-        handler = get_default_source_package_registry().get_handler(REALTIME_MAIN_CONTINUOUS_PROVIDER_ID, handler_name)
-        return source_instance, handler
+    def _capability_handler(self, capability_id: str):
+        registry = get_default_source_package_registry()
+        manifests = tuple(registry.list_packages())
+        declared_order, _ = package_orders(manifests).get(capability_id, ((), ()))
+        for source_instance in self._settings.get_contract_source_instances(capability_id, declared_order):
+            if not source_instance.enabled:
+                continue
+            try:
+                manifest = registry.get_manifest(source_instance.package_id)
+                handler_name = manifest.get_handler_name_for_capability(capability_id)
+                if not handler_name:
+                    continue
+                handler = registry.get_handler(source_instance.package_id, handler_name)
+            except KeyError:
+                continue
+            return source_instance, handler
+        raise RuntimeError(f"{capability_id} has no enabled configured source handler")
 
     def get_contract_catalog(
         self,
@@ -858,7 +858,7 @@ class QuoteMuxFutures:
         products = normalize_product_codes(codes) or tuple(PRODUCT_EXCHANGE)
         if products != tuple(PRODUCT_EXCHANGE):
             raise ValueError("catalog capture 仅支持配置的完整国内 84 品种 scope")
-        source_instance, handler = self._tqsdk_handler(FUTURE_CONTRACT_CATALOG_CAPABILITY_ID, "get_future_contract_catalog")
+        source_instance, handler = self._capability_handler(FUTURE_CONTRACT_CATALOG_CAPABILITY_ID)
         with use_source_instance(source_instance):
             active_items = list(handler([(product_code, PRODUCT_EXCHANGE[product_code]) for product_code in products], False))
             expired_items = list(handler([(product_code, PRODUCT_EXCHANGE[product_code]) for product_code in products], True)) if include_expired else []
@@ -870,7 +870,7 @@ class QuoteMuxFutures:
         captured_at = _format_time(_china_market_now())
         snapshot_id = str(uuid4())
         source = {
-            "package_id": REALTIME_MAIN_CONTINUOUS_PROVIDER_ID,
+            "package_id": source_instance.package_id,
             "source_instance_id": str(getattr(source_instance, "instance_id", "")),
             "provider_version": {"availability": "unavailable", "reason": "provider_package_does_not_expose_version"},
             "kind": "provider_capture",
@@ -908,7 +908,7 @@ class QuoteMuxFutures:
                     ) values (%s, %s, %s, %s::timestamp, %s, %s, %s, %s, %s, true)
                     """,
                     (snapshot_id, include_expired, FUTURE_CONTRACT_CATALOG_SCHEMA_VERSION, captured_at,
-                     REALTIME_MAIN_CONTINUOUS_PROVIDER_ID, source["source_instance_id"], checksum,
+                     source["package_id"], source["source_instance_id"], checksum,
                      len(items), len(products)),
                 )
                 with cursor.copy(
@@ -941,7 +941,7 @@ class QuoteMuxFutures:
         codes: str | Iterable[str] = (),
     ) -> list[FutureMainContractMappingItem]:
         products = normalize_product_codes(codes) or tuple(PRODUCT_EXCHANGE)
-        source_instance, handler = self._tqsdk_handler(FUTURE_MAIN_CONTRACT_MAPPING_CAPABILITY_ID, "get_future_main_contract_mapping")
+        source_instance, handler = self._capability_handler(FUTURE_MAIN_CONTRACT_MAPPING_CAPABILITY_ID)
         with use_source_instance(source_instance):
             return list(handler([(product_code, PRODUCT_EXCHANGE[product_code]) for product_code in products]))
 
@@ -952,7 +952,7 @@ class QuoteMuxFutures:
         contract_symbols = normalize_contract_symbols(symbols)
         if contract_symbols == ():
             raise ValueError("symbols 不能为空")
-        source_instance, handler = self._tqsdk_handler(FUTURE_CONTRACT_REALTIME_CAPABILITY_ID, "get_future_contract_realtime_quotes")
+        source_instance, handler = self._capability_handler(FUTURE_CONTRACT_REALTIME_CAPABILITY_ID)
         with use_source_instance(source_instance):
             return list(handler(list(contract_symbols)))
 
@@ -960,10 +960,7 @@ class QuoteMuxFutures:
         products = normalize_product_codes(codes)
         if products == ():
             raise ValueError("codes 不能为空")
-        source_instance, handler = self._tqsdk_handler(
-            REALTIME_MAIN_CONTINUOUS_CAPABILITY_ID,
-            "get_future_main_continuous_realtime",
-        )
+        source_instance, handler = self._capability_handler(REALTIME_MAIN_CONTINUOUS_CAPABILITY_ID)
         with use_source_instance(source_instance):
             return list(handler([(product_code, PRODUCT_EXCHANGE[product_code]) for product_code in products]))
 
