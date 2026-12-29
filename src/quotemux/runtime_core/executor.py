@@ -361,6 +361,7 @@ def _run_consensus_race_internal(
     merge_strategy: str,
     *,
     snapshot=None,
+    daily_observations: bool = False,
 ) -> tuple[list[T], FallbackReport]:
     if snapshot is None:
         snapshot = get_config_runtime().get_active_snapshot()
@@ -368,6 +369,12 @@ def _run_consensus_race_internal(
     ordered_steps = _bound_steps(contract_name, steps, source_order, snapshot)
     results: list[ProviderFetchResult[T]] = []
     merge_strategy = normalize_merge_strategy(merge_strategy)
+    # With daily observations the trade date is the only freshness marker.
+    # Equal dates tie in source order. Keep whole candidates for the caller
+    # to attribute, and continue looking for dates missing from earlier responses.
+    per_day = daily_observations and merge_strategy in {
+        MERGE_STRATEGY_FRESHEST_WINS, MERGE_STRATEGY_RAW_PASSTHROUGH,
+    }
     merged_probe_items = [item.model_copy(deep=True) for item in base_items]
     for index, (step, source_instance) in enumerate(ordered_steps):
         requests = request_builder(merged_probe_items)
@@ -385,9 +392,9 @@ def _run_consensus_race_internal(
             remaining_sources=len(ordered_steps) - index if share_deadline else 0,
         )
         results.append(result)
-        if merge_strategy in {MERGE_STRATEGY_FIRST_SUCCESS, MERGE_STRATEGY_RAW_PASSTHROUGH} and result.fetched_row_count > 0:
+        if not per_day and merge_strategy in {MERGE_STRATEGY_FIRST_SUCCESS, MERGE_STRATEGY_RAW_PASSTHROUGH} and result.fetched_row_count > 0:
             break
-        if merge_strategy == MERGE_STRATEGY_APPEND_DEDUPE:
+        if per_day or merge_strategy == MERGE_STRATEGY_APPEND_DEDUPE:
             merged_probe_items, _, _, _ = _merge_model_lists(merged_probe_items, list(result.items), key_fields)
         if merge_strategy == MERGE_STRATEGY_FIELD_CONSENSUS:
             merged_probe_items, _, _, _ = _merge_model_lists(merged_probe_items, list(result.items), key_fields)
@@ -396,7 +403,7 @@ def _run_consensus_race_internal(
         _record_capability_timeout_result(contract_name, budget, (), 0)
         return [item.model_copy(deep=True) for item in base_items], report
     merge_counts: list[tuple[int, int, int]] = []
-    if merge_strategy in {MERGE_STRATEGY_FIRST_SUCCESS, MERGE_STRATEGY_FRESHEST_WINS, MERGE_STRATEGY_RAW_PASSTHROUGH}:
+    if not per_day and merge_strategy in {MERGE_STRATEGY_FIRST_SUCCESS, MERGE_STRATEGY_FRESHEST_WINS, MERGE_STRATEGY_RAW_PASSTHROUGH}:
         best_result = _select_best_result(results, merge_strategy)
         merged_items = [item.model_copy(deep=True) for item in base_items]
         conflict_count = 0
@@ -413,7 +420,7 @@ def _run_consensus_race_internal(
         merged_items, _, _, base_conflict_count = _merge_model_lists([item.model_copy(deep=True) for item in base_items], consensus_items, key_fields)
         conflict_count += base_conflict_count
         adopted_step_ids = {result.step.step_id for result in results if result.fetched_row_count > 0}
-    elif merge_strategy == MERGE_STRATEGY_APPEND_DEDUPE:
+    elif per_day or merge_strategy == MERGE_STRATEGY_APPEND_DEDUPE:
         merged_items = [item.model_copy(deep=True) for item in base_items]
         for result in results:
             merged_items, added, filled, conflicts = _merge_model_lists(merged_items, result.items, key_fields)
@@ -478,13 +485,15 @@ def _run_fallback_chain_internal(
     request_builder: Callable[[list[T]], list[tuple[object, ...]]],
     steps: Sequence[ProviderStep[T]],
     source_order: tuple[str, ...],
+    *,
+    daily_observations: bool = False,
 ) -> tuple[list[T], FallbackReport]:
     policy = get_contract_policy_template(contract_name)
     snapshot = get_config_runtime().get_active_snapshot()
     ordered_names = source_order or snapshot.get_contract_source_order(contract_name, ())
     merge_strategy = normalize_merge_strategy(snapshot.get_contract_merge_strategy(contract_name, policy.merge_strategy))
     if merge_strategy != MERGE_STRATEGY_PRIORITY_FALLBACK:
-        return _run_consensus_race_internal(contract_name, base_items, key_fields, request_builder, steps, ordered_names, merge_strategy, snapshot=snapshot)
+        return _run_consensus_race_internal(contract_name, base_items, key_fields, request_builder, steps, ordered_names, merge_strategy, snapshot=snapshot, daily_observations=daily_observations)
     budget = _start_capability_budget(contract_name)
     ordered_steps = _bound_steps(contract_name, steps, ordered_names, snapshot)
     merged_items = [item.model_copy(deep=True) for item in base_items]
@@ -749,6 +758,8 @@ def run_fallback_chain_with_report(
     request_builder: Callable[[list[T]], list[tuple[object, ...]]],
     steps: Sequence[ProviderStep[T]],
     source_order: tuple[str, ...] = (),
+    *,
+    daily_observations: bool = False,
 ) -> tuple[list[T], FallbackReport]:
-    return _run_fallback_chain_internal(contract_name, base_items, key_fields, request_builder, steps, source_order)
+    return _run_fallback_chain_internal(contract_name, base_items, key_fields, request_builder, steps, source_order, daily_observations=daily_observations)
 
