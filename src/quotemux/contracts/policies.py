@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from quotemux.capabilities import get_capability_config_root, get_capability_definition, is_independently_configurable_capability_id, list_capability_definitions
+from quotemux.capabilities.inventory import package_orders
 from quotemux.config_runtime.models import ContractPolicyOverride
 from quotemux.contracts.strategies import normalize_merge_strategy
 
@@ -16,9 +17,12 @@ FALLBACK_MODE_A2_ONLY = "a2_only"
 class ContractPolicy:
     name: str
     mode: str
-    source_order: tuple[str, ...]
     stage_namespace: tuple[str, ...]
     merge_strategy: str
+
+    @property
+    def source_order(self) -> tuple[str, ...]:
+        return get_capability_definition(self.name).default_source_order
 
 
 def _build_policy(capability_id: str) -> ContractPolicy:
@@ -26,7 +30,6 @@ def _build_policy(capability_id: str) -> ContractPolicy:
     return ContractPolicy(
         name=definition.capability_id,
         mode=definition.policy_mode,
-        source_order=definition.default_source_order,
         stage_namespace=tuple(definition.capability_id.split(".")),
         merge_strategy=definition.default_merge_strategy,
     )
@@ -54,12 +57,13 @@ def list_contract_policies() -> tuple[ContractPolicy, ...]:
     return tuple(policy for policy in CONTRACT_POLICIES.values() if is_independently_configurable_capability_id(policy.name))
 
 
-def list_default_contract_policies() -> tuple[ContractPolicyOverride, ...]:
+def list_default_contract_policies(manifests=None) -> tuple[ContractPolicyOverride, ...]:
+    orders = package_orders(manifests)
     return tuple(
         ContractPolicyOverride(
             contract_name=policy.name,
             mode=policy.mode,
-            source_order=policy.source_order,
+            source_order=orders.get(policy.name, ((), ()))[1],
             merge_strategy=normalize_merge_strategy(policy.merge_strategy),
         )
         for policy in CONTRACT_POLICIES.values()

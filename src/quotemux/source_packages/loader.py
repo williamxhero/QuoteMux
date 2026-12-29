@@ -12,6 +12,15 @@ MANIFEST_FILE_NAME = "quotemux_package.json"
 BUILTIN_PACKAGE_MODULE = "quotemux_packages"
 
 
+def _manifest_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate manifest key: {key}")
+        result[key] = value
+    return result
+
+
 def _resource_package_root(package_files) -> str:
     package_path = Path(str(package_files))
     if package_path.is_dir():
@@ -61,7 +70,7 @@ def load_builtin_manifests() -> tuple[SourcePackageManifest, ...]:
                 by_name.setdefault(directory.name, directory)
     manifests = []
     for _, directory in sorted(by_name.items()):
-        payload = json.loads(directory.joinpath(MANIFEST_FILE_NAME).read_text(encoding="utf-8"))
+        payload = json.loads(directory.joinpath(MANIFEST_FILE_NAME).read_text(encoding="utf-8"), object_pairs_hook=_manifest_object)
         manifests.append(SourcePackageManifest.from_dict(payload, package_root=_resource_package_root(directory)))
     return tuple(manifests)
 
@@ -83,6 +92,6 @@ def load_external_manifests(import_roots: tuple[str, ...]) -> tuple[SourcePackag
     for root_text in import_roots:
         root_path = Path(root_text)
         for manifest_path in _iter_manifest_candidates(root_path):
-            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+            payload = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object)
             manifests.append(SourcePackageManifest.from_dict(payload, package_root=str(manifest_path.parent)))
     return tuple(manifests)

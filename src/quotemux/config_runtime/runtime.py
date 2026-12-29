@@ -22,7 +22,7 @@ class QuoteMuxConfigRuntime:
     def ensure_initialized(self) -> None:
         self._store.ensure_initialized(
             lambda: build_source_package_registry(self._store.read_import_roots()).list_packages(),
-            list_default_contract_policies(),
+            list_default_contract_policies,
         )
 
     def list_source_packages(self):
@@ -81,6 +81,20 @@ class QuoteMuxConfigRuntime:
         self.ensure_initialized()
         instances = tuple(item for item in self._store.read_instances() if item.instance_id != instance_id)
         self._store.write_instances(instances)
+        # Explicit deletion differs from temporary package unavailability.
+        def without_instance(policies):
+            return tuple(
+                replace(policy, source_order=tuple(i for i in policy.source_order if i != instance_id))
+                for policy in policies
+            )
+        self._store.write_draft_policies(without_instance(self._store.read_draft_policies()))
+        profiles = self._store.read_profiles()
+        if len(profiles) == 1 and profiles[0].profile_id == "profile-default":
+            profile = profiles[0]
+            self._store.write_profiles((replace(
+                profile, source_instances=instances,
+                contract_policy_overrides=without_instance(profile.contract_policy_overrides),
+            ),))
 
     def update_source_instance_enabled(self, instance_id: str, enabled: bool) -> SourceInstanceConfig:
         require_source_enabled(enabled)
@@ -289,7 +303,7 @@ class QuoteMuxConfigRuntime:
         profile = profiles.get(state.active_profile_id)
         if profile is None:
             profile = next(iter(profiles.values()))
-        return self._store.resolve_profile_for_runtime(profile, list_default_contract_policies())
+        return self._store.resolve_profile_for_runtime(profile, list_default_contract_policies(()))
 
     def get_active_snapshot(self) -> RuntimeSnapshot:
         return build_runtime_snapshot(self.get_active_profile())

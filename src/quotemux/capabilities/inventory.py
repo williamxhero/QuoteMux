@@ -35,11 +35,17 @@ class CapabilityDefinition:
     result_shape: str
     key_fields: tuple[str, ...]
     default_merge_strategy: str
-    allowed_packages: tuple[str, ...]
-    default_source_order: tuple[str, ...]
     policy_mode: str
     freshness_seconds: int
     store_enabled: bool
+
+    @property
+    def allowed_packages(self) -> tuple[str, ...]:
+        return package_orders().get(self.capability_id, ((), ()))[0]
+
+    @property
+    def default_source_order(self) -> tuple[str, ...]:
+        return package_orders().get(self.capability_id, ((), ()))[1]
 
 
 @dataclass(frozen=True)
@@ -354,186 +360,44 @@ def _infer_key_fields(capability_id: str) -> tuple[str, ...]:
     return ("id",)
 
 
-def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
-    if capability_id == "stocks.quotes.daily_candidate_partial":
-        return ("historical_partial_candidate",)
-    if capability_id == "stocks.suspension_status.source_native":
-        return ("historical_candidate",)
-    if capability_id == "stocks.quotes.daily_no_trade":
-        return ("a_stock_data",)
-    if capability_id == "stocks.indicators.price_band_snapshot":
-        return ("a_stock_data",)
-    if capability_id == "stocks.trades.transactions":
-        return ("mootdx",)
-    if capability_id in {
-        "futures.contracts.catalog",
-        "futures.contracts.main_mapping",
-        "futures.quotes.contract.realtime",
-    }:
-        return ("shinny_tqsdk",)
-    if capability_id == "futures.quotes.main_continuous.realtime":
-        return ("shinny_tqsdk",)
-    if capability_id == "futures.quotes.main_continuous.1m":
-        return ("shinny_edb",)
-    if capability_id == "futures.quotes.back_adjusted_continuous.1m":
-        return ()
-    if capability_id == "stocks.finance.report_disclosures":
-        return ("cninfo_evidence",)
-    if capability_id in {"boards.catalog", "boards.members.history"}:
-        return ("tushare",)
-    if capability_id == "funds.etf.quotes.daily":
-        return ("tushare", "akshare", "efinance")
-    if capability_id == "funds.etf.catalog":
-        return ("tushare",)
-    if capability_id == "funds.etf.profile":
-        return ("eastmoney_official",)
-    if capability_id in DERIVED_CAPABILITY_BASE_IDS or capability_id == "stocks.factors.strategy_window":
-        return ("derived_core",)
-    if capability_id.startswith("concepts.alias."):
-        return ("derived_core",)
-    if capability_id == "boards.quotes.daily":
-        return ("derived_core",)
-    if capability_id == "stocks.quotes.intraday":
-        return ("opentdx", "mootdx", "efinance", "akshare", "tushare")
-    if capability_id == "stocks.quotes.daily":
-        return ("tushare", "efinance", "mootdx", "akshare", "opentdx", "a_stock_data", "free_stockdb")
-    if capability_id == "indexes.quotes.daily":
-        return ("tushare", "akshare", "mootdx", "opentdx")
-    if capability_id == "stocks.quotes.daily_snapshot":
-        return ("tushare", "efinance", "mootdx", "akshare", "opentdx", "a_stock_data")
-    if capability_id in {"indexes.members"}:
-        return ("tushare", "efinance", "mootdx", "akshare")
-    if capability_id.startswith("markets.calendar."):
-        return ("tushare", "akshare")
-    if capability_id in {"stocks.indicators.money_flow", "stocks.indicators.money_flow.batch", "stocks.indicators.money_flow.snapshot", "stocks.indicators.money_flow.source_native", "stocks.indicators.dividend_source_native", "stocks.indicators.volume_ratio_source_native", "stocks.indicators.daily_market_value_derived_candidate", "stocks.indicators.daily_valuation_pytdx_derived_candidate", "stocks.indicators.margin.snapshot", "stocks.finance.pytdx_finance_info_source_native", "stocks.corporate_actions.pytdx_xdxr_source_native"}:
-        if capability_id == "stocks.indicators.money_flow.source_native":
-            return ("historical_candidate",)
-        if capability_id == "stocks.indicators.dividend_source_native":
-            return ("historical_candidate",)
-        if capability_id == "stocks.indicators.volume_ratio_source_native":
-            return ("historical_candidate",)
-        if capability_id == "stocks.indicators.daily_market_value_derived_candidate":
-            return ("historical_candidate",)
-        if capability_id == "stocks.indicators.daily_valuation_pytdx_derived_candidate":
-            return ("historical_candidate",)
-        if capability_id in {"stocks.finance.pytdx_finance_info_source_native", "stocks.corporate_actions.pytdx_xdxr_source_native"}:
-            return ("historical_candidate",)
-        return ("tushare", "akshare")
-    if capability_id in {"stocks.finance.express.snapshot", "stocks.finance.forecasts.snapshot"}:
-        return ("tushare",)
-    if capability_id == "stocks.finance.pit.raw.period":
-        return ("tushare",)
-    if capability_id == "concepts.indicators.money_flow":
-        return ("akshare", "tushare", "derived_core")
-    if capability_id == "concepts.members":
-        return ("crawler_provider", "derived_core", "tushare", "akshare")
-    if capability_id == "concepts.indicators.money_flow.snapshot":
-        return ("tushare", "akshare", "derived_core")
-    if capability_id in {"concepts.catalog", "concepts.profile", "concepts.reference.categories"}:
-        if capability_id == "concepts.catalog":
-            return ("crawler_provider", "tushare", "akshare")
-        return ("tushare", "akshare")
-    if capability_id == "concepts.quotes.daily":
-        return ("crawler_provider", "tushare", "efinance", "akshare", "derived_core")
-    if capability_id in {"markets.connect.capital_flow", "markets.events.block_trades", "markets.indicators.main_capital_flow", "markets.participants.dragon_tiger.institutions", "markets.trading.open_auctions"}:
-        return ("tushare", "akshare")
-    if capability_id == "markets.participants.hot_money.details":
-        return ("akshare", "tushare")
-    if capability_id == "stocks.quotes.auctions":
-        return ("akshare", "tushare")
-    if capability_id == "markets.participants.dragon_tiger":
-        return ("tushare", "akshare", "efinance")
-    if capability_id == "stocks.finance.express":
-        return ("efinance", "tushare", "akshare")
-    if capability_id == "stocks.finance.indicators":
-        return ("tushare", "akshare", "efinance")
-    if capability_id == "rankings.research.reports":
-        return ("akshare", "tushare")
-    if capability_id == "stocks.research.reports":
-        return ("akshare", "tushare")
-    if capability_id in {"stocks.finance.disclosure_dates", "stocks.finance.forecasts", "stocks.finance.main_business", "stocks.finance.statements", "stocks.profile.company", "stocks.research.surveys"}:
-        return ("tushare", "akshare")
-    if capability_id in {
-        "stocks.corporate_actions.dividends",
-        "stocks.corporate_actions.repurchases",
-        "stocks.corporate_actions.rights_issues",
-        "stocks.corporate_actions.share_changes",
-        "stocks.corporate_actions.unlock_schedules",
-        "stocks.ownership.hk_connect_holdings",
-        "stocks.ownership.pledges.details",
-        "stocks.ownership.pledges.stats",
-    }:
-        return ("tushare", "akshare")
-    if capability_id in {"stocks.ownership.shareholders.top10", "stocks.ownership.shareholders.top10_float"}:
-        return ("akshare", "tushare")
-    if capability_id == "stocks.ownership.shareholders.changes":
-        return ("derived_core", "tushare", "akshare")
-    if capability_id == "stocks.ownership.shareholders.count":
-        return ("tushare", "akshare", "efinance")
-    if capability_id == "stocks.signals.hl":
-        return ("derived_core", "tushare", "opentdx", "efinance", "mootdx", "akshare")
-    if capability_id == "stocks.signals.limit_order_amount":
-        return ("crawler_provider", "akshare")
-    if capability_id == "stocks.signals.nine_turn":
-        return ("tushare", "derived_core")
-    if capability_id == "stocks.factors.technical":
-        return ("derived_core", "tushare")
-    if capability_id == "markets.connect.quotas":
-        return ("tushare",)
-    if capability_id == "markets.events.news":
-        return ("akshare",)
-    if capability_id in {
-        "stocks.catalog",
-        "stocks.profile.basic",
-        "stocks.profile.name_history",
-        "concepts.profile",
-        "concepts.members.history",
-        "concepts.indicators.money_flow.snapshot",
-        "concepts.reference.categories",
-        "indexes.catalog",
-        "indexes.profile",
-        "markets.trading.sessions",
-    }:
-        return ("tushare",)
-    if capability_id == "stocks.factors.adj":
-        return ("tushare", "akshare")
-    return ("tushare",)
+# Research-only capabilities cannot enter formal defaults, even if a
+# third-party manifest assigns a priority to them.
+_EXPLICIT_ONLY = frozenset({
+    "stocks.suspension_status.source_native",
+    "stocks.quotes.daily_candidate_partial",
+    "stocks.indicators.money_flow.source_native",
+    "stocks.indicators.dividend_source_native",
+    "stocks.indicators.volume_ratio_source_native",
+    "stocks.indicators.daily_market_value_derived_candidate",
+    "stocks.indicators.daily_valuation_pytdx_derived_candidate",
+    "stocks.finance.pytdx_finance_info_source_native",
+    "stocks.corporate_actions.pytdx_xdxr_source_native",
+})
 
 
-def _infer_source_order(capability_id: str) -> tuple[str, ...]:
-    if capability_id == "stocks.suspension_status.source_native":
-        # Explicit development/backtest candidate capability. It must never
-        # participate in a formal source order.
-        return ()
-    if capability_id == "stocks.quotes.daily_candidate_partial":
-        # Explicit development/backtest candidate capability. It must never
-        # participate in the formal daily source order.
-        return ()
-    if capability_id == "stocks.indicators.price_band_snapshot":
-        return ("a_stock_data",)
-    if capability_id == "stocks.indicators.money_flow.source_native":
-        # Explicitly requested candidate research capability. It must never
-        # participate in the default formal source order.
-        return ()
-    if capability_id == "stocks.indicators.dividend_source_native":
-        return ()
-    if capability_id == "stocks.indicators.volume_ratio_source_native":
-        return ()
-    if capability_id == "stocks.indicators.daily_market_value_derived_candidate":
-        return ()
-    if capability_id == "stocks.indicators.daily_valuation_pytdx_derived_candidate":
-        return ()
-    if capability_id in {"stocks.finance.pytdx_finance_info_source_native", "stocks.corporate_actions.pytdx_xdxr_source_native"}:
-        return ()
-    if capability_id in DERIVED_CAPABILITY_BASE_IDS or capability_id in {"stocks.factors.strategy_window", "stocks.factors.technical", "stocks.ownership.shareholders.changes", "stocks.signals.hl"}:
-        return ("derived_core",)
-    if capability_id.startswith("concepts.alias."):
-        return ("derived_core",)
-    if capability_id == "boards.quotes.daily":
-        return ("derived_core",)
-    if capability_id == "stocks.quotes.daily":
-        return ("tushare", "efinance", "mootdx", "akshare", "opentdx")
-    return _infer_allowed_packages(capability_id)
+def package_orders(manifests=None) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
+    """Return declared packages and opt-in default order for one discovery snapshot."""
+    if manifests is None:
+        from quotemux.config_runtime.store import read_import_roots
+        from quotemux.source_packages.registry import discover_source_manifests
+
+        manifests = discover_source_manifests(read_import_roots())
+    declared: dict[str, set[str]] = {}
+    ranked: dict[str, list[tuple[int, str]]] = {}
+    for manifest in manifests:
+        for capability in getattr(manifest, "capabilities", ()):
+            if capability.handler_name not in manifest.list_handler_names():
+                continue
+            name = capability.capability_id
+            declared.setdefault(name, set()).add(manifest.package_id)
+            priority = capability.default_priority
+            if priority is not None and name not in _EXPLICIT_ONLY:
+                ranked.setdefault(name, []).append((priority, manifest.package_id))
+    orders = {}
+    for name, packages in declared.items():
+        defaults = tuple(package for _, package in sorted(ranked.get(name, ())))
+        orders[name] = (defaults + tuple(sorted(packages.difference(defaults))), defaults)
+    return orders
 
 
 def _infer_policy_mode(capability_id: str) -> str:
@@ -571,8 +435,6 @@ def _build_capability_definitions() -> tuple[CapabilityDefinition, ...]:
                     if capability_id == "funds.etf.quotes.daily"
                     else _default_merge_strategy(result_shape)
                 ),
-                allowed_packages=_infer_allowed_packages(capability_id),
-                default_source_order=_infer_source_order(capability_id),
                 policy_mode=_infer_policy_mode(capability_id),
                 freshness_seconds=_infer_freshness_seconds(capability_id),
                 store_enabled=capability_id in STORE_TARGET_CAPABILITIES,

@@ -74,14 +74,17 @@ class RuntimeConfigStore:
     def ensure_initialized(
         self,
         manifests: tuple[SourcePackageManifest, ...] | Callable[[], tuple[SourcePackageManifest, ...]],
-        default_policies: tuple[ContractPolicyOverride, ...],
+        default_policies: tuple[ContractPolicyOverride, ...] | Callable[[tuple[SourcePackageManifest, ...]], tuple[ContractPolicyOverride, ...]],
     ) -> None:
         # Decode both drafts and published instances before discovering packages
         # or writing any defaults. A bad profile must leave the draft untouched.
         instances = self.read_instances()
         profiles = self.read_profiles()
+        draft_policies = self.read_draft_policies()
         if callable(manifests):
             manifests = manifests()
+        if callable(default_policies):
+            default_policies = default_policies(manifests)
         self._root.mkdir(parents=True, exist_ok=True)
         if not instances and not profiles and not self._instances_path.exists():
             instances = self._build_default_instances(manifests)
@@ -91,12 +94,21 @@ class RuntimeConfigStore:
             if reconciled_instances != instances:
                 self.write_instances(reconciled_instances)
             instances = reconciled_instances
-        default_policies = self._resolve_policy_source_orders(instances, default_policies)
-        draft_policies = self.read_draft_policies()
+        # Manifest defaults name packages, not instances. Never let another
+        # package claim a slot through a coincidentally equal instance id.
+        by_package: dict[str, list[str]] = {}
+        for instance in sorted(instances, key=lambda item: (item.priority, item.instance_id)):
+            by_package.setdefault(instance.package_id, []).append(instance.instance_id)
+        default_policies = tuple(
+            replace(policy, source_order=tuple(
+                instance_id for package in policy.source_order for instance_id in by_package.get(package, ())
+            ))
+            for policy in default_policies
+        )
         if draft_policies == ():
             self.write_draft_policies(default_policies)
         else:
-            next_draft_policies = self._merge_missing_default_policies(self._resolve_policy_source_orders(instances, draft_policies), default_policies)
+            next_draft_policies = self._merge_missing_default_policies(self._resolve_policy_source_orders(instances, draft_policies, preserve_missing=True), default_policies)
             if next_draft_policies != draft_policies:
                 self.write_draft_policies(next_draft_policies)
         if profiles == ():
@@ -104,7 +116,10 @@ class RuntimeConfigStore:
             self.write_profiles((default_profile,))
             self.write_state(RuntimeState(active_profile_id=default_profile.profile_id, previous_profile_ids=()))
         else:
-            resolved_profiles = tuple(self._resolve_profile_source_order(profile, instances, default_policies) for profile in profiles)
+            # After the first publish, even v1 is a rollback target.
+            resolved_profiles = profiles
+            if len(profiles) == 1:
+                resolved_profiles = (self._resolve_profile_source_order(profiles[0], instances, default_policies),)
             if resolved_profiles != profiles:
                 self.write_profiles(resolved_profiles)
             profiles = resolved_profiles
@@ -133,7 +148,7 @@ class RuntimeConfigStore:
         self._write_json(self._instances_path, [item.to_dict() for item in instances])
 
     def read_draft_policies(self) -> tuple[ContractPolicyOverride, ...]:
-        payload = self._read_json(self._draft_policies_path, [])
+        payload = self._read_source_records(self._draft_policies_path)
         return tuple(ContractPolicyOverride.from_dict(item) for item in payload if isinstance(item, dict))
 
     def write_draft_policies(self, policies: tuple[ContractPolicyOverride, ...]) -> None:
@@ -148,10 +163,6 @@ class RuntimeConfigStore:
         default_policies: tuple[ContractPolicyOverride, ...],
     ) -> RuntimeProfile:
         """Resolve a stored profile for execution without rewriting its history."""
-        instances = self.read_instances()
-        if profile.profile_id == "profile-default":
-            policies = self._resolve_policy_source_orders(instances, default_policies)
-            return replace(profile, source_instances=instances, contract_policy_overrides=policies)
         # Resolve legacy package names against the profile's own instances for
         # execution. Draft-only instances are added only by an explicit publish.
         policies = self._resolve_policy_source_orders(profile.source_instances, profile.contract_policy_overrides)
@@ -208,7 +219,7 @@ class RuntimeConfigStore:
             instance_id=f"{manifest.package_id}-default",
             package_id=manifest.package_id,
             display_name=f"{manifest.display_name} 默认实例",
-            enabled=True,
+            enabled=getattr(manifest, "enabled_by_default", False),
             priority=index + 1,
             timeout_seconds=None,
             config_values={field.name: field.default_value for field in manifest.config_schema},
@@ -264,7 +275,10 @@ class RuntimeConfigStore:
         default_policies: tuple[ContractPolicyOverride, ...],
     ) -> RuntimeProfile:
         if profile.profile_id == "profile-default":
-            return replace(profile, source_instances=instances, contract_policy_overrides=default_policies)
+            # A stored order (including an empty one) survives a package upgrade.
+            policies = self._resolve_policy_source_orders(instances, profile.contract_policy_overrides, preserve_missing=True)
+            policies = self._merge_missing_default_policies(policies, default_policies)
+            return replace(profile, source_instances=instances, contract_policy_overrides=policies)
         # Published profiles are immutable historical snapshots. Keep their
         # source identities and policy order even when the current install no
         # longer has one of the referenced instances. Draft/default state is
@@ -275,6 +289,8 @@ class RuntimeConfigStore:
         self,
         instances: tuple[SourceInstanceConfig, ...],
         policies: tuple[ContractPolicyOverride, ...],
+        *,
+        preserve_missing: bool = False,
     ) -> tuple[ContractPolicyOverride, ...]:
         resolved: dict[str, ContractPolicyOverride] = {}
         for policy in policies:
@@ -285,7 +301,7 @@ class RuntimeConfigStore:
             updated = replace(
                 policy,
                 contract_name=contract_name,
-                source_order=self._resolve_source_order(contract_name, instances, policy.source_order),
+                source_order=self._resolve_source_order(contract_name, instances, policy.source_order, preserve_missing=preserve_missing),
             )
             if contract_name in resolved and policy.contract_name != contract_name:
                 continue
@@ -308,14 +324,19 @@ class RuntimeConfigStore:
         contract_name: str,
         instances: tuple[SourceInstanceConfig, ...],
         source_order: tuple[str, ...],
+        *,
+        preserve_missing: bool = False,
     ) -> tuple[str, ...]:
         instance_ids = {item.instance_id for item in instances}
         ordered: list[str] = []
         for source_id in source_order:
             source_id = self._normalize_source_id(contract_name, source_id)
-            if source_id in instance_ids and source_id not in ordered:
-                ordered.append(source_id)
+            if source_id in instance_ids:
+                if source_id not in ordered:
+                    ordered.append(source_id)
                 continue
+            if preserve_missing and source_id not in ordered and not any(i.package_id == source_id for i in instances):
+                ordered.append(source_id)
             for instance in instances:
                 if instance.package_id == source_id and instance.instance_id not in ordered:
                     ordered.append(instance.instance_id)

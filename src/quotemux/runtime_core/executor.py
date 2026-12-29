@@ -480,8 +480,8 @@ def _run_fallback_chain_internal(
     source_order: tuple[str, ...],
 ) -> tuple[list[T], FallbackReport]:
     policy = get_contract_policy(contract_name)
-    ordered_names = source_order if source_order != () else policy.source_order
     snapshot = get_config_runtime().get_active_snapshot()
+    ordered_names = source_order or snapshot.get_contract_source_order(contract_name, ())
     merge_strategy = normalize_merge_strategy(snapshot.get_contract_merge_strategy(contract_name, policy.merge_strategy))
     if merge_strategy != MERGE_STRATEGY_PRIORITY_FALLBACK:
         return _run_consensus_race_internal(contract_name, base_items, key_fields, request_builder, steps, ordered_names, merge_strategy, snapshot=snapshot)
@@ -696,10 +696,11 @@ def _bound_steps(
 
 def _order_steps(steps: Sequence[ProviderStep[T]], ordered_names: tuple[str, ...]) -> tuple[ProviderStep[T], ...]:
     ordered: list[ProviderStep[T]] = []
+    instance_ids = {step.source_instance_id for step in steps if step.source_instance_id}
     for source_id in ordered_names:
-        for step in steps:
-            if step.step_id == source_id and step not in ordered:
-                ordered.append(step)
+        if source_id in instance_ids:
+            ordered.extend(step for step in steps if step.source_instance_id == source_id and step not in ordered)
+            continue
         for step in steps:
             if step.name == source_id and step not in ordered:
                 ordered.append(step)
