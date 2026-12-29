@@ -1697,8 +1697,17 @@ class QuoteMuxStocks:
     def get_nine_turn(self, code: str, freq: str, trade_date: str, start_date: str, end_date: str) -> list[NineTurnItem]:
         code = _strict_stock_code(code)
         if freq not in {"", "D", "daily"}:
-            items = _source_package_call("derived_core", "get_nine_turn", code, freq, trade_date, start_date, end_date)
-            return sorted([item for item in items if isinstance(item, NineTurnItem)], key=lambda item: (item.code, item.trade_time, item.freq)) if isinstance(items, list) else []
+            handlers = {
+                "get_nine_turn": lambda instance: lambda: _source_package_call(
+                    instance.package_id, "get_nine_turn", code, freq, trade_date, start_date, end_date,
+                ),
+            }
+            steps = _manifest_steps(self._settings, "stocks.signals.nine_turn", handlers)
+            items, _ = run_fallback_chain_with_report(
+                "stocks.signals.nine_turn", [], ("code", "trade_time", "freq"),
+                lambda current: [()] if current == [] else [], steps,
+            )
+            return sorted([item for item in items if isinstance(item, NineTurnItem)], key=lambda item: (item.code, item.trade_time, item.freq))
         store_identity = {"code": code, "freq": freq, "trade_date": trade_date, "start_date": start_date, "end_date": end_date}
         handlers = {
             "get_nine_turn": lambda instance: lambda: _source_package_call(instance.package_id, "get_nine_turn", code, freq, trade_date, start_date, end_date),
@@ -1925,9 +1934,29 @@ class QuoteMuxStocks:
         actual_trade_date = format_date_value(trade_date)
         if actual_trade_date == "":
             raise ValueError("trade_date 不能为空")
-        candidates = _source_package_call("crawler_provider", "get_limit_stock_candidates", actual_trade_date)
-        if not isinstance(candidates, list):
-            raise RuntimeError("crawler_provider 涨跌停候选返回值不是列表")
+        reject_in_strict_public_read("limit_order_amount_candidates_missing")
+        registry = get_default_source_package_registry()
+        manifests = tuple(registry.list_packages())
+        declared, _ = package_orders(manifests).get(LIMIT_ORDER_AMOUNT_CAPABILITY, ((), ()))
+        handlers = {}
+        for manifest in manifests:
+            if manifest.package_id not in declared or not registry.has_handler(manifest.package_id, "get_limit_stock_candidates"):
+                continue
+
+            def build_fetcher(instance, handler="get_limit_stock_candidates"):
+                def fetch():
+                    rows = _source_package_call(instance.package_id, handler, actual_trade_date)
+                    if not isinstance(rows, list):
+                        raise RuntimeError(f"{instance.package_id} 涨跌停候选返回值不是列表")
+                    return [item for item in rows if isinstance(item, LimitOrderAmountItem)]
+                return fetch
+
+            handlers[manifest.package_id] = (manifest.get_handler_name_for_capability(LIMIT_ORDER_AMOUNT_CAPABILITY), build_fetcher)
+        steps = SourceInstanceExecutor(self._settings).build_steps(LIMIT_ORDER_AMOUNT_CAPABILITY, handlers, declared)
+        candidates, _ = run_fallback_chain_with_report(
+            LIMIT_ORDER_AMOUNT_CAPABILITY, [], ("trade_date", "limit_side", "code"),
+            lambda current: [()] if current == [] else [], steps,
+        )
         return sorted(candidates, key=lambda item: (item.limit_side, item.code))
 
     def run_limit_order_amount_capture(self, trade_date: str) -> dict[str, object]:
