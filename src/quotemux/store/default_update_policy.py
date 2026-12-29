@@ -133,6 +133,9 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     # Partial historical candidates are explicit-only research inputs.
     _policy("stocks.quotes.daily_candidate_partial", False, "daily", 30),
     _policy("stocks.quotes.daily_snapshot", True, "daily", 30),
+    _policy("stocks.quotes.current.1m", False, "daily", 0),
+    _policy("stocks.quotes.current.30m", False, "daily", 0),
+    _policy("stocks.quotes.current.price", False, "daily", 0),
     _policy("stocks.quotes.intraday", True, "daily", CACHE_NEVER_EXPIRE_TTL_DAYS),
     _policy("stocks.reference.bse_code_mappings", True, "monthly", CACHE_NEVER_EXPIRE_TTL_DAYS),
     _policy("stocks.reference.hk_connect_targets", True, "monthly", 365),

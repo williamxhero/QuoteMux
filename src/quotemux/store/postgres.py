@@ -134,6 +134,8 @@ class DefaultCachePolicySpec:
 
 
 def _time_field_for_capability(capability_id: str) -> str:
+    if capability_id.startswith("stocks.quotes.current."):
+        return "source_time" if capability_id.endswith(".price") else "interval_start"
     if capability_id == "indexes.catalog":
         return "as_of_date"
     if capability_id == "futures.contracts.catalog":
@@ -216,6 +218,8 @@ def _time_field_for_capability(capability_id: str) -> str:
 
 
 def _key_fields_for_capability(capability_id: str) -> tuple[str, ...]:
+    if capability_id.startswith("stocks.quotes.current."):
+        return ("code",) if capability_id.endswith(".price") else ("code", "interval_start")
     if capability_id == "indexes.catalog":
         return ("observation_scope", "index_code")
     if capability_id == "futures.contracts.catalog":
@@ -360,6 +364,8 @@ def _key_fields_for_capability(capability_id: str) -> tuple[str, ...]:
 
 
 def _request_scope_fields_for_capability(capability_id: str) -> tuple[str, ...]:
+    if capability_id.startswith("stocks.quotes.current."):
+        return ("codes", "effective_now")
     if capability_id == "indexes.catalog":
         return ("observation_scope",)
     if capability_id == "futures.contracts.catalog":
@@ -442,6 +448,8 @@ def _request_scope_fields_for_capability(capability_id: str) -> tuple[str, ...]:
 
 
 def _coverage_mode_for_capability(capability_id: str) -> str:
+    if capability_id.startswith("stocks.quotes.current."):
+        return "snapshot"
     if capability_id == "indexes.members":
         return "snapshot"
     if capability_id == "indexes.catalog":
