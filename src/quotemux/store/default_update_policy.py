@@ -67,6 +67,7 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     # Auditable authority captures are explicit evidence inputs. They are
     # never scheduled or persisted through the ordinary update loop.
     _policy("stocks.catalog.authority.capture", False, "daily", 30),
+    _policy("stocks.catalog.authority.replay", False, "daily", 30),
     _policy("stocks.catalog.archive", True, "monthly", 365),
     _policy("stocks.corporate_actions.dividends", False, "daily", CACHE_NEVER_EXPIRE_TTL_DAYS),
     _policy("stocks.corporate_actions.repurchases", False, "daily", 365),
