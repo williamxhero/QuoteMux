@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import re
 
 from quotemux.capabilities import normalize_capability_id
@@ -45,11 +46,20 @@ class SourcePackageCapability:
     mergeable: bool = True
     notes: str = ""
     default_priority: int | None = None
+    min_timeout_seconds: float | None = None
 
     def __post_init__(self) -> None:
         priority = self.default_priority
         if priority is not None and (type(priority) is not int or priority < 1):
             raise ValueError("default_priority must be a positive integer")
+        timeout = self.min_timeout_seconds
+        if timeout is not None and (
+            type(timeout) not in (int, float)
+            or timeout < 3
+            or timeout > 60
+            or not math.isfinite(timeout)
+        ):
+            raise ValueError("min_timeout_seconds must be a finite number between 3 and 60")
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -59,6 +69,11 @@ class SourcePackageCapability:
             "mergeable": self.mergeable,
             "notes": self.notes,
             **({"default_priority": self.default_priority} if self.default_priority is not None else {}),
+            **(
+                {"min_timeout_seconds": self.min_timeout_seconds}
+                if self.min_timeout_seconds is not None
+                else {}
+            ),
         }
 
     @classmethod
@@ -66,6 +81,9 @@ class SourcePackageCapability:
         priority = payload.get("default_priority")
         if "default_priority" in payload and priority is None:
             raise ValueError("default_priority must be a positive integer")
+        timeout = payload.get("min_timeout_seconds")
+        if "min_timeout_seconds" in payload and timeout is None:
+            raise ValueError("min_timeout_seconds must be a finite number between 3 and 60")
         return cls(
             default_priority=priority,
             capability_id=normalize_capability_id(str(payload.get("capability_id", ""))),
@@ -73,6 +91,7 @@ class SourcePackageCapability:
             handler_name=str(payload.get("handler_name", "")),
             mergeable=bool(payload.get("mergeable", True)),
             notes=str(payload.get("notes", "")),
+            min_timeout_seconds=timeout,
         )
 
 

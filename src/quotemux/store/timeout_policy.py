@@ -93,7 +93,7 @@ class ProviderTimeoutStore:
 
     def get_provider_policy(self, capability_id: str, provider: str) -> ProviderTimeoutPolicy:
         if not _ensure_schema():
-            return default_provider_timeout_policy(capability_id, provider)
+            return _default_provider_timeout_policy_from_installed_manifests(capability_id, provider)
         frame = query_dataframe(
             """
             select capability_id, provider, default_timeout_seconds, min_timeout_seconds,
@@ -104,7 +104,7 @@ class ProviderTimeoutStore:
             (capability_id, provider),
         )
         if _is_empty_dataframe(frame):
-            return default_provider_timeout_policy(capability_id, provider)
+            return _default_provider_timeout_policy_from_installed_manifests(capability_id, provider)
         return _provider_policy_from_row(frame.iloc[0].to_dict())
 
     def list_capability_policies(self) -> tuple[CapabilityTimeoutPolicy, ...]:
@@ -361,12 +361,14 @@ def _insert_default_policies() -> bool:
     from quotemux.config_runtime.store import read_import_roots
     from quotemux.source_packages.registry import discover_source_manifests
 
-    providers: dict[str, list[str]] = {}
+    providers: dict[str, list[tuple[str, float | None]]] = {}
     for manifest in discover_source_manifests(read_import_roots()):
         handlers = set(manifest.list_handler_names())
         for capability in manifest.capabilities:
             if capability.handler_name in handlers:
-                providers.setdefault(capability.capability_id, []).append(manifest.package_id)
+                providers.setdefault(capability.capability_id, []).append(
+                    (manifest.package_id, capability.min_timeout_seconds)
+                )
 
     capability_params: list[tuple[object, ...]] = []
     provider_params: list[tuple[object, ...]] = []
@@ -376,8 +378,12 @@ def _insert_default_policies() -> bool:
             continue
         capability_policy = default_capability_timeout_policy(capability_id)
         capability_params.append(_capability_policy_params(capability_policy))
-        for provider in providers.get(capability_id, ()):
-            provider_policy = default_provider_timeout_policy(capability_id, provider)
+        for provider, min_timeout_seconds in providers.get(capability_id, ()):
+            provider_policy = default_provider_timeout_policy(
+                capability_id,
+                provider,
+                min_timeout_seconds=min_timeout_seconds,
+            )
             provider_params.append(_provider_policy_params(provider_policy))
     capability_ok = execute_many(
         """
@@ -402,6 +408,43 @@ def _insert_default_policies() -> bool:
         provider_params,
     )
     return capability_ok and provider_ok
+
+
+def _default_provider_timeout_policy_from_installed_manifests(
+    capability_id: str,
+    provider: str,
+) -> ProviderTimeoutPolicy:
+    min_timeout_seconds: float | None = None
+    try:
+        from quotemux.config_runtime.store import read_import_roots
+        from quotemux.source_packages.registry import discover_source_manifests
+
+        for manifest in discover_source_manifests(read_import_roots()):
+            if manifest.package_id != provider:
+                continue
+            declaration = next(
+                (
+                    capability
+                    for capability in manifest.capabilities
+                    if capability.capability_id == capability_id
+                ),
+                None,
+            )
+            if declaration is not None:
+                min_timeout_seconds = declaration.min_timeout_seconds
+            break
+    except (ValueError, TypeError, OSError, ImportError, AttributeError, KeyError):
+        logging.getLogger(__name__).warning(
+            "Could not read provider timeout declaration for %s/%s",
+            capability_id,
+            provider,
+            exc_info=True,
+        )
+    return default_provider_timeout_policy(
+        capability_id,
+        provider,
+        min_timeout_seconds=min_timeout_seconds,
+    )
 
 
 def _capability_policy_params(policy: CapabilityTimeoutPolicy) -> tuple[object, ...]:
