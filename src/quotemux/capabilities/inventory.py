@@ -234,6 +234,7 @@ INTERNAL_CAPABILITY_IDS = (
     "stocks.quotes.daily_candidate_partial",
     "stocks.suspension_status.source_native",
     "stocks.catalog.authority.capture",
+    "stocks.catalog.authority.replay",
 )
 
 _API_PATHS_BY_CAPABILITY: dict[str, list[str]] = {}
