@@ -1,27 +1,39 @@
 from __future__ import annotations
 
+import math
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from difflib import SequenceMatcher
-import math
-import re
 from typing import Callable, Sequence
 
 import psycopg
 from psycopg.rows import dict_row
 
-from platform_models import BoardCatalogItem, BoardMemberItem, ConceptAliasGroupItem, ConceptAliasGroupMemberItem, ConceptAliasResolveItem
+from platform_models import (
+    BoardCatalogItem,
+    BoardMemberItem,
+    ConceptAliasGroupItem,
+    ConceptAliasGroupMemberItem,
+    ConceptAliasResolveItem,
+)
 from quotemux.capabilities.inventory import package_orders
-from quotemux.stock_scope import scoped_stock_code, stock_in_scope
-from quotemux.strict_read import StrictReadViolation, reject_in_strict_public_read
 from quotemux.infra.db.client import execute_sql, query_dataframe
-from quotemux.infra.db.config import DB_CONNECT_TIMEOUT, DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER
+from quotemux.infra.db.config import (
+    DB_CONNECT_TIMEOUT,
+    DB_HOST,
+    DB_NAME,
+    DB_PASSWORD,
+    DB_PORT,
+    DB_USER,
+)
 from quotemux.settings import QuoteMuxSettings
 from quotemux.source_packages.instance_context import use_source_instance
 from quotemux.source_packages.registry import get_default_source_package_registry
-
+from quotemux.stock_scope import scoped_stock_code, stock_in_scope
+from quotemux.strict_read import StrictReadViolation, reject_in_strict_public_read
 
 CONCEPT_CATEGORY = "concept"
 CONCEPT_ALIAS_DERIVE_CAPABILITY = "concepts.aliases.derive"
@@ -498,10 +510,17 @@ def _validate_derived_alias_asset(
                 start_date=member["start_date"], end_date=member["end_date"],
             ))
         seen_ids.add(concept_id)
-        groups.append(ConceptAliasGroupItem(
+        normalized_group = ConceptAliasGroupItem(
             concept_id=concept_id, canonical_name=canonical_name,
             start_date=group["start_date"], end_date=group["end_date"], members=members,
+        )
+        signature = "\n".join(sorted(
+            f"{member.provider}|{member.provider_concept_type}|{member.provider_concept_code}"
+            for member in normalized_group.members
         ))
+        if signature_to_id.get(signature) != concept_id:
+            raise ValueError("derived concept alias registry signature does not match its group")
+        groups.append(normalized_group)
 
     if not seen_ids.issubset(set(signature_to_id.values())):
         raise ValueError("derived concept alias group IDs are not present in the returned registry")
@@ -559,8 +578,6 @@ def _validate_alias_date_range(start_date: str, end_date: str) -> None:
         normalized.append(date_text)
     if normalized[0] and normalized[1] and normalized[1] < normalized[0]:
         raise ValueError("derived concept alias date range is reversed")
-
-
 
 
 def _collect_snapshots(sources: Sequence[ConceptProviderSource], trade_date: str) -> tuple[ConceptBoardSnapshot, ...]:
@@ -673,20 +690,6 @@ def _build_snapshot(source: ConceptProviderSource, catalog: ConceptBoardCatalog,
     )
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _name_similarity(left: str, right: str) -> float:
     left_name = _normalize_board_name(left)
     right_name = _normalize_board_name(right)
@@ -713,24 +716,8 @@ def _member_code(item: BoardMemberItem) -> str:
     return scoped_stock_code(item.code, market) if stock_in_scope(item.code, market) else ""
 
 
-
-
-
-
 def _snapshot_key(item: ConceptBoardCatalog | ConceptBoardSnapshot) -> tuple[str, str, str]:
     return item.provider, item.board_type, item.board_code
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def _concept_id_number(concept_id: str) -> int:
@@ -803,18 +790,12 @@ def _next_registry_id(value: object, signature_to_id: dict[str, str]) -> int:
     return minimum_next
 
 
-
-
 def _concept_start_date(value: str) -> str:
     return _normalize_date_text(value)
 
 
 def _is_financial_report_concept_name(board_name: str) -> bool:
     return FINANCIAL_REPORT_CONCEPT_NAME_PATTERN.search(board_name.strip()) is not None
-
-
-
-
 
 
 def _read_alias_groups(trade_date: str) -> list[ConceptAliasGroupItem]:
@@ -998,7 +979,6 @@ def _write_alias_tables(
         raise
     finally:
         connection.close()
-
 
 
 def _sync_concept_reference_tables(cursor, group_rows: list[tuple[str, str, str, str]]) -> None:
