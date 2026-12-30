@@ -236,6 +236,7 @@ INTERNAL_CAPABILITY_IDS = (
     "stocks.suspension_status.source_native",
     "stocks.catalog.authority.capture",
     "stocks.catalog.authority.replay",
+    "concepts.aliases.derive",
     "indexes.members.audit_capture",
 )
 
@@ -260,7 +261,7 @@ def _default_merge_strategy(result_shape: str) -> str:
 
 
 def _infer_result_shape(capability_id: str) -> str:
-    if capability_id == "indexes.members.audit_capture":
+    if capability_id in {"indexes.members.audit_capture", "concepts.aliases.derive"}:
         return RESULT_SHAPE_RAW_PASSTHROUGH
     if capability_id in {"stocks.quotes.current.1m", "stocks.quotes.current.30m", "stocks.quotes.current.price"}:
         return RESULT_SHAPE_KEYED_RECORDS

@@ -1,47 +1,51 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
-from datetime import datetime
-from difflib import SequenceMatcher
+import json
+import math
 import re
-from typing import Callable, Sequence
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from difflib import SequenceMatcher
+from hashlib import sha256
 
 import psycopg
 from psycopg.rows import dict_row
 
-from platform_models import BoardCatalogItem, BoardMemberItem, ConceptAliasGroupItem, ConceptAliasGroupMemberItem, ConceptAliasResolveItem
+from platform_models import (
+    BoardCatalogItem,
+    BoardMemberItem,
+    ConceptAliasGroupItem,
+    ConceptAliasGroupMemberItem,
+    ConceptAliasResolveItem,
+)
 from quotemux.capabilities.inventory import package_orders
-from quotemux.stock_scope import scoped_stock_code, stock_in_scope
-from quotemux.strict_read import StrictReadViolation, reject_in_strict_public_read
 from quotemux.infra.db.client import execute_sql, query_dataframe
-from quotemux.infra.db.config import DB_CONNECT_TIMEOUT, DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER
+from quotemux.infra.db.config import (
+    DB_CONNECT_TIMEOUT,
+    DB_HOST,
+    DB_NAME,
+    DB_PASSWORD,
+    DB_PORT,
+    DB_USER,
+)
 from quotemux.settings import QuoteMuxSettings
 from quotemux.source_packages.instance_context import use_source_instance
 from quotemux.source_packages.registry import get_default_source_package_registry
-
+from quotemux.stock_scope import scoped_stock_code, stock_in_scope
+from quotemux.strict_read import StrictReadViolation, reject_in_strict_public_read
 
 CONCEPT_CATEGORY = "concept"
-DEFAULT_CONCEPT_START_DATE = "20000101"
-HIGH_CONFIDENCE_THRESHOLD = 0.70
-REVIEW_CONFIDENCE_THRESHOLD = 0.62
+CONCEPT_ALIAS_DERIVE_CAPABILITY = "concepts.aliases.derive"
 EXHAUSTIVE_SNAPSHOT_BOARD_LIMIT = 80
 CATALOG_NAME_CANDIDATE_THRESHOLD = 0.62
 CONCEPT_MEMBER_FETCH_WORKERS = 8
-MAX_CANDIDATE_PAIRS = 20
 MEMBER_VERIFY_PAIR_LIMIT = 80
 CONCEPT_ID_PATTERN = re.compile(r"C[1-9][0-9]*")
 CONCEPT_TYPE_ORDER = ("ths", "dc", "tdx", "kpl", "em")
 FINANCIAL_REPORT_CONCEPT_NAME_PATTERN = re.compile(r"20[0-9]{2}.*(?:年报|一季报|中报|二季报|三季报|四季报|一季度|二季度|三季度|四季度).*(?:预增|预减|扭亏|续亏|续盈|首亏|略增|略减)")
-MANUAL_CONFIRMED_ALIAS_PAIRS = frozenset(
-    {
-        (("crawler_provider", "em", "BK1156"), ("crawler_provider", "ths", "309105")),
-        (("crawler_provider", "em", "BK0843"), ("crawler_provider", "em", "BK1649")),
-        (("crawler_provider", "em", "BK0581"), ("crawler_provider", "em", "BK1647")),
-        (("crawler_provider", "em", "BK1050"), ("crawler_provider", "em", "BK1630")),
-        (("crawler_provider", "em", "BK0816"), ("crawler_provider", "em", "BK1051")),
-    }
-)
 
 CONCEPT_ALIAS_SCHEMA_SQL = (
     "create schema if not exists derived",
@@ -262,16 +266,23 @@ class QuoteMuxConcepts:
     def build_alias_asset(self, trade_date: str) -> ConceptAliasAsset:
         actual_trade_date = _actual_trade_date(trade_date)
         sources = self._build_provider_sources(actual_trade_date)
-        return build_concept_alias_asset(sources, actual_trade_date, ())
+        snapshots = _collect_snapshots(sources, actual_trade_date)
+        return _dispatch_concept_alias_deriver(
+            self._settings, actual_trade_date, snapshots, (), ConceptIdRegistry(1, {})
+        )
 
     def refresh_alias_asset(self, trade_date: str) -> ConceptAliasAsset:
         actual_trade_date = _actual_trade_date(trade_date)
         sources = self._build_provider_sources(actual_trade_date)
         registry = _read_concept_id_registry()
-        asset = _build_concept_alias_asset(sources, actual_trade_date, (), registry)
+        previous = deepcopy(registry)
+        snapshots = _collect_snapshots(sources, actual_trade_date, require_complete=True)
+        asset = _dispatch_concept_alias_deriver(
+            self._settings, actual_trade_date, snapshots, (), registry
+        )
         if not asset.groups:
             raise RuntimeError("refusing to replace concept aliases with an empty asset")
-        _write_alias_asset(asset, registry)
+        _write_alias_asset(asset, registry, previous)
         return asset
 
     def _build_provider_sources(self, trade_date: str) -> tuple[ConceptProviderSource, ...]:
@@ -302,29 +313,404 @@ def build_concept_alias_asset(
     sources: Sequence[ConceptProviderSource],
     trade_date: str,
     manual_decisions: Sequence[ManualConceptAliasDecision],
+    *,
+    settings: QuoteMuxSettings | None = None,
+    registry: ConceptIdRegistry | None = None,
 ) -> ConceptAliasAsset:
-    registry = ConceptIdRegistry(next_id=1, signature_to_id={})
-    return _build_concept_alias_asset(sources, trade_date, manual_decisions, registry)
+    actual_trade_date = _actual_trade_date(trade_date)
+    snapshots = _collect_snapshots(sources, actual_trade_date)
+    return _dispatch_concept_alias_deriver(
+        settings or QuoteMuxSettings(), actual_trade_date, snapshots, manual_decisions,
+        registry or ConceptIdRegistry(next_id=1, signature_to_id={}),
+    )
 
 
-def _build_concept_alias_asset(
-    sources: Sequence[ConceptProviderSource],
+def _dispatch_concept_alias_deriver(
+    settings: QuoteMuxSettings,
     trade_date: str,
+    snapshots: Sequence[ConceptBoardSnapshot],
     manual_decisions: Sequence[ManualConceptAliasDecision],
-    registry: ConceptIdRegistry,
+    registry_state: ConceptIdRegistry,
 ) -> ConceptAliasAsset:
-    snapshots = _collect_snapshots(sources, trade_date)
-    decision_groups = _build_manual_groups(snapshots, manual_decisions)
-    auto_groups, candidates = _build_auto_groups(snapshots, decision_groups)
-    groups = _assign_concept_ids(tuple([*decision_groups, *auto_groups]), registry)
-    return ConceptAliasAsset(groups=groups, candidates=tuple(sorted(candidates, key=lambda item: (item.left_provider, item.left_board_type, item.left_board_code, item.right_provider, item.right_board_type, item.right_board_code))))
+    reject_in_strict_public_read(CONCEPT_ALIAS_DERIVE_CAPABILITY)
+    package_registry = get_default_source_package_registry()
+    orders = package_orders(tuple(package_registry.list_packages()))
+    selected = _selected_instances(settings, CONCEPT_ALIAS_DERIVE_CAPABILITY, orders)
+    if not selected:
+        raise RuntimeError(
+            f"no enabled Package handler is configured for {CONCEPT_ALIAS_DERIVE_CAPABILITY}"
+        )
+
+    payload_snapshots = [
+        {
+            "provider": item.provider,
+            "board_type": item.board_type,
+            "board_code": item.board_code,
+            "url_id": item.url_id,
+            "board_name": item.board_name,
+            "category": item.category,
+            "member_stock_codes": sorted(item.member_stock_codes),
+            "trade_date": item.trade_date,
+            "start_date": item.start_date,
+            "end_date": item.end_date,
+        }
+        for item in sorted(snapshots, key=_snapshot_key)
+    ]
+    payload_decisions = [
+        {
+            "provider": item.provider,
+            "board_type": item.board_type,
+            "board_code": item.board_code,
+            "concept_id": item.concept_id,
+            "canonical_name": item.canonical_name,
+            "decision": item.decision,
+        }
+        for item in sorted(
+            manual_decisions,
+            key=lambda item: (
+                item.provider, item.board_type, item.board_code, item.concept_id,
+                item.canonical_name, item.decision,
+            ),
+        )
+    ]
+    history_by_id: dict[str, list[set[str]]] = {}
+    for signature, prior_id in registry_state.signature_to_id.items():
+        history = history_by_id.setdefault(prior_id, [])
+        keys = set(signature.splitlines())
+        if any(keys.isdisjoint(old) for old in history):
+            raise ValueError(f"legacy alias identity {prior_id} has disjoint signatures requiring reconciliation")
+        history.append(keys)
+    prior_registry = {
+        "next_id": registry_state.next_id,
+        "signature_to_id": dict(registry_state.signature_to_id),
+    }
+    expected_receipt = _concept_alias_input_receipt(
+        trade_date, payload_snapshots, payload_decisions, prior_registry
+    )
+    last_error: Exception | None = None
+    for planned in selected:
+        current = next(
+            (
+                item for item in _selected_instances(
+                    settings, CONCEPT_ALIAS_DERIVE_CAPABILITY, orders
+                )
+                if item.instance_id == planned.instance_id
+                and item.package_id == planned.package_id
+            ),
+            None,
+        )
+        if current is None:
+            continue
+        try:
+            active_registry = get_default_source_package_registry()
+            manifest = active_registry.get_manifest(current.package_id)
+            if manifest != package_registry.get_manifest(current.package_id):
+                continue
+            handler_name = manifest.get_handler_name_for_capability(
+                CONCEPT_ALIAS_DERIVE_CAPABILITY
+            )
+            if (
+                manifest.capability_support_level(CONCEPT_ALIAS_DERIVE_CAPABILITY) != "derived"
+                or handler_name not in manifest.list_handler_names()
+            ):
+                continue
+            handler = active_registry.get_handler(current.package_id, handler_name)
+            with use_source_instance(current):
+                raw = handler(
+                    trade_date,
+                    deepcopy(payload_snapshots),
+                    deepcopy(payload_decisions),
+                    {
+                        "next_id": prior_registry["next_id"],
+                        "signature_to_id": dict(prior_registry["signature_to_id"]),
+                    },
+                )
+            asset, updated_registry = _validate_derived_alias_asset(
+                raw, prior_registry, snapshots, expected_receipt, manual_decisions
+            )
+            registry_state.next_id = updated_registry.next_id
+            registry_state.signature_to_id = updated_registry.signature_to_id
+            return asset
+        except StrictReadViolation:
+            raise
+        except Exception as exc:  # noqa: BLE001 - Package handlers may raise implementation-specific errors.
+            last_error = exc
+    if last_error is not None:
+        raise RuntimeError(
+            f"all configured handlers failed for {CONCEPT_ALIAS_DERIVE_CAPABILITY}"
+        ) from last_error
+    raise RuntimeError(
+        f"no current enabled handler is available for {CONCEPT_ALIAS_DERIVE_CAPABILITY}"
+    )
 
 
-def _collect_snapshots(sources: Sequence[ConceptProviderSource], trade_date: str) -> tuple[ConceptBoardSnapshot, ...]:
+def _validate_derived_alias_asset(
+    raw: object,
+    previous_registry: dict[str, object],
+    snapshots: Sequence[ConceptBoardSnapshot],
+    expected_receipt: dict[str, object],
+    decisions: Sequence[ManualConceptAliasDecision],
+) -> tuple[ConceptAliasAsset, ConceptIdRegistry]:
+    if not isinstance(raw, dict) or set(raw) != {
+        "groups", "candidates", "registry_state", "input_receipt"
+    }:
+        raise ValueError("derived concept alias handler returned an invalid envelope")
+    groups_raw = raw["groups"]
+    candidates_raw = raw["candidates"]
+    registry_raw = raw["registry_state"]
+    receipt = raw["input_receipt"]
+    if (
+        not isinstance(receipt, dict)
+        or set(receipt) != {"snapshot_count", "sha256"}
+        or type(receipt.get("snapshot_count")) is not int
+        or not isinstance(receipt.get("sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", receipt["sha256"])
+        or receipt != expected_receipt
+    ):
+        raise ValueError("derived concept alias handler input receipt does not match")
+    if not isinstance(groups_raw, (list, tuple)):
+        raise TypeError("derived concept alias handler returned invalid groups")
+    if not isinstance(candidates_raw, (list, tuple)):
+        raise TypeError("derived concept alias handler returned invalid candidates")
+    if not isinstance(registry_raw, dict) or set(registry_raw) != {"next_id", "signature_to_id"}:
+        raise ValueError("derived concept alias handler returned an invalid registry")
+    next_id = registry_raw["next_id"]
+    signature_to_id = registry_raw["signature_to_id"]
+    prior_next = previous_registry.get("next_id")
+    prior_signatures = previous_registry.get("signature_to_id")
+    if (
+        isinstance(next_id, bool) or not isinstance(next_id, int) or next_id < 1
+        or isinstance(prior_next, bool) or not isinstance(prior_next, int)
+        or next_id < prior_next
+        or not isinstance(signature_to_id, dict)
+        or not isinstance(prior_signatures, dict)
+    ):
+        raise ValueError("derived concept alias registry state is invalid")
+    if any(
+        not isinstance(signature, str) or not signature
+        or not isinstance(concept_id, str) or not is_concept_id(concept_id)
+        for signature, concept_id in signature_to_id.items()
+    ):
+        raise ValueError("derived concept alias registry entries are malformed")
+    if any(signature_to_id.get(key) != value for key, value in prior_signatures.items()):
+        raise ValueError("derived concept alias handler rewrote existing registry identities")
+    if next_id <= max((_concept_id_number(value) for value in signature_to_id.values()), default=0):
+        raise ValueError("derived concept alias registry next_id does not advance past assigned IDs")
+    allowed = {_snapshot_key(item): item for item in snapshots if item.member_stock_codes}
+    manual = {(d.provider, d.board_type, d.board_code): d for d in decisions}
+    if len(manual) != len(decisions) or not manual.keys() <= allowed.keys():
+        raise ValueError("invalid manual decision identity")
+    confirmed = {key for key, d in manual.items() if d.decision == "confirmed"}
+    rejected = {key for key, d in manual.items() if d.decision == "rejected"}
+    if len(confirmed) + len(rejected) != len(manual):
+        raise ValueError("invalid manual decision status")
+    assignments = {}
+    signatures = set(prior_signatures)
+
+    groups: list[ConceptAliasGroupItem] = []
+    seen_ids: set[str] = set()
+    seen_members: set[tuple[str, str, str]] = set()
+    for group in groups_raw:
+        if not isinstance(group, dict) or set(group) != {
+            "concept_id", "canonical_name", "start_date", "end_date", "members"
+        }:
+            raise ValueError("derived concept alias group is malformed")
+        concept_id = group["concept_id"]
+        canonical_name = group["canonical_name"]
+        members_raw = group["members"]
+        if (
+            not isinstance(concept_id, str) or not is_concept_id(concept_id)
+            or concept_id in seen_ids
+            or not isinstance(canonical_name, str) or not canonical_name.strip()
+            or not isinstance(group["start_date"], str)
+            or not isinstance(group["end_date"], str)
+            or not isinstance(members_raw, (list, tuple)) or not members_raw
+        ):
+            raise ValueError("derived concept alias group identity or range is invalid")
+        _validate_alias_date_range(group["start_date"], group["end_date"])
+        members: list[ConceptAliasGroupMemberItem] = []
+        for member in members_raw:
+            fields = {
+                "provider", "provider_concept_type", "provider_concept_code",
+                "provider_concept_name", "start_date", "end_date",
+            }
+            if not isinstance(member, dict) or set(member) != fields:
+                raise ValueError("derived concept alias member is malformed")
+            if any(not isinstance(member[field], str) for field in fields):
+                raise ValueError("derived concept alias member fields must be strings")
+            _validate_alias_date_range(member["start_date"], member["end_date"])
+            key = (
+                member["provider"], member["provider_concept_type"],
+                member["provider_concept_code"],
+            )
+            if (
+                not all(key) or key not in allowed or key in seen_members
+                or not member["provider_concept_name"].strip()
+            ):
+                raise ValueError("derived concept alias member identity is invalid or repeated")
+            snapshot = allowed[key]
+            if (
+                member["provider_concept_name"] != snapshot.board_name.strip()
+                or member["start_date"] != (snapshot.start_date or group["start_date"])
+                or member["end_date"] != snapshot.end_date
+            ):
+                raise ValueError("derived member changed snapshot metadata")
+            if key in confirmed and (
+                concept_id != manual[key].concept_id or canonical_name != manual[key].canonical_name.strip()
+            ):
+                raise ValueError("derived group conflicts with manual confirmation")
+            if key in rejected and len(members_raw) != 1:
+                raise ValueError("derived group conflicts with manual rejection")
+            assignments[key] = concept_id
+            seen_members.add(key)
+            members.append(ConceptAliasGroupMemberItem(
+                provider=key[0], provider_concept_type=key[1], provider_concept_code=key[2],
+                provider_concept_name=member["provider_concept_name"],
+                start_date=member["start_date"], end_date=member["end_date"],
+            ))
+        ends = [member.end_date for member in members]
+        if not group["start_date"] or group["end_date"] != (max(ends) if all(ends) else ""):
+            raise ValueError("inconsistent derived group dates")
+        seen_ids.add(concept_id)
+        normalized_group = ConceptAliasGroupItem(
+            concept_id=concept_id, canonical_name=canonical_name,
+            start_date=group["start_date"], end_date=group["end_date"], members=members,
+        )
+        signature = "\n".join(sorted(
+            f"{member.provider}|{member.provider_concept_type}|{member.provider_concept_code}"
+            for member in normalized_group.members
+        ))
+        if signature_to_id.get(signature) != concept_id:
+            raise ValueError("derived concept alias registry signature does not match its group")
+        if signature not in prior_signatures:
+            history = [set(old.splitlines()) for old, old_id in prior_signatures.items() if old_id == concept_id]
+            current_keys = set(signature.splitlines())
+            if history and (
+                any(old.isdisjoint(current_keys) for old in history)
+                or not any(old <= current_keys or current_keys <= old for old in history)
+            ):
+                raise ValueError("unrelated alias group reuses a historical identity")
+        signatures.add(signature)
+        groups.append(normalized_group)
+
+    if seen_members != allowed.keys() or signatures != signature_to_id.keys():
+        raise ValueError("derived alias output has incomplete coverage or unrelated signatures")
+    manual_ids = {manual[key].concept_id for key in confirmed}
+    if any(assignments[key] in manual_ids for key in seen_members - confirmed):
+        raise ValueError("automatic member assigned to a manual group")
+
+    if not seen_ids.issubset(set(signature_to_id.values())):
+        raise ValueError("derived concept alias group IDs are not present in the returned registry")
+    candidates: list[ConceptAliasCandidate] = []
+    candidate_keys: list[tuple[str, str, str, str, str, str]] = []
+    for candidate in candidates_raw:
+        fields = {
+            "left_provider", "left_board_type", "left_board_code", "right_provider",
+            "right_board_type", "right_board_code", "confidence", "status",
+        }
+        if not isinstance(candidate, dict) or set(candidate) != fields:
+            raise ValueError("derived concept alias candidate is malformed")
+        string_fields = fields - {"confidence"}
+        if any(not isinstance(candidate[field], str) for field in string_fields):
+            raise ValueError("derived concept alias candidate fields must be strings")
+        confidence = candidate["confidence"]
+        if (
+            isinstance(confidence, bool) or not isinstance(confidence, (int, float))
+            or not math.isfinite(confidence) or not 0 <= confidence <= 1
+            or candidate["status"] not in {"confirmed", "review", "ignored", "rejected"}
+        ):
+            raise ValueError("derived concept alias candidate score or status is invalid")
+        key = tuple(candidate[field] for field in (
+            "left_provider", "left_board_type", "left_board_code",
+            "right_provider", "right_board_type", "right_board_code",
+        ))
+        left = (key[0], key[1], key[2])
+        right = (key[3], key[4], key[5])
+        if (
+            not all(key) or left not in allowed or right not in allowed or left >= right
+            or left in confirmed or right in confirmed
+            or (candidate["status"] == "rejected") != (left in rejected or right in rejected)
+            or (candidate["status"] == "confirmed" and assignments[left] != assignments[right])
+        ):
+            raise ValueError("derived concept alias candidate identity is empty")
+        candidate_keys.append(key)
+        candidates.append(ConceptAliasCandidate(*key, float(confidence), candidate["status"]))
+    rejected_pairs = {
+        tuple(sorted((key, other))) for key in rejected for other in seen_members - confirmed if key != other
+    }
+    if rejected_pairs != {(key[:3], key[3:]) for key in candidate_keys if key[:3] in rejected or key[3:] in rejected}:
+        raise ValueError("missing manual rejection evidence")
+    if candidate_keys != sorted(set(candidate_keys)):
+        raise ValueError("derived concept alias candidates are repeated or nondeterministic")
+    return (
+        ConceptAliasAsset(groups=tuple(groups), candidates=tuple(candidates)),
+        ConceptIdRegistry(next_id=next_id, signature_to_id=dict(signature_to_id)),
+    )
+
+
+def _validate_alias_date_range(start_date: str, end_date: str) -> None:
+    normalized = []
+    for value in (start_date, end_date):
+        if value == "":
+            normalized.append("")
+            continue
+        date_text = _normalize_date_text(value)
+        try:
+            if value != date_text or not date_text:
+                raise ValueError("expected YYYYMMDD")
+            date.fromisoformat(date_text)
+        except ValueError as exc:
+            raise ValueError("derived concept alias date is invalid") from exc
+        normalized.append(date_text)
+    if normalized[0] and normalized[1] and normalized[1] < normalized[0]:
+        raise ValueError("derived concept alias date range is reversed")
+
+
+def _concept_alias_input_receipt(
+    trade_date: str,
+    snapshots: Sequence[dict[str, object]],
+    manual_decisions: Sequence[dict[str, object]],
+    registry_state: dict[str, object],
+) -> dict[str, object]:
+    payload = {
+        "trade_date": trade_date,
+        "snapshots": sorted(
+            (dict(row, member_stock_codes=sorted(row["member_stock_codes"], key=repr)) for row in snapshots),
+            key=lambda row: tuple(repr(row[k]) for k in ("provider", "board_type", "board_code")),
+        ),
+        "manual_decisions": sorted(
+            manual_decisions,
+            key=lambda row: tuple(repr(row[k]) for k in ("provider", "board_type", "board_code", "concept_id", "decision")),
+        ),
+        "registry_state": registry_state,
+    }
+    canonical = json.dumps(
+        payload, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return {"snapshot_count": len(snapshots), "sha256": sha256(canonical).hexdigest()}
+
+
+def _collect_snapshots(sources: Sequence[ConceptProviderSource], trade_date: str, *, require_complete: bool = False) -> tuple[ConceptBoardSnapshot, ...]:
     catalogs = _collect_catalogs(sources, trade_date)
     if catalogs == ():
         return ()
+    if len({_snapshot_key(item) for item in catalogs}) != len(catalogs):
+        raise ValueError("duplicate concept catalog identity")
+    if require_complete and {(item.provider, item.board_type) for item in catalogs} != {
+        (source.provider, source.board_type) for source in sources
+    }:
+        raise RuntimeError("incomplete provider catalog")
     catalog_keys = _candidate_catalog_keys(catalogs)
+    if require_complete:
+        existing = query_dataframe(
+            "select provider, provider_concept_type, provider_concept_code from derived.concept_alias_members",
+            (),
+        )
+        # Legacy assets included unsampled catalog entries. Verify them even outside the top pairs.
+        catalog_keys.update(
+            (row["provider"], row["provider_concept_type"], row["provider_concept_code"])
+            for row in existing.to_dict("records")
+        )
     snapshots_by_key = {
         _snapshot_key(item): ConceptBoardSnapshot(
             provider=item.provider,
@@ -350,6 +736,8 @@ def _collect_snapshots(sources: Sequence[ConceptProviderSource], trade_date: str
         }
         for future in as_completed(future_map):
             snapshot = future.result()
+            if require_complete and snapshot is None:
+                raise RuntimeError("empty member response for a selected concept")
             if snapshot is not None:
                 snapshots_by_key[_snapshot_key(snapshot)] = snapshot
     return tuple(sorted(snapshots_by_key.values(), key=lambda item: (item.provider, item.board_type, item.board_code)))
@@ -386,7 +774,7 @@ def _candidate_catalog_keys(catalogs: Sequence[ConceptBoardCatalog]) -> set[tupl
     if len(keys) <= EXHAUSTIVE_SNAPSHOT_BOARD_LIMIT:
         return keys
     pairs: list[tuple[float, str, str, ConceptBoardCatalog, ConceptBoardCatalog]] = []
-    candidate_keys: set[tuple[str, str]] = set()
+    candidate_keys: set[tuple[str, str, str]] = set()
     for left_index, left in enumerate(catalogs):
         for right_index in range(left_index + 1, len(catalogs)):
             right = catalogs[right_index]
@@ -408,8 +796,10 @@ def _build_snapshot(source: ConceptProviderSource, catalog: ConceptBoardCatalog,
         members = source.fetch_members(catalog.board_code, trade_date)
     except StrictReadViolation:
         raise
-    except Exception:
-        return None
+    except Exception as exc:
+        raise RuntimeError(
+            f"failed to collect members for {source.provider}/{catalog.board_type}/{catalog.board_code}"
+        ) from exc
     member_codes = frozenset(
         code for item in members if item.board_code in {catalog.board_code, f"{catalog.board_type}:{catalog.board_code}"}
         and (code := _member_code(item))
@@ -430,104 +820,6 @@ def _build_snapshot(source: ConceptProviderSource, catalog: ConceptBoardCatalog,
     )
 
 
-def _build_manual_groups(
-    snapshots: Sequence[ConceptBoardSnapshot],
-    manual_decisions: Sequence[ManualConceptAliasDecision],
-) -> list[ConceptAliasGroupItem]:
-    snapshots_by_key = {_snapshot_key(item): item for item in snapshots}
-    groups_by_id: dict[str, list[ConceptBoardSnapshot]] = {}
-    names_by_id: dict[str, str] = {}
-    for decision in manual_decisions:
-        if decision.decision != "confirmed":
-            continue
-        snapshot = snapshots_by_key.get((decision.provider, decision.board_type, decision.board_code))
-        if snapshot is None:
-            continue
-        groups_by_id.setdefault(decision.concept_id, []).append(snapshot)
-        names_by_id[decision.concept_id] = decision.canonical_name
-    groups: list[ConceptAliasGroupItem] = []
-    for concept_id, members in groups_by_id.items():
-        groups.append(_to_group(concept_id, names_by_id.get(concept_id, ""), members))
-    return groups
-
-
-def _build_auto_groups(
-    snapshots: Sequence[ConceptBoardSnapshot],
-    existing_groups: Sequence[ConceptAliasGroupItem],
-) -> tuple[list[ConceptAliasGroupItem], list[ConceptAliasCandidate]]:
-    assigned = {(member.provider, member.board_type, member.board_code) for group in existing_groups for member in group.members}
-    candidates: list[ConceptAliasCandidate] = []
-    union = _UnionFind(tuple(index for index, item in enumerate(snapshots) if _snapshot_key(item) not in assigned))
-    for left_index, left in enumerate(snapshots):
-        if _snapshot_key(left) in assigned:
-            continue
-        for right_index in range(left_index + 1, len(snapshots)):
-            right = snapshots[right_index]
-            if _snapshot_key(right) in assigned:
-                continue
-            if _snapshot_key(left) == _snapshot_key(right):
-                continue
-            direct_alias = _is_direct_provider_alias_pair(left, right)
-            confidence = _match_confidence(left, right)
-            if direct_alias:
-                confidence = 1.0
-            if confidence < HIGH_CONFIDENCE_THRESHOLD and _name_similarity(left.board_name, right.board_name) == 1.0:
-                confidence = HIGH_CONFIDENCE_THRESHOLD
-            manual_confirmed = _is_manual_confirmed_alias_pair(left, right)
-            status = "confirmed" if confidence >= HIGH_CONFIDENCE_THRESHOLD or manual_confirmed or direct_alias else "review" if confidence >= REVIEW_CONFIDENCE_THRESHOLD else "ignored"
-            if status != "ignored":
-                candidates.append(
-                    ConceptAliasCandidate(
-                        left_provider=left.provider,
-                        left_board_type=left.board_type,
-                        left_board_code=left.board_code,
-                        right_provider=right.provider,
-                        right_board_type=right.board_type,
-                        right_board_code=right.board_code,
-                        confidence=confidence,
-                        status=status,
-                    )
-                )
-            if status == "confirmed":
-                union.union(left_index, right_index)
-    groups: list[ConceptAliasGroupItem] = []
-    for members in union.groups().values():
-        group_snapshots = [snapshots[index] for index in members]
-        groups.append(_to_group("", "", group_snapshots))
-    return groups, candidates
-
-
-def _is_manual_confirmed_alias_pair(left: ConceptBoardSnapshot, right: ConceptBoardSnapshot) -> bool:
-    pair = tuple(sorted((_snapshot_key(left), _snapshot_key(right))))
-    return pair in MANUAL_CONFIRMED_ALIAS_PAIRS
-
-
-def _is_direct_provider_alias_pair(left: ConceptBoardSnapshot, right: ConceptBoardSnapshot) -> bool:
-    if left.provider == right.provider:
-        return False
-    if left.board_type != right.board_type:
-        return False
-    return len(_snapshot_identity_keys(left) & _snapshot_identity_keys(right)) > 0
-
-
-def _snapshot_identity_keys(snapshot: ConceptBoardSnapshot) -> frozenset[str]:
-    return frozenset(value for value in (snapshot.board_code, snapshot.url_id) if value != "")
-
-
-def _match_confidence(left: ConceptBoardSnapshot, right: ConceptBoardSnapshot) -> float:
-    member_score = _jaccard(left.member_stock_codes, right.member_stock_codes)
-    name_score = _name_similarity(left.board_name, right.board_name)
-    if member_score == 1.0:
-        return 1.0
-    return round(member_score * 0.8 + name_score * 0.2, 6)
-
-
-def _jaccard(left: frozenset[str], right: frozenset[str]) -> float:
-    if left == frozenset() or right == frozenset():
-        return 0.0
-    return len(left & right) / len(left | right)
-
-
 def _name_similarity(left: str, right: str) -> float:
     left_name = _normalize_board_name(left)
     right_name = _normalize_board_name(right)
@@ -544,8 +836,7 @@ def _normalize_board_name(value: str) -> str:
     upper_value = value.upper()
     normalized = re.sub(r"[\s·・（）()\[\]【】\-_/]+", "", upper_value)
     for suffix in ("概念", "板块", "行业"):
-        if normalized.endswith(suffix):
-            normalized = normalized[: -len(suffix)]
+        normalized = normalized.removesuffix(suffix)
     return normalized
 
 
@@ -554,108 +845,8 @@ def _member_code(item: BoardMemberItem) -> str:
     return scoped_stock_code(item.code, market) if stock_in_scope(item.code, market) else ""
 
 
-def _canonical_name(snapshots: Sequence[ConceptBoardSnapshot]) -> str:
-    names = [item.board_name for item in snapshots if item.board_name != ""]
-    if names == []:
-        return ""
-    return sorted(names, key=lambda item: (len(_normalize_board_name(item)), item))[0]
-
-
-def _to_group(concept_id: str, canonical_name: str, snapshots: Sequence[ConceptBoardSnapshot]) -> ConceptAliasGroupItem:
-    actual_name = canonical_name if canonical_name != "" else _canonical_name(snapshots)
-    members = [
-        ConceptAliasGroupMemberItem(provider=item.provider, provider_concept_type=item.board_type, provider_concept_code=item.board_code, provider_concept_name=item.board_name, start_date=item.start_date, end_date=item.end_date)
-        for item in sorted(snapshots, key=lambda value: (value.provider, value.board_type, value.board_code))
-    ]
-    group_start = _group_start_date(members)
-    if group_start == "":
-        group_start = _concept_name_start_date(actual_name)
-        if group_start == "":
-            for member in members:
-                member_name_start = _concept_name_start_date(member.provider_concept_name)
-                if member_name_start != "":
-                    group_start = member_name_start
-                    break
-    if group_start == "":
-        group_start = DEFAULT_CONCEPT_START_DATE
-    members = [member.model_copy(update={"start_date": group_start}) if member.start_date == "" else member for member in members]
-    return ConceptAliasGroupItem(concept_id=concept_id, canonical_name=actual_name, start_date=group_start, end_date=_group_end_date(members), members=members)
-
-
 def _snapshot_key(item: ConceptBoardCatalog | ConceptBoardSnapshot) -> tuple[str, str, str]:
     return item.provider, item.board_type, item.board_code
-
-
-def _assign_concept_ids(groups: Sequence[ConceptAliasGroupItem], registry: ConceptIdRegistry) -> tuple[ConceptAliasGroupItem, ...]:
-    existing_signature_to_id = dict(registry.signature_to_id)
-    existing_signature_keys = {signature: _signature_member_keys(signature) for signature in existing_signature_to_id}
-    sorted_groups = sorted(
-        groups,
-        key=lambda item: (
-            item.start_date if item.start_date != "" else "99999999",
-            _canonical_group_sort_name(item),
-            _group_signature(item)
-        )
-    )
-    assigned_groups: list[ConceptAliasGroupItem] = []
-    used_concept_ids: set[str] = set()
-    reserved_concept_ids = set(existing_signature_to_id.values())
-    next_id = registry.next_id
-    for group in sorted_groups:
-        signature = _group_signature(group)
-        concept_id = _registry_concept_id_for_group(signature, existing_signature_to_id, existing_signature_keys, used_concept_ids)
-        if concept_id == "":
-            concept_id = _next_available_concept_id(next_id, used_concept_ids | reserved_concept_ids)
-            next_id = _concept_id_number(concept_id) + 1
-        used_concept_ids.add(concept_id)
-        registry.signature_to_id[signature] = concept_id
-        assigned_groups.append(group.model_copy(update={"concept_id": concept_id}))
-    registry.next_id = _next_registry_id(next_id, registry.signature_to_id)
-    return tuple(assigned_groups)
-
-
-def _registry_concept_id_for_group(
-    signature: str,
-    existing_signature_to_id: dict[str, str],
-    existing_signature_keys: dict[str, frozenset[str]],
-    used_concept_ids: set[str],
-) -> str:
-    exact_id = existing_signature_to_id.get(signature, "")
-    if exact_id != "" and exact_id not in used_concept_ids:
-        return exact_id
-    group_keys = _signature_member_keys(signature)
-    candidates: list[tuple[int, int, str]] = []
-    for existing_signature, concept_id in existing_signature_to_id.items():
-        if concept_id in used_concept_ids:
-            continue
-        existing_keys = existing_signature_keys[existing_signature]
-        if existing_keys != frozenset() and existing_keys.issubset(group_keys):
-            candidates.append((0, -len(existing_keys), concept_id))
-        elif group_keys != frozenset() and group_keys.issubset(existing_keys):
-            candidates.append((1, -len(group_keys), concept_id))
-    if candidates == []:
-        return ""
-    return sorted(candidates, key=lambda item: (item[0], item[1], _concept_id_number(item[2])))[0][2]
-
-
-def _next_available_concept_id(next_id: int, used_concept_ids: set[str]) -> str:
-    candidate = max(next_id, 1)
-    while f"C{candidate}" in used_concept_ids:
-        candidate += 1
-    return f"C{candidate}"
-
-
-def _canonical_group_sort_name(group: ConceptAliasGroupItem) -> str:
-    return _normalize_board_name(group.canonical_name)
-
-
-def _group_signature(group: ConceptAliasGroupItem) -> str:
-    keys = sorted(f"{member.provider}|{member.board_type}|{member.board_code}" for member in group.members)
-    return "\n".join(keys)
-
-
-def _signature_member_keys(signature: str) -> frozenset[str]:
-    return frozenset(item for item in signature.splitlines() if item != "")
 
 
 def _concept_id_number(concept_id: str) -> int:
@@ -685,7 +876,7 @@ def _sort_alias_members(members: Sequence[ConceptAliasGroupMemberItem], source_o
 
 def _read_concept_id_registry() -> ConceptIdRegistry:
     if not _ensure_alias_schema():
-        return ConceptIdRegistry(next_id=1, signature_to_id={})
+        raise RuntimeError("alias schema unavailable")
     signature_frame = query_dataframe(
         """
         select signature, concept_id
@@ -728,48 +919,12 @@ def _next_registry_id(value: object, signature_to_id: dict[str, str]) -> int:
     return minimum_next
 
 
-def _group_start_date(members: Sequence[ConceptAliasGroupMemberItem]) -> str:
-    values = [member.start_date for member in members if member.start_date != ""]
-    if values == []:
-        return ""
-    real_values = [value for value in values if value != DEFAULT_CONCEPT_START_DATE]
-    if real_values != []:
-        return max(real_values)
-    return min(values)
-
-
 def _concept_start_date(value: str) -> str:
     return _normalize_date_text(value)
 
 
 def _is_financial_report_concept_name(board_name: str) -> bool:
     return FINANCIAL_REPORT_CONCEPT_NAME_PATTERN.search(board_name.strip()) is not None
-
-
-def _concept_name_start_date(board_name: str) -> str:
-    match = re.search(r"(20[0-9]{2}).*?(年报|四季报|一季报|中报|二季报|三季报)", board_name)
-    if match is None:
-        return ""
-    year = int(match.group(1))
-    period = match.group(2)
-    if period in {"年报", "四季报"}:
-        return f"{year + 1}0101"
-    if period == "一季报":
-        return f"{year}0401"
-    if period in {"中报", "二季报"}:
-        return f"{year}0701"
-    if period == "三季报":
-        return f"{year}1001"
-    return ""
-
-
-def _group_end_date(members: Sequence[ConceptAliasGroupMemberItem]) -> str:
-    if any(member.end_date == "" for member in members):
-        return ""
-    values = [member.end_date for member in members]
-    if values == []:
-        return ""
-    return max(values)
 
 
 def _read_alias_groups(trade_date: str) -> list[ConceptAliasGroupItem]:
@@ -841,14 +996,12 @@ def _member_active_on(member: ConceptAliasGroupMemberItem, trade_date: str) -> b
     end_date = _normalize_date_text(member.end_date)
     if start_date != "" and trade_date < start_date:
         return False
-    if end_date != "" and trade_date > end_date:
-        return False
-    return True
+    return not (end_date != "" and trade_date > end_date)
 
 
-def _write_alias_asset(asset: ConceptAliasAsset, registry: ConceptIdRegistry) -> None:
+def _write_alias_asset(asset: ConceptAliasAsset, registry: ConceptIdRegistry, previous: ConceptIdRegistry) -> None:
     if not _ensure_alias_schema():
-        return
+        raise RuntimeError("alias schema unavailable")
     group_rows = [(item.concept_id, item.canonical_name, item.start_date, item.end_date) for item in asset.groups]
     member_rows = [
         (group.concept_id, member.provider, member.provider_concept_type, member.provider_concept_code, member.provider_concept_name, member.start_date, member.end_date)
@@ -869,8 +1022,7 @@ def _write_alias_asset(asset: ConceptAliasAsset, registry: ConceptIdRegistry) ->
         for item in asset.candidates
     ]
     signature_rows = [(signature, concept_id) for signature, concept_id in sorted(registry.signature_to_id.items(), key=lambda item: _concept_id_number(item[1]))]
-    _write_alias_tables(group_rows, member_rows, candidate_rows, registry.next_id, signature_rows)
-    _sync_concept_reference_tables(group_rows)
+    _write_alias_tables(group_rows, member_rows, candidate_rows, registry.next_id, signature_rows, previous)
 
 
 def _ensure_alias_schema() -> bool:
@@ -890,6 +1042,7 @@ def _write_alias_tables(
     candidate_rows: list[tuple[str, str, str, str, str, str, float, str]],
     next_id: int,
     signature_rows: list[tuple[str, str]],
+    previous: ConceptIdRegistry,
 ) -> None:
     connection = psycopg.connect(
         host=DB_HOST,
@@ -902,6 +1055,24 @@ def _write_alias_tables(
     )
     try:
         with connection.cursor() as cursor:
+            cursor.execute("lock table derived.concept_alias_members, derived.concept_alias_registry, "
+                           "derived.concept_alias_registry_signatures in share row exclusive mode")
+            cursor.execute("select signature, concept_id from derived.concept_alias_registry_signatures")
+            existing = {row["signature"]: row["concept_id"] for row in cursor.fetchall()}
+            cursor.execute("select registry_value from derived.concept_alias_registry where registry_key = 'next_id'")
+            state = cursor.fetchone()
+            if existing != previous.signature_to_id or _next_registry_id(
+                int(state["registry_value"]) if state else 1, existing
+            ) != previous.next_id:
+                raise RuntimeError("concept registry changed during refresh")
+            cursor.execute("select provider, provider_concept_type, provider_concept_code "
+                           "from derived.concept_alias_members")
+            incoming = {row[1:4] for row in member_rows}
+            if any(
+                (row["provider"], row["provider_concept_type"], row["provider_concept_code"]) not in incoming
+                for row in cursor.fetchall()
+            ):
+                raise RuntimeError("incomplete refresh would remove existing aliases")
             cursor.execute("delete from derived.concept_alias_members")
             cursor.execute("delete from derived.concept_alias_groups")
             cursor.execute("delete from derived.concept_alias_candidates")
@@ -946,6 +1117,7 @@ def _write_alias_tables(
                 """,
                 signature_rows,
             )
+            _sync_concept_reference_tables(cursor, group_rows)
         connection.commit()
     except Exception:
         connection.rollback()
@@ -954,37 +1126,19 @@ def _write_alias_tables(
         connection.close()
 
 
-
-def _sync_concept_reference_tables(group_rows: list[tuple[str, str, str, str]]) -> None:
+def _sync_concept_reference_tables(cursor, group_rows: list[tuple[str, str, str, str]]) -> None:
     if group_rows == []:
         return
-    connection = psycopg.connect(
-        host=DB_HOST,
-        port=DB_PORT,
-        dbname=DB_NAME,
-        user=DB_USER,
-        password=DB_PASSWORD,
-        connect_timeout=DB_CONNECT_TIMEOUT,
-        row_factory=dict_row,
-    )
-    try:
-        with connection.cursor() as cursor:
-            _ensure_ref_concept_table(cursor)
-            _load_current_concept_groups(cursor, group_rows)
-            _build_stale_concept_id_map(cursor)
-            if _relation_exists(cursor, "fact", "concept_daily_1d"):
-                _migrate_concept_fact_rows(cursor)
-                _delete_stale_concept_fact_rows(cursor)
-            if _relation_exists(cursor, "ref", "concept_stock_membership"):
-                _migrate_concept_membership_rows(cursor)
-                _delete_stale_concept_membership_rows(cursor)
-            _sync_ref_concept_rows(cursor)
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
+    _ensure_ref_concept_table(cursor)
+    _load_current_concept_groups(cursor, group_rows)
+    _build_stale_concept_id_map(cursor)
+    if _relation_exists(cursor, "fact", "concept_daily_1d"):
+        _migrate_concept_fact_rows(cursor)
+        _delete_stale_concept_fact_rows(cursor)
+    if _relation_exists(cursor, "ref", "concept_stock_membership"):
+        _migrate_concept_membership_rows(cursor)
+        _delete_stale_concept_membership_rows(cursor)
+    _sync_ref_concept_rows(cursor)
 
 
 def _ensure_ref_concept_table(cursor) -> None:
@@ -1232,7 +1386,7 @@ def _alias_source(settings, manifest, board_type, trade_date, orders, catalogs, 
                 completed = True
             except StrictReadViolation:
                 raise
-            except Exception:
+            except Exception:  # noqa: BLE001 - try the next configured provider instance
                 failed = True
                 continue
             if rows:
@@ -1263,7 +1417,7 @@ def _actual_trade_date(trade_date: str) -> str:
     text = _normalize_date_text(trade_date)
     if text != "":
         return text
-    return datetime.now().strftime("%Y%m%d")
+    return datetime.now(UTC).astimezone().strftime("%Y%m%d")
 
 
 def _normalize_date_text(value: str) -> str:
@@ -1273,29 +1427,3 @@ def _normalize_date_text(value: str) -> str:
     if re.fullmatch(r"[0-9]{8}", text):
         return text
     return ""
-
-
-class _UnionFind:
-    def __init__(self, values: Sequence[int]) -> None:
-        self._parent = {value: value for value in values}
-
-    def find(self, value: int) -> int:
-        parent = self._parent[value]
-        if parent != value:
-            parent = self.find(parent)
-            self._parent[value] = parent
-        return parent
-
-    def union(self, left: int, right: int) -> None:
-        if left not in self._parent or right not in self._parent:
-            return
-        left_root = self.find(left)
-        right_root = self.find(right)
-        if left_root != right_root:
-            self._parent[right_root] = left_root
-
-    def groups(self) -> dict[int, list[int]]:
-        groups: dict[int, list[int]] = {}
-        for value in self._parent:
-            groups.setdefault(self.find(value), []).append(value)
-        return groups
