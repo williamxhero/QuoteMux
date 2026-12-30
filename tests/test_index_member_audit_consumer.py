@@ -94,7 +94,7 @@ def _wire(monkeypatch, capture: dict[str, object], steps_present: bool = True, a
     monkeypatch.setattr(consumer, "SourceInstanceExecutor", Executor)
     def run(_capability, _base, _keys, request_builder, steps, _order):
         requests = request_builder([])
-        return [steps[0].fetcher(*requests[0])], None
+        return steps[0].fetcher(*requests[0]), None
     monkeypatch.setattr(consumer, "run_fallback_chain_with_report", run)
     active_instance = replace(instance, instance_id=active_instance_id)
     monkeypatch.setattr(consumer, "get_config_runtime", lambda: SimpleNamespace(get_active_snapshot=lambda: SimpleNamespace(list_enabled_source_instances=lambda: (active_instance,))))

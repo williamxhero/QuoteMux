@@ -34,6 +34,7 @@ _RECORD = TypeAdapter(MigrationRecord[IndexMemberAuditData])
 
 class _CaptureEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+    request_key: str
     payload: dict[str, object]
 
 
@@ -181,7 +182,7 @@ def capture_members(request: IndexMembersRequest, settings: QuoteMuxSettings, st
                     payload = registry.get_handler(instance.package_id, handler)(index_code, trade_date)
                     if not isinstance(payload, dict) or payload.get("provider") != instance.package_id or payload.get("provider_instance_id") != instance.instance_id:
                         raise ValueError("audit capture provider binding does not match dispatched instance")
-                    return _CaptureEnvelope(payload=payload)
+                    return [_CaptureEnvelope(request_key=f"{index_code}|{trade_date}", payload=payload)]
                 return fetch
             handlers[handler] = build
     steps = SourceInstanceExecutor(settings).build_steps("indexes.members.audit_capture", handlers, declared)
@@ -195,7 +196,7 @@ def capture_members(request: IndexMembersRequest, settings: QuoteMuxSettings, st
     if not steps:
         raise RuntimeError("indexes.members has no enabled declared historical audit handler")
     fetched, _ = run_fallback_chain_with_report(
-        "indexes.members.audit_capture", (), ("payload",), lambda current: [(request.index_code, request.trade_date)] if not current else [],
+        "indexes.members.audit_capture", (), ("request_key",), lambda current: [(request.index_code, request.trade_date)] if not current else [],
         steps, tuple(step.step_id for step in steps),
     )
     if len(fetched) != 1:
