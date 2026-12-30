@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from quotemux import catalog_authority_replay
 from quotemux.catalog_authority_replay import (
     CatalogAuthorityCaptureEnvelope,
     replay_catalog_authority_capture,
@@ -231,6 +232,17 @@ def test_consumer_rejects_tampered_and_oversized_raw_evidence(tmp_path: Path) ->
         stream.truncate(16 * 1024 * 1024 + 1)
     with pytest.raises(ValueError, match="per-page byte limit"):
         replay_catalog_authority_capture(envelope, config_runtime=runtime, registry=registry)
+
+
+def test_consumer_rejects_cumulative_raw_evidence_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    envelope, runtime, registry = _fixture(tmp_path)
+    raw_size = (tmp_path / "raw" / "0001.raw").stat().st_size
+    monkeypatch.setattr(catalog_authority_replay, "_MAX_TOTAL_RAW_BYTES", raw_size * 5)
+
+    with pytest.raises(ValueError, match="cumulative byte limit"):
+        replay_catalog_authority_capture(envelope, config_runtime=runtime, registry=registry)
+
+    assert registry.calls == []
 
 
 def test_consumer_rejects_package_version_or_capture_handler_mismatch(tmp_path: Path) -> None:
