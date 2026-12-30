@@ -68,6 +68,8 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     # never scheduled or persisted through the ordinary update loop.
     _policy("stocks.catalog.authority.capture", False, "daily", 30),
     _policy("stocks.catalog.authority.replay", False, "daily", 30),
+    # Historical membership evidence is an explicit request, never a scheduled refresh.
+    _policy("indexes.members.audit_capture", False, "daily", 30),
     _policy("stocks.catalog.archive", True, "monthly", 365),
     _policy("stocks.corporate_actions.dividends", False, "daily", CACHE_NEVER_EXPIRE_TTL_DAYS),
     _policy("stocks.corporate_actions.repurchases", False, "daily", 365),

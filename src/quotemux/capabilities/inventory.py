@@ -235,6 +235,7 @@ INTERNAL_CAPABILITY_IDS = (
     "stocks.suspension_status.source_native",
     "stocks.catalog.authority.capture",
     "stocks.catalog.authority.replay",
+    "indexes.members.audit_capture",
 )
 
 _API_PATHS_BY_CAPABILITY: dict[str, list[str]] = {}
@@ -256,6 +257,8 @@ def _default_merge_strategy(result_shape: str) -> str:
 
 
 def _infer_result_shape(capability_id: str) -> str:
+    if capability_id == "indexes.members.audit_capture":
+        return RESULT_SHAPE_RAW_PASSTHROUGH
     if capability_id in {"stocks.quotes.current.1m", "stocks.quotes.current.30m", "stocks.quotes.current.price"}:
         return RESULT_SHAPE_KEYED_RECORDS
     if capability_id in {"stocks.indicators.dividend_source_native", "stocks.indicators.volume_ratio_source_native"}:
@@ -377,6 +380,8 @@ def _infer_key_fields(capability_id: str) -> tuple[str, ...]:
         return ("index_code", "trade_time", "freq")
     if capability_id == "indexes.members":
         return ("index_code", "code")
+    if capability_id == "indexes.members.audit_capture":
+        return ("index_code", "trade_date", "code")
     if capability_id.startswith("indexes."):
         return ("index_code",)
     if capability_id.startswith("markets.calendar."):
