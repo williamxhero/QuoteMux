@@ -108,6 +108,11 @@ def _write_fact_ref_items(capability_id: str, writer: Callable[[list[T]], bool],
 
 
 def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], ContractReport]:
+    request_source_binding = (
+        spec.source_binding()
+        if spec.source_binding is not None and not is_strict_public_read()
+        else None
+    )
     store_items: list[T] = []
     store_status = "skip"
     uses_fact_ref = spec.fact_ref_writer is not None
@@ -121,7 +126,7 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
         receipts = getattr(store_read, "provenance", {}).get("source_bindings")
         if spec.source_binding is not None and (
             not store_read.hit or (
-                not is_strict_public_read() and receipts is not None and set(receipts) != {spec.source_binding()}
+                not is_strict_public_read() and set(receipts or ()) != {request_source_binding}
             )
         ):
             # A partial result cannot establish the source of a fresh full write.
@@ -158,15 +163,22 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
         spec.capability_id, fallback_report, spec.base_source_name, _has_items(spec.base_items),
         report_adopted_instances=spec.report_adopted_instances,
     )
-    if spec.source_binding is not None:
-        report = replace(report, source_binding=spec.source_binding())
+    binding_changed_during_query = (
+        spec.source_binding is not None
+        and not is_strict_public_read()
+        and spec.source_binding() != request_source_binding
+    )
+    if request_source_binding is not None:
+        report = replace(report, source_binding=request_source_binding)
     if spec.fact_ref_writer is not None:
         provider_items = _changed_items(base_items, sorted_items, spec.key_fields)
         fact_ref_written = _write_fact_ref_items(spec.capability_id, spec.fact_ref_writer, provider_items)
         report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale", write=fact_ref_written)
-    elif cache_enabled and (sorted_items != [] or spec.write_empty_coverage):
+    elif cache_enabled and not binding_changed_during_query and (sorted_items != [] or spec.write_empty_coverage):
         store_write = store_result(spec.capability_id, spec.store_identity, _store_payload(spec, sorted_items), report, report.quarantine_count)
         report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale", write=store_write.status == "write")
+    elif cache_enabled and binding_changed_during_query:
+        report = report.with_store_stats(miss=True)
     else:
         report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale")
     return sorted_items, report
