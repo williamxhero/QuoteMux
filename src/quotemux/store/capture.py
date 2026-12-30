@@ -1919,7 +1919,7 @@ def _month_first_days(months: Sequence[str]) -> tuple[str, ...]:
 
 
 def _missing_months(capability_id: str, months: Sequence[str]) -> tuple[str, ...]:
-    expected_days = _month_first_days(months)
+    expected_days = _month_first_days(tuple(sorted(set(months))))
     if expected_days == ():
         return ()
     missing_ranges = _date_missing_ranges(capability_id, {"start_date": expected_days[0], "end_date": expected_days[-1]}, expected_days)
@@ -3983,8 +3983,40 @@ class QuoteMuxCaptureJob:
             fact_write_count = self._write_fact_ref_items(request.capability_id, normalized_items)
             return normalized_items, _CaptureRuntimeReport("concepts.quotes.daily", fact_write_count)
         if request.capability_id == "boards.quotes.daily":
-            handler = get_default_source_package_registry().get_handler("derived_core", "get_industry_board_quotes")
-            items = self._normalize_runtime_items(handler(**request.request_identity))
+            from quotemux.runtime_core.executor import SourceInstanceExecutor, run_fallback_chain_with_report
+
+            registry = get_default_source_package_registry()
+            manifests = tuple(
+                manifest for manifest in registry.list_packages()
+                if manifest.supports_capability(request.capability_id)
+            )
+            package_order = tuple(manifest.package_id for manifest in manifests)
+            handler_names = {
+                manifest.get_handler_name_for_capability(request.capability_id)
+                for manifest in manifests
+            }
+            handlers = {
+                handler_name: (
+                    lambda instance, name=handler_name: (
+                        lambda *_args: registry.get_handler(instance.package_id, name)(**request.request_identity)
+                    )
+                )
+                for handler_name in handler_names
+            }
+            steps = SourceInstanceExecutor(self._runtime.settings).build_steps(
+                request.capability_id, handlers, package_order
+            )
+            if not steps:
+                raise RuntimeError("no enabled configured source handler for boards.quotes.daily")
+            items, _dispatch_report = run_fallback_chain_with_report(
+                request.capability_id,
+                (),
+                ("board_code", "trade_time", "freq"),
+                lambda _base: [()],
+                steps,
+                package_order,
+            )
+            items = self._normalize_runtime_items(items)
             expected_count = _industry_count()
             if expected_count > 0 and len(items) < int(expected_count * 0.9):
                 raise RuntimeError(f"行业板块日线快照覆盖不完整: expected={expected_count} actual={len(items)}")
