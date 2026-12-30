@@ -20,6 +20,7 @@ MERGE_STRATEGY_PRIORITY_FALLBACK = "priority_fallback"
 MERGE_STRATEGY_FRESHEST_WINS = "freshest_wins"
 MERGE_STRATEGY_FIELD_CONSENSUS = "field_consensus"
 MERGE_STRATEGY_APPEND_DEDUPE = "append_dedupe"
+MERGE_STRATEGY_RAW_PASSTHROUGH = "raw_passthrough"
 
 SUPPORT_LEVEL_NATIVE = "native"
 SUPPORT_LEVEL_DERIVED = "derived"
@@ -235,6 +236,7 @@ INTERNAL_CAPABILITY_IDS = (
     "stocks.suspension_status.source_native",
     "stocks.catalog.authority.capture",
     "stocks.catalog.authority.replay",
+    "indexes.members.audit_capture",
 )
 
 _API_PATHS_BY_CAPABILITY: dict[str, list[str]] = {}
@@ -244,6 +246,8 @@ for binding in PUBLIC_API_CAPABILITY_BINDINGS:
 
 
 def _default_merge_strategy(result_shape: str) -> str:
+    if result_shape == RESULT_SHAPE_RAW_PASSTHROUGH:
+        return MERGE_STRATEGY_RAW_PASSTHROUGH
     if result_shape == RESULT_SHAPE_EVENT_STREAM:
         return MERGE_STRATEGY_APPEND_DEDUPE
     if result_shape == RESULT_SHAPE_TIME_SERIES:
@@ -256,6 +260,8 @@ def _default_merge_strategy(result_shape: str) -> str:
 
 
 def _infer_result_shape(capability_id: str) -> str:
+    if capability_id == "indexes.members.audit_capture":
+        return RESULT_SHAPE_RAW_PASSTHROUGH
     if capability_id in {"stocks.quotes.current.1m", "stocks.quotes.current.30m", "stocks.quotes.current.price"}:
         return RESULT_SHAPE_KEYED_RECORDS
     if capability_id in {"stocks.indicators.dividend_source_native", "stocks.indicators.volume_ratio_source_native"}:
@@ -377,6 +383,8 @@ def _infer_key_fields(capability_id: str) -> tuple[str, ...]:
         return ("index_code", "trade_time", "freq")
     if capability_id == "indexes.members":
         return ("index_code", "code")
+    if capability_id == "indexes.members.audit_capture":
+        return ("index_code", "trade_date", "code")
     if capability_id.startswith("indexes."):
         return ("index_code",)
     if capability_id.startswith("markets.calendar."):
