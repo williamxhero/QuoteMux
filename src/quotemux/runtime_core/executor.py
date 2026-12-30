@@ -154,7 +154,8 @@ class SourceInstanceExecutor:
             except KeyError:
                 continue
             fetcher_builder = handlers.get(handler_name)
-            if fetcher_builder is None:
+            if not callable(fetcher_builder):
+                fetcher_builder = None
                 legacy_handler = handlers.get(instance.package_id)
                 if isinstance(legacy_handler, tuple) and len(legacy_handler) == 2 and legacy_handler[0] == handler_name:
                     fetcher_builder = legacy_handler[1]

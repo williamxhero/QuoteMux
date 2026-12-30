@@ -47,6 +47,7 @@ class ContractReport:
     store_stale_count: int = 0
     store_write_count: int = 0
     degraded: bool = False
+    source_binding: str = ""
 
     @property
     def capability_id(self) -> str:
@@ -81,6 +82,7 @@ class ContractReport:
             "contract_name": self.contract_name,
             "profile_id": self.profile_id,
             "profile_version": self.profile_version,
+            **({"source_binding": self.source_binding} if self.source_binding else {}),
             "source_hit_counts": dict(self.source_hit_counts),
             "source_request_counts": dict(self.source_request_counts),
             "package_reports": list(self.package_reports()),
@@ -168,5 +170,6 @@ class ContractReport:
             store_stale_count=self.store_stale_count + int(stale),
             store_write_count=self.store_write_count + int(write),
             degraded=self.degraded,
+            source_binding=self.source_binding,
         )
 
