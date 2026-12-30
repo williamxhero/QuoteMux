@@ -20,6 +20,10 @@ from quotemux.strict_read import reject_in_strict_public_read
 IDENTITY_PROVISIONAL = "provisional"
 IDENTITY_AUTHORITATIVE = "authoritative"
 AUTHORITY_PROVIDER = "tushare"
+AUTHORITY_IDENTITY_SOURCES = {
+    "tushare": "tushare_catalog",
+    "exchange_official": "exchange_official_catalog",
+}
 LEGACY_CATALOG_REFRESH_PAUSED = "旧股票权威目录刷新已暂停"
 REQUIRED_AUTHORITY_SHARDS = ("listed", "pending", "delisted")
 SHANGHAI_TIMEZONE = ZoneInfo("Asia/Shanghai")
@@ -57,14 +61,32 @@ STOCK_REFERENCE_AUTHORITY_SCHEMA_SQL = (
     "alter table ref.stock add column if not exists authority_input_id text",
     "alter table ref.stock add column if not exists authority_verified_at timestamp with time zone",
     """
-    do $$ begin
+    do $$
+    declare
+      constraint_name text;
+    begin
+      for constraint_name in
+        select conname
+        from pg_constraint
+        where conrelid = 'ref.stock'::regclass
+          and contype = 'c'
+          and (
+            conname = 'stock_identity_source_check'
+            or (
+              pg_get_constraintdef(oid) ilike '%identity_source%'
+              and pg_get_constraintdef(oid) ilike '%tushare%'
+            )
+          )
+      loop
+        execute format('alter table ref.stock drop constraint %I', constraint_name);
+      end loop;
       if not exists (
         select 1 from pg_constraint
         where conname = 'stock_identity_source_check'
           and conrelid = 'ref.stock'::regclass
       ) then
         alter table ref.stock add constraint stock_identity_source_check check (
-          identity_source in ('legacy', 'stock_daily_1d', 'catalog_partial', 'tushare_catalog')
+          btrim(identity_source) <> ''
         );
       end if;
     end $$
@@ -85,8 +107,8 @@ STOCK_REFERENCE_AUTHORITY_SCHEMA_SQL = (
           )
           or (
             identity_status = 'authoritative'
-            and identity_source = 'tushare_catalog'
-            and authority_provider = 'tushare'
+            and btrim(identity_source) <> ''
+            and btrim(authority_provider) <> ''
             and authority_input_id ~ '^[0-9a-f]{64}$'
             and authority_verified_at is not null
             and btrim(name) <> ''
@@ -124,7 +146,7 @@ STOCK_REFERENCE_AUTHORITY_SCHEMA_SQL = (
         candidate_count integer not null,
         rejection_reason text not null default '',
         loaded_at timestamp with time zone not null default now(),
-        constraint stock_authority_input_provider_check check (provider = 'tushare'),
+        constraint stock_authority_input_provider_check check (btrim(provider) <> ''),
         constraint stock_authority_input_sha256_check check (
             input_id ~ '^[0-9a-f]{64}$' and content_sha256 ~ '^[0-9a-f]{64}$'
         ),
@@ -134,6 +156,31 @@ STOCK_REFERENCE_AUTHORITY_SCHEMA_SQL = (
         ),
         constraint stock_authority_input_count_check check (candidate_count >= 0)
     )
+    """,
+    """
+    do $$
+    declare
+      constraint_name text;
+    begin
+      for constraint_name in
+        select conname
+        from pg_constraint
+        where conrelid = 'audit.stock_authority_input'::regclass
+          and contype = 'c'
+          and pg_get_constraintdef(oid) ilike '%provider%'
+          and pg_get_constraintdef(oid) ilike '%tushare%'
+      loop
+        execute format('alter table audit.stock_authority_input drop constraint %I', constraint_name);
+      end loop;
+      if not exists (
+        select 1 from pg_constraint
+        where conrelid = 'audit.stock_authority_input'::regclass
+          and conname = 'stock_authority_input_provider_check'
+      ) then
+        alter table audit.stock_authority_input
+        add constraint stock_authority_input_provider_check check (btrim(provider) <> '');
+      end if;
+    end $$
     """,
     """
     create table if not exists audit.stock_authority_input_item (
@@ -172,7 +219,7 @@ STOCK_REFERENCE_AUTHORITY_SCHEMA_SQL = (
         normalized_output_sha256 text not null,
         audit_content_sha256 text not null,
         committed_at timestamp with time zone not null default now(),
-        constraint stock_reference_reconciliation_provider_check check (provider = 'tushare'),
+        constraint stock_reference_reconciliation_provider_check check (btrim(provider) <> ''),
         constraint stock_reference_reconciliation_hash_check check (
             input_sha256 ~ '^[0-9a-f]{64}$'
             and normalized_output_sha256 ~ '^[0-9a-f]{64}$'
@@ -187,6 +234,31 @@ STOCK_REFERENCE_AUTHORITY_SCHEMA_SQL = (
             and conflict_count >= 0 and provisional_count >= 0
         )
     )
+    """,
+    """
+    do $$
+    declare
+      constraint_name text;
+    begin
+      for constraint_name in
+        select conname
+        from pg_constraint
+        where conrelid = 'audit.stock_reference_reconciliation'::regclass
+          and contype = 'c'
+          and pg_get_constraintdef(oid) ilike '%provider%'
+          and pg_get_constraintdef(oid) ilike '%tushare%'
+      loop
+        execute format('alter table audit.stock_reference_reconciliation drop constraint %I', constraint_name);
+      end loop;
+      if not exists (
+        select 1 from pg_constraint
+        where conrelid = 'audit.stock_reference_reconciliation'::regclass
+          and conname = 'stock_reference_reconciliation_provider_check'
+      ) then
+        alter table audit.stock_reference_reconciliation
+        add constraint stock_reference_reconciliation_provider_check check (btrim(provider) <> '');
+      end if;
+    end $$
     """,
     """
     alter table audit.stock_reference_reconciliation
@@ -392,8 +464,8 @@ def _normalize_authority_item(item: object, expected_shard: str) -> NormalizedSt
         code,
     )
     expected_market = stock_market_name(code)
-    if market not in {"SHSE", "SZSE", "BJSE"} or (
-        expected_market in {"SHSE", "SZSE", "BJSE"} and market != expected_market
+    if market not in {"SHSE", "SZSE"} or (
+        expected_market in {"SHSE", "SZSE"} and market != expected_market
     ):
         raise StockAuthorityInputError(
             f"stock authority market mismatch: {code} market={market} expected={expected_market}"
@@ -448,7 +520,7 @@ def load_latest_completed_trading_day(
                 """
                 select distinct trade_date
                 from ref.trade_calendar
-                where exchange in ('SSE', 'SHSE', 'SZSE', 'BSE', 'BJSE')
+                where exchange in ('SSE', 'SHSE', 'SZSE')
                   and is_open
                   and trade_date <= %s
                 order by trade_date desc
@@ -476,7 +548,11 @@ def prepare_stock_authority_input(
     *,
     source_refreshed_at_utc: datetime,
     fresh_through: date,
+    provider: str = AUTHORITY_PROVIDER,
 ) -> StockAuthorityInput:
+    provider = str(provider).strip()
+    if provider not in AUTHORITY_IDENTITY_SOURCES:
+        raise StockAuthorityInputError(f"unsupported stock authority provider: {provider!r}")
     missing_shards = [shard for shard in REQUIRED_AUTHORITY_SHARDS if shard not in shards]
     malformed_shards = [
         shard
@@ -546,7 +622,7 @@ def prepare_stock_authority_input(
     content_sha256 = _canonical_hash([item.to_payload() for item in normalized_items])
     input_id = _canonical_hash(
         {
-            "provider": AUTHORITY_PROVIDER,
+            "provider": provider,
             "content_sha256": content_sha256,
             "fresh_through": fresh_through.isoformat(),
             "source_refreshed_at_utc": source_refreshed_at_utc.astimezone(UTC).isoformat(),
@@ -554,7 +630,7 @@ def prepare_stock_authority_input(
     )
     return StockAuthorityInput(
         input_id=input_id,
-        provider=AUTHORITY_PROVIDER,
+        provider=provider,
         source_refreshed_at_utc=source_refreshed_at_utc.astimezone(UTC),
         fresh_through=fresh_through,
         content_sha256=content_sha256,
@@ -576,7 +652,7 @@ def _validate_stock_authority_input_integrity(authority_input: StockAuthorityInp
         }
     )
     if (
-        authority_input.provider != AUTHORITY_PROVIDER
+        authority_input.provider not in AUTHORITY_IDENTITY_SOURCES
         or content_sha256 != authority_input.content_sha256
         or input_id != authority_input.input_id
     ):
@@ -679,11 +755,15 @@ def record_rejected_stock_authority_input(
     *,
     source_refreshed_at_utc: datetime,
     fresh_through: date | None,
+    provider: str = AUTHORITY_PROVIDER,
     connection_factory: Callable[[], Any] | None = None,
 ) -> str:
+    provider = str(provider).strip()
+    if provider not in AUTHORITY_IDENTITY_SOURCES:
+        raise StockAuthorityInputError(f"unsupported stock authority provider: {provider!r}")
     ensure_stock_reference_authority_schema()
     rejection_payload = {
-        "provider": AUTHORITY_PROVIDER,
+        "provider": provider,
         "request_status": "rejected",
         "reason": error.reason,
         "shard_counts": dict(sorted(error.shard_counts.items())),
@@ -708,11 +788,12 @@ def record_rejected_stock_authority_input(
                     content_sha256, request_status, shard_counts,
                     candidate_count, rejection_reason
                 )
-                values (%s, 'tushare', %s, %s, %s, 'rejected', %s, %s, %s)
+                values (%s, %s, %s, %s, %s, 'rejected', %s, %s, %s)
                 on conflict (input_id) do nothing
                 """,
                 (
                     input_id,
+                    provider,
                     source_refreshed_at_utc.astimezone(UTC),
                     fresh_through,
                     content_sha256,
@@ -736,6 +817,7 @@ def freeze_stock_authority_input(
     *,
     source_refreshed_at_utc: datetime,
     fresh_through: date,
+    provider: str = AUTHORITY_PROVIDER,
     connection_factory: Callable[[], Any] | None = None,
 ) -> StockAuthorityInput:
     try:
@@ -743,12 +825,14 @@ def freeze_stock_authority_input(
             shards,
             source_refreshed_at_utc=source_refreshed_at_utc,
             fresh_through=fresh_through,
+            provider=provider,
         )
     except StockAuthorityInputError as exc:
         record_rejected_stock_authority_input(
             exc,
             source_refreshed_at_utc=source_refreshed_at_utc,
             fresh_through=fresh_through,
+            provider=provider,
             connection_factory=connection_factory,
         )
         raise
@@ -935,8 +1019,8 @@ def reconcile_stock_authority_input(
                     board_type
                 )
                 values (%s, %s, %s, %s, %s, nullif(%s, '')::date,
-                        nullif(%s, '')::date, %s, 'authoritative', 'tushare_catalog',
-                        'tushare', %s, %s, %s)
+                        nullif(%s, '')::date, %s, 'authoritative', %s,
+                        %s, %s, %s, %s)
                 on conflict (market, code) do update set
                     name = excluded.name,
                     industry = excluded.industry,
@@ -962,6 +1046,8 @@ def reconcile_stock_authority_input(
                         item.listed_date,
                         item.delisted_date,
                         item.area,
+                        AUTHORITY_IDENTITY_SOURCES[authority_input.provider],
+                        authority_input.provider,
                         authority_input.input_id,
                         authority_input.source_refreshed_at_utc,
                         item.listing_board,
@@ -1005,12 +1091,13 @@ def reconcile_stock_authority_input(
                     promoted_count, renamed_count, missing_count, conflict_count,
                     transaction_result, normalized_output_sha256, audit_content_sha256
                 )
-                values (%s, %s, 'tushare', %s, %s, %s, %s, %s, %s, %s,
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                         %s, %s, 0, 'committed', %s, %s)
                 """,
                 (
                     actual_run_key,
                     authority_input.input_id,
+                    authority_input.provider,
                     authority_input.content_sha256,
                     authority_input.fresh_through,
                     len(authority_input.items),
