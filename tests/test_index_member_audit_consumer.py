@@ -75,7 +75,7 @@ class _Cache:
         return SimpleNamespace(status="write")
 
 
-def _wire(monkeypatch, capture: dict[str, object], steps_present: bool = True, active_instance_id: str = "fixture-1") -> None:
+def _wire(monkeypatch, capture: dict[str, object], steps_present: bool = True, active_instance_id: str = "fixture-1", active_enabled: bool = True) -> None:
     registry = _Registry()
     registry.capture = capture
     monkeypatch.setattr(consumer, "get_default_source_package_registry", lambda: registry)
@@ -96,7 +96,7 @@ def _wire(monkeypatch, capture: dict[str, object], steps_present: bool = True, a
         requests = request_builder([])
         return steps[0].fetcher(*requests[0]), None
     monkeypatch.setattr(consumer, "run_fallback_chain_with_report", run)
-    active_instance = replace(instance, instance_id=active_instance_id)
+    active_instance = replace(instance, instance_id=active_instance_id, enabled=active_enabled)
     monkeypatch.setattr(consumer, "get_config_runtime", lambda: SimpleNamespace(get_active_snapshot=lambda: SimpleNamespace(list_enabled_source_instances=lambda: (active_instance,))))
 
 
@@ -109,7 +109,7 @@ def test_consumer_accepts_declared_provider_neutral_capture(monkeypatch) -> None
     assert result.receipt["provider"] == "fixture"
 
 
-@pytest.mark.parametrize("tamper", ["date", "index", "receipt", "duplicate_page", "wrong_instance"])
+@pytest.mark.parametrize("tamper", ["date", "index", "receipt", "duplicate_page", "wrong_instance", "incomplete_count", "page_date"])
 def test_consumer_rejects_mismatched_capture_envelope(monkeypatch, tamper: str) -> None:
     capture = _capture()
     if tamper == "date":
@@ -120,6 +120,15 @@ def test_consumer_rejects_mismatched_capture_envelope(monkeypatch, tamper: str) 
         capture["receipt_sha256"] = "0" * 64
     elif tamper == "wrong_instance":
         capture["provider_instance_id"] = "other-instance"
+        unsigned = {key: value for key, value in capture.items() if key != "receipt_sha256"}
+        capture["receipt_sha256"] = canonical_json_sha256(unsigned)
+    elif tamper == "incomplete_count":
+        capture["record_count"] = 0
+        unsigned = {key: value for key, value in capture.items() if key != "receipt_sha256"}
+        capture["receipt_sha256"] = canonical_json_sha256(unsigned)
+    elif tamper == "page_date":
+        page = capture["pages"][0]
+        page["records"][0]["data"]["as_of_date"] = "2026-04-04"
         unsigned = {key: value for key, value in capture.items() if key != "receipt_sha256"}
         capture["receipt_sha256"] = canonical_json_sha256(unsigned)
     else:
@@ -142,6 +151,13 @@ def test_consumer_rejects_no_eligible_declared_handler(monkeypatch) -> None:
 
 def test_consumer_rejects_rebound_or_disabled_active_instance(monkeypatch) -> None:
     _wire(monkeypatch, _capture(), active_instance_id="rebound-instance")
+
+    with pytest.raises(RuntimeError, match="no enabled declared historical audit handler"):
+        consumer.capture_members(IndexMembersRequest(index_code="000001", trade_date="2026-04-03"), QuoteMuxSettings(), _Cache())
+
+
+def test_consumer_rejects_disabled_active_instance(monkeypatch) -> None:
+    _wire(monkeypatch, _capture(), active_enabled=False)
 
     with pytest.raises(RuntimeError, match="no enabled declared historical audit handler"):
         consumer.capture_members(IndexMembersRequest(index_code="000001", trade_date="2026-04-03"), QuoteMuxSettings(), _Cache())
