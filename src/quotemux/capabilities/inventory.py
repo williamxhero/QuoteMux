@@ -202,6 +202,7 @@ INTERNAL_CAPABILITY_IDS = (
     "stocks.quotes.daily_no_trade",
     "stocks.quotes.daily_candidate_partial",
     "stocks.suspension_status.source_native",
+    "stocks.catalog.authority.replay",
 )
 
 _API_PATHS_BY_CAPABILITY: dict[str, list[str]] = {}
@@ -354,6 +355,8 @@ def _infer_key_fields(capability_id: str) -> tuple[str, ...]:
 
 
 def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
+    if capability_id == "stocks.catalog.authority.replay":
+        return ("exchange_official",)
     if capability_id == "stocks.quotes.daily_candidate_partial":
         return ("historical_partial_candidate",)
     if capability_id == "stocks.suspension_status.source_native":
@@ -509,6 +512,8 @@ def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
 
 
 def _infer_source_order(capability_id: str) -> tuple[str, ...]:
+    if capability_id == "stocks.catalog.authority.replay":
+        return ("exchange_official",)
     if capability_id == "stocks.suspension_status.source_native":
         # Explicit development/backtest candidate capability. It must never
         # participate in a formal source order.

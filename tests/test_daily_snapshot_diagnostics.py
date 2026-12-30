@@ -41,15 +41,15 @@ def test_snapshot_coverage_error_reports_bounded_deterministic_key_groups(monkey
         raise AssertionError("incomplete snapshot should fail")
 
     groups = diagnostic["groups"]
-    assert groups["missing"]["codes"] == ["000001", "000002"]
+    assert groups["missing"]["codes"] == ["000001", "000002", "000004"]
     assert groups["invalid"]["codes"] == ["000003"]
     assert groups["duplicate"]["codes"] == ["000004"]
     assert groups["unknown_or_scope_conflict"]["codes"] == ["900001"]
-    assert groups["missing"]["count"] == 2
+    assert groups["missing"]["count"] == 3
     assert len(diagnostic["difference_sha256"]) == 64
 
     second = stocks._daily_snapshot_coverage_diagnostics(
-        "2026-12-23", codes, items, {code for code in codes if code not in {"000001", "000002", "000003"}}
+        "2026-12-23", codes, items, {code for code in codes if code not in {"000001", "000002", "000003", "000004"}}
     )
     assert second["difference_sha256"] == diagnostic["difference_sha256"]
 
@@ -127,6 +127,51 @@ def test_snapshot_coverage_detects_equal_row_count_with_wrong_key(monkeypatch):
     assert diagnostic["groups"]["unknown_or_scope_conflict"]["codes"] == ["900001"]
 
 
+def test_snapshot_coverage_rejects_duplicate_complete_rows(monkeypatch):
+    codes = ["000001", "000002", "000003"]
+    active = pd.DataFrame([{"code": code} for code in codes])
+    monkeypatch.setattr(stocks, "load_stock_active_codes_frame", lambda trade_date: active)
+    items = [_quote(code) for code in codes] + [_quote("000003")]
+
+    try:
+        stocks._assert_daily_snapshot_coverage("2026-12-23", items, 3, 0)
+    except stocks.StockDailySnapshotCoverageError as exc:
+        diagnostic = exc.capture_diagnostics
+    else:
+        raise AssertionError("duplicate snapshot key should fail")
+
+    assert diagnostic["expected_count"] == 3
+    assert diagnostic["actual_count"] == 2
+    assert diagnostic["groups"]["missing"]["codes"] == ["000003"]
+    assert diagnostic["groups"]["duplicate"]["codes"] == ["000003"]
+
+
+def test_snapshot_coverage_rejects_duplicate_complete_rows_even_when_all_codes_are_present(monkeypatch):
+    codes = ["000001", "000002"]
+    active = pd.DataFrame([{"code": code} for code in codes])
+    monkeypatch.setattr(stocks, "load_stock_active_codes_frame", lambda trade_date: active)
+    items = [_quote(code) for code in codes] + [_quote("000001")]
+
+    try:
+        stocks._assert_daily_snapshot_coverage("2026-12-23", items, 2, 0)
+    except stocks.StockDailySnapshotCoverageError as exc:
+        diagnostic = exc.capture_diagnostics
+    else:
+        raise AssertionError("duplicate complete rows must fail coverage")
+
+    assert diagnostic["actual_count"] == 1
+    assert diagnostic["groups"]["duplicate"]["codes"] == ["000001"]
+
+
+def test_snapshot_request_refetches_the_code_with_duplicate_rows(monkeypatch):
+    codes = ["000001", "000002"]
+    active = pd.DataFrame([{"code": code} for code in codes])
+    monkeypatch.setattr(stocks, "load_stock_active_codes_frame", lambda trade_date: active)
+    items = [_quote(code) for code in codes] + [_quote("000001")]
+
+    assert stocks._build_snapshot_requests("2026-12-23", items, 2, 0) == [(["000001"], "2026-12-23")]
+
+
 def test_capture_failed_batch_preserves_snapshot_diagnostics():
     job = capture.QuoteMuxCaptureJob.__new__(capture.QuoteMuxCaptureJob)
     diagnostic = {"schema": "stock-daily-snapshot-key-diagnostics-v1", "groups": {"missing": {"count": 1}}}
@@ -177,3 +222,45 @@ def test_capture_ignores_diagnostics_from_another_capability():
     result = job._execute_requests(policy, (request,))
 
     assert result.failed_batches[0] == {"request_identity": {}, "error": "ordinary failure"}
+
+def test_duplicate_cache_cannot_override_clean_local_fact(monkeypatch):
+    from types import SimpleNamespace
+    from quotemux import query_engine as engine
+
+    day = "2026-12-23"
+    good = _quote("600000")
+    stale = _quote("600000", amount=999)
+    monkeypatch.setattr(stocks, "get_local_stock_daily_snapshot_full", lambda _: [good])
+    monkeypatch.setattr(stocks, "load_stock_active_codes_frame", lambda _: pd.DataFrame([{"code": good.code}]))
+    monkeypatch.setattr(engine, "load_store_result", lambda *_: ([stale, stale], SimpleNamespace(hit=True, status="hit")))
+    monkeypatch.setattr(engine, "store_result", lambda *args: SimpleNamespace(status="write"))
+    monkeypatch.setattr(
+        stocks.QuoteMuxSettings,
+        "get_contract_source_order",
+        lambda self, capability_id, fallback: (),
+    )
+    monkeypatch.setattr(
+        engine,
+        "get_config_runtime",
+        lambda: SimpleNamespace(
+            get_active_snapshot=lambda: SimpleNamespace(profile_id="test", version="1")
+        ),
+    )
+    written = []
+    monkeypatch.setattr(stocks, "get_fact_ref_writer", lambda _: lambda rows: written.extend(rows) or True)
+    result = stocks.QuoteMuxStocks(stocks.QuoteMuxSettings()).get_daily_snapshot(stocks.StockDailySnapshotRequest(trade_date=day))
+    assert result == [good]
+    assert written == []
+
+
+def test_provider_snapshot_discards_only_ambiguous_keys_before_merge(monkeypatch):
+    from types import SimpleNamespace
+    day = "2026-12-23"
+    good = _quote("600000")
+    duplicate = _quote("000001")
+    placeholder = _quote("000002").model_copy(update={"pre_close": 10, "amount": 0, "volume": 0})
+    monkeypatch.setattr(stocks, "_source_package_call", lambda *_: [duplicate, good, duplicate, placeholder])
+    monkeypatch.setattr(stocks.SourceInstanceExecutor, "build_steps", lambda self, contract, handlers, order: handlers)
+    handlers = stocks._build_daily_snapshot_steps(stocks.QuoteMuxSettings())
+    for factory in handlers.values():
+        assert factory(SimpleNamespace(package_id="offline"))(["000001", "600000"], day) == [good]
