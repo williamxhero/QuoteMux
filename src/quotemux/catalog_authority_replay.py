@@ -145,7 +145,7 @@ def _validate_capture_evidence(envelope: CatalogAuthorityCaptureEnvelope) -> tup
             with resolved.open("rb") as stream:
                 while True:
                     remaining_page = _MAX_RAW_PAGE_BYTES - page_bytes
-                    remaining_total = _MAX_TOTAL_RAW_BYTES - total_raw_bytes
+                    remaining_total = _MAX_TOTAL_RAW_BYTES - total_raw_bytes - page_bytes
                     chunk = stream.read(min(1024 * 1024, remaining_page + 1, remaining_total + 1))
                     if not chunk:
                         break
