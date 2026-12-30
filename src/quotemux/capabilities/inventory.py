@@ -20,6 +20,7 @@ MERGE_STRATEGY_PRIORITY_FALLBACK = "priority_fallback"
 MERGE_STRATEGY_FRESHEST_WINS = "freshest_wins"
 MERGE_STRATEGY_FIELD_CONSENSUS = "field_consensus"
 MERGE_STRATEGY_APPEND_DEDUPE = "append_dedupe"
+MERGE_STRATEGY_RAW_PASSTHROUGH = "raw_passthrough"
 
 SUPPORT_LEVEL_NATIVE = "native"
 SUPPORT_LEVEL_DERIVED = "derived"
@@ -245,6 +246,8 @@ for binding in PUBLIC_API_CAPABILITY_BINDINGS:
 
 
 def _default_merge_strategy(result_shape: str) -> str:
+    if result_shape == RESULT_SHAPE_RAW_PASSTHROUGH:
+        return MERGE_STRATEGY_RAW_PASSTHROUGH
     if result_shape == RESULT_SHAPE_EVENT_STREAM:
         return MERGE_STRATEGY_APPEND_DEDUPE
     if result_shape == RESULT_SHAPE_TIME_SERIES:

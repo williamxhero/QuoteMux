@@ -3,6 +3,8 @@ from quotemux.capabilities.inventory import (
     get_capability_template,
 )
 from quotemux.store.default_update_policy import get_capability_update_policy_default
+from quotemux.contracts.policies import list_default_contract_policies
+from quotemux.contracts.registry import get_contract_allowed_merge_strategies
 
 
 CAPABILITY_ID = "indexes.members.audit_capture"
@@ -24,3 +26,12 @@ def test_index_member_audit_capture_update_policy_is_disabled() -> None:
 
     assert policy.capability_id == CAPABILITY_ID
     assert policy.capture_enabled is False
+
+
+def test_index_member_audit_capture_default_merge_strategy_is_allowed() -> None:
+    policy = next(
+        item for item in list_default_contract_policies()
+        if item.contract_name == CAPABILITY_ID
+    )
+
+    assert policy.merge_strategy in get_contract_allowed_merge_strategies(CAPABILITY_ID)
