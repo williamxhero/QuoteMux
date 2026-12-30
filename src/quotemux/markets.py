@@ -1,29 +1,62 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime, timedelta
 
-from platform_models import AuctionItem, BlockTradeItem, ConnectActiveTop10Item, ConnectCapitalFlowItem, ConnectQuotaItem, DragonTigerInstitutionItem, DragonTigerItem, HotMoneyDetailItem, HotMoneyProfileItem, MarketCapitalFlowItem, TradingCalendarItem, TradingSessionItem
+from platform_models import (
+    AuctionItem,
+    BlockTradeItem,
+    ConnectActiveTop10Item,
+    ConnectCapitalFlowItem,
+    ConnectQuotaItem,
+    DragonTigerInstitutionItem,
+    DragonTigerItem,
+    HotMoneyDetailItem,
+    HotMoneyProfileItem,
+    MarketCapitalFlowItem,
+    TradingCalendarItem,
+    TradingSessionItem,
+)
 from quotemux.capabilities.inventory import package_orders
-from quotemux.infra.common import format_date_value, parse_date_text
-from quotemux.runtime_core.executor import ProviderStep, SourceInstanceExecutor, run_fallback_chain_with_report
 from quotemux.common import ensure_limit
 from quotemux.fact_ref_writes import get_fact_ref_writer
-from quotemux.market_capital_flow import (
-    MARKET_CAPITAL_FLOW_CAPABILITY, MARKET_CAPITAL_FLOW_GROSS_TAG, MARKET_CAPITAL_FLOW_NET_TAG,
-    NativeMarketCapitalFlow, market_capital_flow_closed_days, market_capital_flow_identity, market_capital_flow_rows, market_capital_flow_today,
-)
+from quotemux.infra.common import format_date_value, parse_date_text
 from quotemux.local_store import get_local_trading_calendar
+from quotemux.market_capital_flow import (
+    MARKET_CAPITAL_FLOW_CAPABILITY,
+    MARKET_CAPITAL_FLOW_GROSS_TAG,
+    MARKET_CAPITAL_FLOW_NET_TAG,
+    NativeMarketCapitalFlow,
+    market_capital_flow_closed_days,
+    market_capital_flow_identity,
+    market_capital_flow_rows,
+    market_capital_flow_today,
+)
 from quotemux.query_engine import CapabilityQuerySpec, execute_capability_query
 from quotemux.reports import ContractReport
-from quotemux.requests.markets import NextTradingDaysRequest, PreviousTradingDaysRequest, TradingCalendarRequest, YearlyTradingCalendarRequest
-from quotemux.source_packages.registry import get_default_source_package_registry
+from quotemux.requests.markets import (
+    NextTradingDaysRequest,
+    PreviousTradingDaysRequest,
+    TradingCalendarRequest,
+    YearlyTradingCalendarRequest,
+)
+from quotemux.runtime_core.executor import (
+    ProviderStep,
+    SourceInstanceExecutor,
+    run_fallback_chain_with_report,
+)
 from quotemux.settings import QuoteMuxSettings
+from quotemux.source_packages.binding import source_binding_digest
+from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE
 from quotemux.store import load_store_result, store_result
 from quotemux.strict_read import is_strict_public_read, reject_in_strict_public_read
 from quotemux.trading_sessions import (
-    TRADING_SESSIONS_CAPABILITY, TRADING_SESSION_KEYS, trading_session_codes, trading_session_payloads,
+    TRADING_SESSION_KEYS,
+    TRADING_SESSIONS_CAPABILITY,
+    trading_session_codes,
+    trading_session_payloads,
 )
 
 
@@ -118,6 +151,9 @@ def _connect_active_top10_needs_refresh(items: list[ConnectActiveTop10Item]) -> 
 
 
 _CONNECT_FLOW = "markets.connect.capital_flow"
+_SOURCE_LIST_MODEL_TYPE: ContextVar[type[object] | None] = ContextVar(
+    "quotemux_market_source_list_model_type", default=None,
+)
 
 
 def _declared_capability_steps(
@@ -127,6 +163,7 @@ def _declared_capability_steps(
     *,
     append_request: bool = False,
     trailing_args: tuple[object, ...] = (),
+    model_type: type[object] | None = None,
 ) -> tuple[ProviderStep[object], ...]:
     reject_in_strict_public_read(f"capability_missing:{capability_id}")
     registry = get_default_source_package_registry()
@@ -138,15 +175,32 @@ def _declared_capability_steps(
         if manifest.package_id not in declared:
             continue
         handler = manifest.get_handler_name_for_capability(capability_id)
+        if (capability_id == "markets.trading.open_auctions"
+                and manifest.package_id == "derived_core"
+                and handler == "get_market_open_auction_sample"):
+            continue
         if has_handler is not None and not has_handler(manifest.package_id, handler):
             continue
 
         def build_fetcher(instance, name=handler):
             if append_request:
-                return lambda *request: _source_package_call(
-                    instance.package_id, name, *args, *request, *trailing_args,
-                )
-            return lambda: _source_package_call(instance.package_id, name, *args)
+                def fetcher(*request):
+                    return _source_package_call(
+                        instance.package_id, name, *args, *request, *trailing_args,
+                    )
+            else:
+                def fetcher():
+                    return _source_package_call(instance.package_id, name, *args)
+            if model_type is None:
+                return fetcher
+
+            def fetch_checked(*request):
+                rows = fetcher(*request)
+                if not isinstance(rows, list) or any(not isinstance(row, model_type) for row in rows):
+                    raise ValueError("invalid source result model contract")
+                return rows
+
+            return fetch_checked
 
         handlers[manifest.package_id] = (handler, build_fetcher)
     return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, declared)
@@ -183,6 +237,19 @@ class QuoteMuxMarkets:
         fetcher,
         payload_builder=None,
     ) -> list[object]:
+        def fetch_typed() -> list[object]:
+            token = _SOURCE_LIST_MODEL_TYPE.set(model_type)
+            try:
+                try:
+                    items = list(fetcher())
+                except TypeError as exc:
+                    raise ValueError("invalid source result model contract") from exc
+                if any(not isinstance(item, model_type) for item in items):
+                    raise ValueError("invalid source result model contract")
+                return items
+            finally:
+                _SOURCE_LIST_MODEL_TYPE.reset(token)
+
         items, _ = execute_capability_query(
             CapabilityQuerySpec(
                 capability_id=capability_id,
@@ -191,9 +258,10 @@ class QuoteMuxMarkets:
                 key_fields=unique_fields,
                 sort_fields=sort_fields,
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=(ProviderStep(name="provider", fetcher=lambda: list(fetcher())),),
+                provider_steps=(ProviderStep(name="provider", fetcher=fetch_typed),),
                 source_order=("provider",),
                 payload_builder=payload_builder,
+                source_binding=lambda: source_binding_digest(self._settings, capability_id),
             )
         )
         return list(items)
@@ -201,7 +269,9 @@ class QuoteMuxMarkets:
     def _source_list(
         self, capability_id: str, args: tuple[object, ...], key_fields: tuple[str, ...],
     ) -> list[object]:
-        steps = _declared_capability_steps(self._settings, capability_id, args)
+        steps = _declared_capability_steps(
+            self._settings, capability_id, args, model_type=_SOURCE_LIST_MODEL_TYPE.get(),
+        )
         items, _ = run_fallback_chain_with_report(
             capability_id, [], key_fields,
             lambda current_items: [()] if current_items == [] else [],

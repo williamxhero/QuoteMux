@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from functools import cache
@@ -24,12 +25,14 @@ from quotemux.reports import ContractReport
 from quotemux.requests.stocks import StockDailyLocalWindowRequest, StockDailySnapshotRequest, StockQuotesRequest
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.capabilities import get_capability_config_root
+from quotemux.config_runtime.runtime import get_config_runtime
 from quotemux.strict_read import reject_in_strict_public_read
 from quotemux.stock_reference_authority import LEGACY_CATALOG_REFRESH_PAUSED, StockAuthorityInputError
 from quotemux.stock_scope import scoped_stock_code, scoped_stock_item_code, catalog_stock_code
 from quotemux.store import load_store_result, store_result
 from quotemux.store.postgres import get_postgres_cache_store
 from quotemux.settings import QuoteMuxSettings
+from quotemux.source_packages.binding import source_binding_digest
 
 
 MAX_DAILY_INDICATOR_CODES = 200
@@ -155,9 +158,28 @@ def _limit_order_candidates(
     return candidates
 
 
+_SOURCE_HANDLER_ALIAS: ContextVar[tuple[str, str, str] | None] = ContextVar(
+    "quotemux_source_handler_alias", default=None,
+)
+_SOURCE_LIST_MODEL_TYPE: ContextVar[type[object] | None] = ContextVar(
+    "quotemux_source_list_model_type", default=None,
+)
+
+
 def _source_package_call(package_id: str, handler_name: str, *args: object) -> object:
-    handler = get_default_source_package_registry().get_handler(package_id, handler_name)
-    return handler(*args)
+    alias = _SOURCE_HANDLER_ALIAS.get()
+    alias_token = None
+    if alias is not None and alias[0] == package_id and alias[1] == handler_name:
+        handler_name = alias[2]
+        # Resolve this one compatibility hop only. Calls made from inside the
+        # renamed handler must retain their own legacy handler semantics.
+        alias_token = _SOURCE_HANDLER_ALIAS.set(None)
+    try:
+        handler = get_default_source_package_registry().get_handler(package_id, handler_name)
+        return handler(*args)
+    finally:
+        if alias_token is not None:
+            _SOURCE_HANDLER_ALIAS.reset(alias_token)
 
 
 def _strict_stock_code(value: object) -> str:
@@ -995,10 +1017,42 @@ def _stock_quote_steps(settings: QuoteMuxSettings, capability_id: str, make_fetc
     return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, declared)
 
 
+def _alias_handler_builder(builder, package_id: str, legacy_name: str, handler_name: str):
+    def build(instance):
+        fetcher = builder(instance)
+
+        def invoke(*args):
+            token = _SOURCE_HANDLER_ALIAS.set((package_id, legacy_name, handler_name))
+            try:
+                return fetcher(*args)
+            finally:
+                _SOURCE_HANDLER_ALIAS.reset(token)
+
+        return invoke
+
+    return build
+
+
+def _model_checked_builder(builder, model_type: type[object]):
+    def build(instance):
+        fetcher = builder(instance)
+
+        def invoke(*args):
+            rows = fetcher(*args)
+            if not isinstance(rows, list) or any(not isinstance(row, model_type) for row in rows):
+                raise ValueError("invalid source result model contract")
+            return rows
+
+        return invoke
+
+    return build
+
+
 def _manifest_steps(
     settings: QuoteMuxSettings,
     capability_id: str,
     builders: dict[str, object],
+    model_type: type[object] | None = None,
 ) -> tuple[ProviderStep[object], ...]:
     reject_in_strict_public_read(f"capability_missing:{capability_id}")
     registry = get_default_source_package_registry()
@@ -1008,12 +1062,23 @@ def _manifest_steps(
     for manifest in manifests:
         if manifest.package_id not in declared:
             continue
+        capability = next((
+            item for item in manifest.capabilities if item.capability_id == capability_id
+        ), None)
+        if (capability_id in {
+                "stocks.corporate_actions.share_changes", "stocks.profile.company",
+            } and manifest.package_id == "eastmoney_official"
+                and capability is not None and not capability.mergeable):
+            continue
         handler = manifest.get_handler_name_for_capability(capability_id)
         builder = builders.get(handler)
         if builder is None and len(builders) == 1:
-            builder = next(iter(builders.values()))
+            legacy_name, legacy_builder = next(iter(builders.items()))
+            builder = _alias_handler_builder(legacy_builder, manifest.package_id, legacy_name, handler)
         if builder is None or not registry.has_handler(manifest.package_id, handler):
             continue
+        if model_type is not None:
+            builder = _model_checked_builder(builder, model_type)
         handlers[manifest.package_id] = (handler, builder)
     return SourceInstanceExecutor(settings).build_steps(capability_id, handlers, declared)
 
@@ -1112,6 +1177,19 @@ class QuoteMuxStocks:
         fetcher,
         payload_builder=None,
     ) -> tuple[list[object], ContractReport]:
+        def fetch_typed() -> list[object]:
+            token = _SOURCE_LIST_MODEL_TYPE.set(model_type)
+            try:
+                try:
+                    items = list(fetcher())
+                except TypeError as exc:
+                    raise ValueError("invalid source result model contract") from exc
+                if any(not isinstance(item, model_type) for item in items):
+                    raise ValueError("invalid source result model contract")
+                return items
+            finally:
+                _SOURCE_LIST_MODEL_TYPE.reset(token)
+
         items, report = execute_capability_query(
             CapabilityQuerySpec(
                 capability_id=capability_id,
@@ -1120,9 +1198,10 @@ class QuoteMuxStocks:
                 key_fields=unique_fields,
                 sort_fields=sort_fields,
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=(ProviderStep(name="provider", fetcher=lambda: list(fetcher())),),
+                provider_steps=(ProviderStep(name="provider", fetcher=fetch_typed),),
                 source_order=("provider",),
                 payload_builder=payload_builder,
+                source_binding=lambda: source_binding_digest(self._settings, capability_id),
             )
         )
         return list(items), report
@@ -1131,8 +1210,6 @@ class QuoteMuxStocks:
         self, capability_id: str, store_identity: dict[str, object], model_type: type,
         key_fields: tuple[str, ...], sort_fields: tuple[str, ...], arguments: tuple[object, ...],
     ) -> list:
-        from quotemux.config_runtime.runtime import get_config_runtime
-
         order = self._settings.contract_source_orders.get(get_capability_config_root(capability_id))
         requested = store_identity.get("codes", ())
         codes = set(filter(None, requested.split(","))) if isinstance(requested, str) else set(requested)
@@ -1217,16 +1294,60 @@ class QuoteMuxStocks:
         ))
         return list(items)
 
-    def _source_list(self, capability_id: str, handlers: dict[str, object], source_order: tuple[str, ...], key_fields: tuple[str, ...]) -> list[object]:
+    def _source_list(
+        self,
+        capability_id: str,
+        handlers: dict[str, object],
+        source_order: tuple[str, ...],
+        key_fields: tuple[str, ...],
+        model_type: type[object] | None = None,
+    ) -> list[object]:
+        model_type = model_type or _SOURCE_LIST_MODEL_TYPE.get()
         registry = get_default_source_package_registry()
         declared, _ = package_orders(tuple(registry.list_packages())).get(capability_id, ((), ()))
         source_order = declared or source_order
+        resolved_handlers = {}
+        if len(handlers) == 1:
+            legacy_name, legacy_builder = next(iter(handlers.items()))
+            for manifest in registry.list_packages():
+                if manifest.package_id not in source_order:
+                    continue
+                matches = [item for item in manifest.capabilities if item.capability_id == capability_id]
+                if len(matches) != 1:
+                    continue
+                capability = matches[0]
+                handler_name = capability.handler_name
+                if handler_name in handlers:
+                    continue
+                if not registry.has_handler(manifest.package_id, handler_name):
+                    continue
+                if (capability_id in {
+                        "stocks.corporate_actions.share_changes", "stocks.profile.company",
+                    } and manifest.package_id == "eastmoney_official" and not capability.mergeable):
+                    continue
+
+                resolved_handlers[manifest.package_id] = (
+                    handler_name,
+                    _alias_handler_builder(legacy_builder, manifest.package_id, legacy_name, handler_name),
+                )
+        dispatch_handlers = dict(handlers)
+        dispatch_handlers.update(resolved_handlers)
+
+        checked_handlers = {}
+        for name, value in dispatch_handlers.items():
+            if isinstance(value, tuple) and len(value) == 2:
+                handler_name, builder = value
+            else:
+                handler_name, builder = name, value
+            checked_builder = _model_checked_builder(builder, model_type) if model_type is not None else builder
+            checked_handlers[name] = (handler_name, checked_builder) if isinstance(value, tuple) else checked_builder
+        dispatch_handlers = checked_handlers
         items, _ = run_fallback_chain_with_report(
             capability_id,
             [],
             key_fields,
             lambda current_items: [()] if current_items == [] else [],
-            SourceInstanceExecutor(self._settings).build_steps(capability_id, handlers, source_order),
+            SourceInstanceExecutor(self._settings).build_steps(capability_id, dispatch_handlers, source_order),
             self._settings.get_contract_source_order(capability_id, source_order),
         )
         return items
@@ -1272,6 +1393,7 @@ class QuoteMuxStocks:
             handlers,
             ("mootdx",),
             ("code", "trade_date", "sequence"),
+            StockTransactionItem,
         )
 
     def get_quotes_with_report(self, request: StockQuotesRequest) -> tuple[list[StockQuoteItem], ContractReport]:
@@ -1469,7 +1591,7 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date", "view"),
                 sort_fields=("code", "trade_date"),
                 request_builder=lambda items: self._build_missing_money_flow_requests(items, trade_date, start_date, end_date),
-                provider_steps=lambda: _manifest_steps(self._settings, "stocks.indicators.money_flow", handlers),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.indicators.money_flow", handlers, StockMoneyFlowItem),
                 source_order=None,
             )
         )
@@ -1505,7 +1627,7 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date", "view"),
                 sort_fields=("code", "trade_date"),
                 request_builder=build_missing_batch_requests,
-                provider_steps=lambda: _manifest_steps(self._settings, "stocks.indicators.money_flow.batch", handlers),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.indicators.money_flow.batch", handlers, StockMoneyFlowItem),
                 source_order=None,
             )
         )
@@ -1534,6 +1656,7 @@ class QuoteMuxStocks:
                 handlers,
                 ("tushare",),
                 ("code", "trade_date", "view"),
+                StockMoneyFlowItem,
             ),
         )
 
@@ -1559,6 +1682,7 @@ class QuoteMuxStocks:
                 handlers,
                 ("tushare",),
                 ("code", "trade_date"),
+                StockMarginItem,
             ),
         )
 
@@ -1683,7 +1807,7 @@ class QuoteMuxStocks:
                 key_fields=("code",),
                 sort_fields=("code",),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: _manifest_steps(self._settings, "stocks.profile.basic", handlers),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.profile.basic", handlers, StockBasicInfo),
                 source_order=None,
                 base_items=get_local_stock_catalog([code], "", "", "", True),
                 base_source_name="ref.stock",
@@ -1706,7 +1830,7 @@ class QuoteMuxStocks:
                 key_fields=("code",),
                 sort_fields=("code",),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: _manifest_steps(self._settings, "stocks.profile.company", handlers),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.profile.company", handlers, StockProfileItem),
                 source_order=None,
                 payload_builder=_payloads_with_as_of_date,
             )
@@ -1727,7 +1851,7 @@ class QuoteMuxStocks:
                 key_fields=("code", "start_date", "end_date", "name"),
                 sort_fields=("code", "start_date", "end_date", "name"),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: _manifest_steps(self._settings, "stocks.profile.name_history", handlers),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.profile.name_history", handlers, NameHistoryItem),
                 source_order=None,
                 base_items=get_local_stock_name_history(code, start_date, end_date),
                 base_source_name="ref.stock_name_history",
@@ -1781,7 +1905,7 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date", "signal", "first_extreme"),
                 sort_fields=("code", "trade_date", "signal"),
                 request_builder=lambda current_items: _build_hl_signal_requests(current_items, trade_date, start_date, end_date, self._settings),
-                provider_steps=lambda: _manifest_steps(self._settings, "stocks.signals.hl", handlers),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.signals.hl", handlers, HLSignalItem),
                 source_order=None,
                 base_items=get_local_stock_hl_signal(normalized, trade_date, start_date, end_date),
                 base_source_name="fact.stock_daily_1d",
@@ -1797,7 +1921,7 @@ class QuoteMuxStocks:
                     instance.package_id, "get_nine_turn", code, freq, trade_date, start_date, end_date,
                 ),
             }
-            steps = _manifest_steps(self._settings, "stocks.signals.nine_turn", handlers)
+            steps = _manifest_steps(self._settings, "stocks.signals.nine_turn", handlers, NineTurnItem)
             items, _ = run_fallback_chain_with_report(
                 "stocks.signals.nine_turn", [], ("code", "trade_time", "freq"),
                 lambda current: [()] if current == [] else [], steps,
@@ -1834,7 +1958,7 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date"),
                 sort_fields=("code", "trade_date"),
                 request_builder=lambda current_items: [()],
-                provider_steps=lambda: _manifest_steps(self._settings, "stocks.factors.adj", handlers),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.factors.adj", handlers, AdjFactorItem),
                 source_order=None,
                 base_items=local_items,
                 base_source_name="fact.stock_daily_1d",
@@ -1875,7 +1999,7 @@ class QuoteMuxStocks:
             [],
             ("code", "trade_date"),
             lambda current_items: [()] if current_items == [] else [],
-            _manifest_steps(self._settings, "stocks.factors.strategy_window", handlers),
+            _manifest_steps(self._settings, "stocks.factors.strategy_window", handlers, StockStrategyFactorItem),
             None,
         )
         if report.total_error_count() > 0:
@@ -1953,7 +2077,7 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_date"),
                 sort_fields=("code", "trade_date"),
                 request_builder=lambda current_items: [()] if current_items == [] else [],
-                provider_steps=lambda: _manifest_steps(self._settings, capability_id, handlers),
+                provider_steps=lambda: _manifest_steps(self._settings, capability_id, handlers, model_type),
                 source_order=None,
             )
         )
@@ -2428,7 +2552,7 @@ class QuoteMuxStocks:
                 key_fields=("code", "report_period", "rank", "shareholder_name"),
                 sort_fields=("code", "report_period", "rank"),
                 request_builder=lambda current_items: _build_shareholder_top10_requests(current_items, report_period, start_period, end_period),
-                provider_steps=lambda: _manifest_steps(self._settings, "stocks.ownership.shareholders.top10", handlers),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.ownership.shareholders.top10", handlers, ShareholderTop10Item),
                 source_order=None,
             )
         )
@@ -2448,7 +2572,7 @@ class QuoteMuxStocks:
                 key_fields=("code", "report_period", "rank", "shareholder_name"),
                 sort_fields=("code", "report_period", "rank"),
                 request_builder=lambda current_items: _build_shareholder_top10_requests(current_items, report_period, start_period, end_period),
-                provider_steps=lambda: _manifest_steps(self._settings, "stocks.ownership.shareholders.top10_float", handlers),
+                provider_steps=lambda: _manifest_steps(self._settings, "stocks.ownership.shareholders.top10_float", handlers, ShareholderTop10Item),
                 source_order=None,
             )
         )
@@ -2520,7 +2644,8 @@ class QuoteMuxStocks:
             ),
         }
         return self._source_list(
-            "stocks.quotes.auctions", handlers, ("akshare", "tushare"), ("code", "trade_date", "auction_time", "session")
+            "stocks.quotes.auctions", handlers, ("akshare", "tushare"),
+            ("code", "trade_date", "auction_time", "session"), AuctionItem,
         )
 
     def get_auctions(self, code: str, session: str, trade_date: str, start_date: str, end_date: str) -> list[AuctionItem]:
@@ -2535,5 +2660,5 @@ class QuoteMuxStocks:
             AuctionItem,
             ("code", "trade_date", "auction_time", "session"),
             ("trade_date", "code", "auction_time"),
-            lambda: self._source_list("stocks.quotes.auctions", handlers, ("akshare", "tushare"), ("code", "trade_date", "auction_time", "session")),
+            lambda: self._source_list("stocks.quotes.auctions", handlers, ("akshare", "tushare"), ("code", "trade_date", "auction_time", "session"), AuctionItem),
         )

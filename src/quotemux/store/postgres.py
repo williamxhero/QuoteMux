@@ -1692,7 +1692,39 @@ class UnifiedPostgresCacheStore:
                 detail["source_bindings"] = sorted(bindings)
                 payloads = tuple(verified)
             else:
-                payloads = self._read_covered_payloads(policy, capability_id, full_coverages)
+                has_binding_receipt = any(
+                    coverage.source_json.get("report", {}).get("source_binding")
+                    for _, coverage in full_coverages
+                )
+                if has_binding_receipt and not is_strict_public_read():
+                    verified = []
+                    bindings = set()
+                    for scope, coverage in full_coverages:
+                        rows = self.rows.read(
+                            capability_id, coverage.time_start, coverage.time_end,
+                            _policy_ignores_ttl(policy), _scope_identity_prefix(policy, scope),
+                            source_sha256=_sample_digest(coverage.source_json),
+                        )
+                        matched = [row for row in rows if _payload_matches_scope(row, scope)]
+                        if not matched or len(matched) != coverage.row_count:
+                            return CacheReadResult(
+                                CACHE_MISS, (), scope.scope_identity, scope.time_start, scope.time_end,
+                                {"reason": "incomplete_source_binding_receipt"},
+                            )
+                        verified.extend(
+                            row for row in matched
+                            if scope.time_start <= build_time_key(row, policy.time_field) <= scope.time_end
+                        )
+                        bindings.add(coverage.source_json.get("report", {}).get("source_binding", ""))
+                    payloads = tuple(verified)
+                    detail["source_bindings"] = sorted(bindings)
+                else:
+                    payloads = self._read_covered_payloads(policy, capability_id, full_coverages)
+                    if not is_strict_public_read():
+                        detail["source_bindings"] = sorted({
+                            str(coverage.source_json.get("report", {}).get("source_binding", ""))
+                            for _, coverage in full_coverages
+                        })
             items = _filter_payloads(payloads, scopes)
             scope_identity = "|".join(scope.scope_identity for scope in scopes)
             first_scope = scopes[0]
