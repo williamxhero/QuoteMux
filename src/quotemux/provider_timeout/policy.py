@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import math
 
 
 CAPABILITY_TIMEOUT_DEFAULT_SECONDS = 30.0
@@ -20,7 +21,6 @@ LIMIT_ORDER_AMOUNT_PROVIDER_TIMEOUT_SECONDS = 20.0
 STOCK_INTRADAY_CAPABILITY = "stocks.quotes.intraday"
 STOCK_INTRADAY_MIN_TIMEOUT_SECONDS = 120.0
 STOCK_INTRADAY_MAX_TIMEOUT_SECONDS = 180.0
-STOCK_INTRADAY_OPENTDX_MIN_TIMEOUT_SECONDS = 30.0
 
 TIMEOUT_STATUS_SUCCESS = "success"
 TIMEOUT_STATUS_EMPTY = "empty"
@@ -102,13 +102,28 @@ def default_capability_timeout_policy(capability_id: str) -> CapabilityTimeoutPo
     )
 
 
-def default_provider_timeout_policy(capability_id: str, provider: str) -> ProviderTimeoutPolicy:
+def default_provider_timeout_policy(
+    capability_id: str,
+    provider: str,
+    *,
+    min_timeout_seconds: float | None = None,
+) -> ProviderTimeoutPolicy:
+    if min_timeout_seconds is None:
+        declared_minimum = TIMEOUT_MIN_SECONDS
+    elif (
+        type(min_timeout_seconds) not in (int, float)
+        or not TIMEOUT_MIN_SECONDS <= min_timeout_seconds <= TIMEOUT_MAX_SECONDS
+        or not math.isfinite(min_timeout_seconds)
+    ):
+        raise ValueError("provider minimum timeout must be between 3 and 60 seconds")
+    else:
+        declared_minimum = float(min_timeout_seconds)
     if capability_id == LIMIT_ORDER_AMOUNT_CAPABILITY and provider == LIMIT_ORDER_AMOUNT_PROVIDER:
         return ProviderTimeoutPolicy(
             capability_id=capability_id,
             provider=provider,
             default_timeout_seconds=LIMIT_ORDER_AMOUNT_PROVIDER_TIMEOUT_SECONDS,
-            min_timeout_seconds=TIMEOUT_MIN_SECONDS,
+            min_timeout_seconds=declared_minimum,
             max_timeout_seconds=TIMEOUT_MAX_SECONDS,
             sample_window_size=TIMEOUT_SAMPLE_WINDOW_SIZE,
             min_sample_count=TIMEOUT_MIN_SAMPLE_COUNT,
@@ -117,7 +132,7 @@ def default_provider_timeout_policy(capability_id: str, provider: str) -> Provid
         capability_id=capability_id,
         provider=provider,
         default_timeout_seconds=PROVIDER_TIMEOUT_DEFAULT_SECONDS,
-        min_timeout_seconds=(STOCK_INTRADAY_OPENTDX_MIN_TIMEOUT_SECONDS if capability_id == STOCK_INTRADAY_CAPABILITY and provider == "opentdx" else TIMEOUT_MIN_SECONDS),
+        min_timeout_seconds=declared_minimum,
         max_timeout_seconds=TIMEOUT_MAX_SECONDS,
         sample_window_size=TIMEOUT_SAMPLE_WINDOW_SIZE,
         min_sample_count=TIMEOUT_MIN_SAMPLE_COUNT,
