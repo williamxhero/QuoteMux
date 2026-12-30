@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 
-
 MODE_AUTO = "auto"
 MODE_DEGRADED = "degraded"
 MODE_A2_ONLY = "a2_only"
@@ -396,7 +395,16 @@ def _infer_allowed_packages(capability_id: str) -> tuple[str, ...]:
     if capability_id == "stocks.quotes.intraday":
         return ("opentdx", "mootdx", "efinance", "akshare", "tushare")
     if capability_id == "stocks.quotes.daily":
-        return ("tushare", "efinance", "mootdx", "akshare", "opentdx", "a_stock_data", "free_stockdb")
+        return (
+            "tushare",
+            "efinance",
+            "mootdx",
+            "akshare",
+            "opentdx",
+            "a_stock_data",
+            "free_stockdb",
+            "historical_candidate",
+        )
     if capability_id == "indexes.quotes.daily":
         return ("tushare", "akshare", "mootdx", "opentdx")
     if capability_id == "stocks.quotes.daily_snapshot":
