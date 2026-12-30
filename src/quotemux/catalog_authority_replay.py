@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+from pathlib import PurePosixPath
 import re
 from typing import Any
 
@@ -18,6 +19,9 @@ from quotemux.strict_read import reject_in_strict_public_read
 CAPTURE_CAPABILITY_ID = "stocks.catalog.authority.capture"
 REPLAY_CAPABILITY_ID = "stocks.catalog.authority.replay"
 _SHA256 = re.compile(r"[a-f0-9]{64}")
+_MAX_MANIFEST_BYTES = 128 * 1024 * 1024
+_MAX_RAW_PAGE_BYTES = 16 * 1024 * 1024
+_MAX_TOTAL_RAW_BYTES = 512 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -105,6 +109,8 @@ def _validate_capture_evidence(envelope: CatalogAuthorityCaptureEnvelope) -> tup
     manifest_path = root / "manifest.json"
     if manifest_path.is_symlink() or not manifest_path.is_file():
         raise ValueError("pinned capture manifest is missing or redirected")
+    if manifest_path.stat().st_size > _MAX_MANIFEST_BYTES:
+        raise ValueError("pinned capture manifest exceeds the replay byte limit")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if (
         manifest.get("result") != "complete_scoped_native_observation"
@@ -115,10 +121,11 @@ def _validate_capture_evidence(envelope: CatalogAuthorityCaptureEnvelope) -> tup
         or len(manifest.get("partitions", ())) != len(partitions)
     ):
         raise ValueError("retained capture manifest identity or completeness differs")
+    total_raw_bytes = 0
     for partition in manifest["partitions"]:
         for page in partition.get("pages", ()):
             relative = page.get("raw_file")
-            if not isinstance(relative, str):
+            if not isinstance(relative, str) or PurePosixPath(relative).parts[:1] != ("raw",) or len(PurePosixPath(relative).parts) != 2:
                 raise ValueError("retained native receipt has no raw artifact reference")
             raw_path = root / relative
             if raw_path.is_symlink() or (root / "raw").is_symlink():
@@ -126,7 +133,17 @@ def _validate_capture_evidence(envelope: CatalogAuthorityCaptureEnvelope) -> tup
             resolved = raw_path.resolve(strict=True)
             if not resolved.is_relative_to(root) or not resolved.is_file():
                 raise ValueError("retained raw evidence escapes its evidence root")
-            digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+            size = resolved.stat().st_size
+            if size > _MAX_RAW_PAGE_BYTES:
+                raise ValueError("retained raw evidence exceeds the per-page byte limit")
+            total_raw_bytes += size
+            if total_raw_bytes > _MAX_TOTAL_RAW_BYTES:
+                raise ValueError("retained raw evidence exceeds the cumulative byte limit")
+            hasher = hashlib.sha256()
+            with resolved.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    hasher.update(chunk)
+            digest = hasher.hexdigest()
             if digest != page.get("raw_sha256"):
                 raise ValueError("retained raw evidence differs from its page receipt")
     return captured, tuple(partition_ids)
