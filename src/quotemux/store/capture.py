@@ -4471,26 +4471,31 @@ class QuoteMuxCaptureJob:
         if method_spec is not None:
             component_name, method_name = method_spec
             component = getattr(self._runtime, component_name)
-            if request.capability_id == "stocks.signals.hl":
+            if request.capability_id == "stocks.signals.hl" or request.capability_id.startswith("stocks.finance."):
                 # The stock facade already owns the cache transaction. Never
                 # publish empty coverage or refresh a hit from the outer job.
-                with observe_snapshot_store_receipt(request.capability_id, request.request_identity) as observation:
-                    items = getattr(component, method_name)(**request.request_identity)
+                identity = request.request_identity
+                if request.capability_id.startswith("stocks.finance."):
+                    from quotemux.stocks import finance_capture_identity
+
+                    identity = finance_capture_identity(request.capability_id, identity)
+                with observe_snapshot_store_receipt(request.capability_id, identity) as observation:
+                    items = getattr(component, method_name)(**identity)
                 normalized_items = self._normalize_runtime_items(items)
                 if not normalized_items:
-                    raise RuntimeError("empty daily high/low signal result")
+                    raise RuntimeError("empty stock facade result")
                 if observation.writes:
                     if len(observation.writes) != 1:
-                        raise RuntimeError("unexpected multiple high/low cache writes")
+                        raise RuntimeError("unexpected multiple stock facade cache writes")
                     write = observation.writes[0]
                     result = write.result
                     if (result is None or result.status != "write" or result.coverage_count <= 0
                             or result.row_count != len(normalized_items)
                             or list(write.payloads) != [item.model_dump() for item in normalized_items]):
-                        raise RuntimeError("incomplete high/low cache write")
+                        raise RuntimeError("incomplete stock facade cache write")
                     return normalized_items, _CaptureRuntimeReport(request.capability_id, result.coverage_count)
                 if observation.read is None or not observation.read.hit:
-                    raise RuntimeError("missing high/low cache hit or write")
+                    raise RuntimeError("missing stock facade cache hit or write")
                 return normalized_items, _CaptureRuntimeReport(request.capability_id, 0)
             if request.capability_id in _INNER_STORED_OBSERVATION_CAPABILITIES:
                 with observe_snapshot_store_receipt(request.capability_id, request.request_identity) as observation:

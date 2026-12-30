@@ -1207,6 +1207,21 @@ def _time_range_from_request(request_identity: dict[str, object]) -> tuple[datet
 
 
 def _request_scopes(policy: CachePolicy, request_identity: dict[str, object]) -> tuple[CacheScope, ...]:
+    if policy.capability_id == "stocks.finance.indicators":
+        codes = request_identity.get("codes", ())
+        if isinstance(codes, str):
+            codes = codes.split(",")
+        values = [request_identity.get("code", ""), *(codes or ())]
+        request_identity = {**request_identity, "code": list(dict.fromkeys(filter(None, values)))}
+    if policy.capability_id == "stocks.finance.statements" and (
+        request_identity.get("start_period") or request_identity.get("end_period")
+    ):
+        period = request_identity.get("report_period", "")
+        request_identity = {
+            **request_identity, "report_period": "",
+            "start_period": request_identity.get("start_period") or period,
+            "end_period": request_identity.get("end_period") or period,
+        }
     if (
         policy.capability_id == "stocks.finance.main_business"
         and _normalize_text(request_identity.get("report_period", "")) == ""
@@ -1333,6 +1348,9 @@ def _build_actual_coverage_rows(
             actual_scope = CacheScope(scope.scope_identity, scope.criteria, min(time_keys), max(time_keys))
             rows.append((actual_scope, len(matched_payloads), fresh_until, source_json))
         return rows
+    if policy.capability_id in {"stocks.finance.indicators", "stocks.finance.statements"}:
+        return [(scope, count, fresh_until, source_json) for scope in scopes
+                if (count := sum(_payload_matches_scope(payload, scope) for payload in payloads))]
     if payloads == [] or not policy.capability_id.startswith("stocks.quotes."):
         return [(scope, sum(1 for payload in payloads if _payload_matches_scope(payload, scope)), fresh_until, source_json) for scope in scopes]
     rows: list[tuple[CacheScope, int, datetime, dict[str, object]]] = []
@@ -1645,18 +1663,41 @@ class UnifiedPostgresCacheStore:
         for scope in scopes:
             coverages = self.coverage.find_for_scope(capability_id, scope.scope_identity)
             stale_count += sum(1 for item in coverages if not _is_fresh(policy, item.fresh_until, now))
+            if capability_id.startswith("stocks.finance."):
+                # Prefer an exact receipt when a wider interval also covers this request.
+                coverages = sorted(coverages, key=lambda item: item.time_end - item.time_start)
             full = next((item for item in coverages if _coverage_covers(policy, item, scope, now)), None)
             if full is not None:
                 full_coverages.append((scope, full))
                 continue
             partial_coverages.extend((scope, item) for item in coverages if _coverage_overlaps(policy, item, scope, now))
         if len(full_coverages) == len(scopes):
-            payloads = self._read_covered_payloads(policy, capability_id, full_coverages)
+            detail = {}
+            if capability_id.startswith("stocks.finance.") and not is_strict_public_read():
+                # A newer write can replace rows within an older coverage interval.
+                # Verify the rowset against the same receipt before reusing its binding.
+                verified = []
+                bindings = set()
+                for scope, coverage in full_coverages:
+                    rows = self.rows.read(
+                        capability_id, coverage.time_start, coverage.time_end, _policy_ignores_ttl(policy),
+                        _scope_identity_prefix(policy, scope), source_sha256=_sample_digest(coverage.source_json),
+                    )
+                    matched = [row for row in rows if _payload_matches_scope(row, scope)]
+                    if not matched or len(matched) != coverage.row_count:
+                        return CacheReadResult(CACHE_MISS, (), scope.scope_identity, scope.time_start, scope.time_end,
+                                               {"reason": "incomplete_finance_receipt"})
+                    verified.extend(row for row in matched if scope.time_start <= build_time_key(row, policy.time_field) <= scope.time_end)
+                    bindings.add(coverage.source_json.get("report", {}).get("source_binding", ""))
+                detail["source_bindings"] = sorted(bindings)
+                payloads = tuple(verified)
+            else:
+                payloads = self._read_covered_payloads(policy, capability_id, full_coverages)
             items = _filter_payloads(payloads, scopes)
             scope_identity = "|".join(scope.scope_identity for scope in scopes)
             first_scope = scopes[0]
             self.audit.write(capability_id, "cache_hit", scope_identity, first_scope.time_start, first_scope.time_end, {"row_count": len(items)})
-            return CacheReadResult(CACHE_HIT, items, scope_identity, first_scope.time_start, first_scope.time_end, {"row_count": len(items)})
+            return CacheReadResult(CACHE_HIT, items, scope_identity, first_scope.time_start, first_scope.time_end, {"row_count": len(items), **detail})
         if partial_coverages != []:
             payloads = self._read_covered_payloads(policy, capability_id, partial_coverages)
             items = _filter_payloads(payloads, scopes)

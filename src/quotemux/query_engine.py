@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Generic, Sequence, TypeVar
 
 from pydantic import BaseModel
@@ -10,6 +10,7 @@ from quotemux.config_runtime.runtime import get_config_runtime
 from quotemux.reports import ContractReport
 from quotemux.runtime_core.executor import ProviderStep, run_fallback_chain_with_report
 from quotemux.store import load_store_result, store_result
+from quotemux.strict_read import is_strict_public_read
 
 
 T = TypeVar("T", bound=BaseModel)
@@ -34,9 +35,13 @@ class CapabilityQuerySpec(Generic[T]):
     fact_ref_writer: Callable[[list[T]], bool] | None = None
     accept_cached_item: Callable[[T], bool] | None = None
     report_adopted_instances: bool = False
+    source_binding: Callable[[], str] | None = None
 
 
 def _store_hit_report(capability_id: str) -> ContractReport:
+    if is_strict_public_read():
+        # Resolving the active profile can initialize files on disk.
+        return ContractReport(contract_name=capability_id).with_store_stats(hit=True)
     active_snapshot = get_config_runtime().get_active_snapshot()
     return ContractReport(
         contract_name=capability_id,
@@ -113,7 +118,16 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
             store_items = [item for item in store_items if spec.accept_cached_item(item)]
         store_items = merge_model_lists([], store_items, spec.key_fields)
         store_status = store_read.status
-        if store_read.hit:
+        receipts = getattr(store_read, "provenance", {}).get("source_bindings")
+        if spec.source_binding is not None and (
+            not store_read.hit or (
+                not is_strict_public_read() and receipts is not None and set(receipts) != {spec.source_binding()}
+            )
+        ):
+            # A partial result cannot establish the source of a fresh full write.
+            store_status = "miss"
+            store_items = []
+        elif store_read.hit:
             if spec.request_builder(store_items) == []:
                 sorted_items = sort_items(store_items, spec.sort_fields) if spec.sort_fields else store_items
                 return sorted_items, _store_hit_report(spec.capability_id)
@@ -144,6 +158,8 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
         spec.capability_id, fallback_report, spec.base_source_name, _has_items(spec.base_items),
         report_adopted_instances=spec.report_adopted_instances,
     )
+    if spec.source_binding is not None:
+        report = replace(report, source_binding=spec.source_binding())
     if spec.fact_ref_writer is not None:
         provider_items = _changed_items(base_items, sorted_items, spec.key_fields)
         fact_ref_written = _write_fact_ref_items(spec.capability_id, spec.fact_ref_writer, provider_items)
