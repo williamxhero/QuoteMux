@@ -41,6 +41,8 @@ CAPABILITY_UPDATE_POLICY_DEFAULTS = (
     _policy("concepts.reference.categories", True, "monthly", CACHE_NEVER_EXPIRE_TTL_DAYS),
     _policy("concepts.alias.groups", False, "daily", 365),
     _policy("concepts.alias.resolve", False, "daily", 365),
+    # Derived alias assets are explicitly requested and never scheduled as captures.
+    _policy("concepts.aliases.derive", False, "daily", 0),
     _policy("funds.etf.catalog", True, "monthly", 365),
     _policy("funds.etf.profile", False, "monthly", 30),
     _policy("funds.etf.quotes.daily", False, "daily", 365),
