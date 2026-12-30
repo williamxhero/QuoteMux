@@ -144,6 +144,8 @@ def replay_catalog_authority_capture(
         raise TypeError("CatalogAuthorityCaptureEnvelope is required")
     if envelope.capability_id != CAPTURE_CAPABILITY_ID or not envelope.instance_id:
         raise ValueError("capture capability or source instance binding is invalid")
+    if envelope.exchanges != ("SHSE", "SZSE"):
+        raise ValueError("catalog authority consumer requires the exact SHSE/SZSE scope")
     if not envelope.profile_id or not envelope.profile_version:
         raise ValueError("capture must be bound to an active profile version")
 
@@ -166,7 +168,11 @@ def replay_catalog_authority_capture(
         raise ValueError("selected package does not declare both capture and replay capabilities")
     capture_handler_name = manifest.get_handler_name_for_capability(CAPTURE_CAPABILITY_ID)
     replay_handler_name = manifest.get_handler_name_for_capability(REPLAY_CAPABILITY_ID)
-    if capture_handler_name != envelope.handler_name or not package_registry.has_handler(envelope.package_id, replay_handler_name):
+    if (
+        capture_handler_name != envelope.handler_name
+        or not package_registry.has_handler(envelope.package_id, capture_handler_name)
+        or not package_registry.has_handler(envelope.package_id, replay_handler_name)
+    ):
         raise ValueError("selected package handler binding is missing or changed")
     captured, partition_ids = _validate_capture_evidence(envelope)
 
