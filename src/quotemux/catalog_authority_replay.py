@@ -111,7 +111,11 @@ def _validate_capture_evidence(envelope: CatalogAuthorityCaptureEnvelope) -> tup
         raise ValueError("pinned capture manifest is missing or redirected")
     if manifest_path.stat().st_size > _MAX_MANIFEST_BYTES:
         raise ValueError("pinned capture manifest exceeds the replay byte limit")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    with manifest_path.open("rb") as stream:
+        manifest_bytes = stream.read(_MAX_MANIFEST_BYTES + 1)
+    if len(manifest_bytes) > _MAX_MANIFEST_BYTES:
+        raise ValueError("pinned capture manifest exceeds the replay byte limit")
+    manifest = json.loads(manifest_bytes)
     if (
         manifest.get("result") != "complete_scoped_native_observation"
         or manifest.get("provider") != envelope.package_id
@@ -136,13 +140,22 @@ def _validate_capture_evidence(envelope: CatalogAuthorityCaptureEnvelope) -> tup
             size = resolved.stat().st_size
             if size > _MAX_RAW_PAGE_BYTES:
                 raise ValueError("retained raw evidence exceeds the per-page byte limit")
-            total_raw_bytes += size
-            if total_raw_bytes > _MAX_TOTAL_RAW_BYTES:
-                raise ValueError("retained raw evidence exceeds the cumulative byte limit")
             hasher = hashlib.sha256()
+            page_bytes = 0
             with resolved.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                while True:
+                    remaining_page = _MAX_RAW_PAGE_BYTES - page_bytes
+                    remaining_total = _MAX_TOTAL_RAW_BYTES - total_raw_bytes
+                    chunk = stream.read(min(1024 * 1024, remaining_page + 1, remaining_total + 1))
+                    if not chunk:
+                        break
+                    if len(chunk) > remaining_page:
+                        raise ValueError("retained raw evidence exceeds the per-page byte limit")
+                    if len(chunk) > remaining_total:
+                        raise ValueError("retained raw evidence exceeds the cumulative byte limit")
                     hasher.update(chunk)
+                    page_bytes += len(chunk)
+            total_raw_bytes += page_bytes
             digest = hasher.hexdigest()
             if digest != page.get("raw_sha256"):
                 raise ValueError("retained raw evidence differs from its page receipt")
