@@ -721,9 +721,29 @@ def _drop_missing_daily_placeholders(items: list[StockQuoteItem], missing_reques
     ]
 
 
-def _drop_daily_snapshot_placeholders(trade_date: str, items: list[StockQuoteItem]) -> list[StockQuoteItem]:
-    return [item for item in items if format_date_value(item.trade_time) == trade_date and not _is_snapshot_placeholder(item, trade_date) and accepts_stock_daily(item)]
+def _unique_snapshot_rows(trade_date: str, items: list[StockQuoteItem]) -> list[StockQuoteItem]:
+    # Generic merging fills null fields from duplicate rows. Discard ambiguous
+    # keys within each source batch before merging independent sources.
+    rows: dict[str, StockQuoteItem | None] = {}
+    for item in items:
+        if item.freq != "1d" or format_date_value(item.trade_time) != trade_date:
+            continue
+        if _is_repeated_previous_close_placeholder(item):
+            continue
+        code = normalize_stock_code(item.code).zfill(6)
+        rows[code] = None if code in rows else item
+    return [item for item in rows.values() if item is not None]
 
+
+def _drop_daily_snapshot_placeholders(trade_date: str, items: list[StockQuoteItem]) -> list[StockQuoteItem]:
+    return [
+        item
+        for item in items
+        if format_date_value(item.trade_time) == trade_date
+        and not _is_snapshot_placeholder(item, trade_date)
+        and not _is_repeated_previous_close_placeholder(item)
+        and accepts_stock_daily(item)
+    ]
 
 def _filter_suspended_quote_items(items: list[StockQuoteItem], skip_suspended: bool, fill_missing: bool, freq: str) -> list[StockQuoteItem]:
     if freq not in {"1d", "1w", "1mo"}:
@@ -857,11 +877,24 @@ def _build_missing_quote_requests(
 def _has_complete_stock_snapshot_item(item: StockQuoteItem) -> bool:
     return (
         accepts_stock_daily(item)
+        and not _is_repeated_previous_close_placeholder(item)
         and not _is_suspended_zero_amount_daily_item(item)
         and item.close is not None and item.pre_close is not None
         and item.pct_chg is not None and item.amount is not None
     )
 
+
+def _is_repeated_previous_close_placeholder(item: StockQuoteItem) -> bool:
+    prices = (item.open, item.high, item.low, item.close)
+    return (
+        item.freq == "1d"
+        and not item.is_suspended
+        and item.pre_close is not None
+        and item.pre_close > 0
+        and all(price is not None and price == item.pre_close for price in prices)
+        and item.volume in (None, 0)
+        and item.amount in (None, 0)
+    )
 
 def _is_suspended_zero_amount_daily_item(item: StockQuoteItem) -> bool:
     return item.freq == "1d" and item.is_suspended and (item.amount is None or item.amount == 0)
@@ -883,19 +916,30 @@ def _snapshot_complete_codes(active_frame, items: list[StockQuoteItem], trade_da
         active_codes.append(code)
         if bool(row.get("is_suspended", False)):
             suspended_codes.add(code)
-    complete_codes = {
-        normalize_stock_code(item.code).zfill(6)
+    dated_items = [
+        item
         for item in items
-        if item.freq == "1d"
-        and format_date_value(item.trade_time) == trade_date
-        and _has_complete_stock_snapshot_item(item)
+        if item.freq == "1d" and format_date_value(item.trade_time) == trade_date
+    ]
+    rows_by_code: dict[str, list[StockQuoteItem]] = {}
+    for item in dated_items:
+        code = normalize_stock_code(item.code).zfill(6)
+        if code:
+            rows_by_code.setdefault(code, []).append(item)
+    # A duplicate key is ambiguous evidence. It must not satisfy the coverage
+    # contract even when every duplicate row happens to look complete.
+    unique_rows = {
+        code: rows[0]
+        for code, rows in rows_by_code.items()
+        if len(rows) == 1
+    }
+    complete_codes = {
+        code for code, item in unique_rows.items()
+        if _has_complete_stock_snapshot_item(item)
     }
     suspended_fact_codes = {
-        normalize_stock_code(item.code).zfill(6)
-        for item in items
-        if item.freq == "1d"
-        and format_date_value(item.trade_time) == trade_date
-        and _is_suspended_zero_amount_daily_item(item)
+        code for code, item in unique_rows.items()
+        if _is_suspended_zero_amount_daily_item(item)
         and item.close is not None
         and item.pre_close is not None
         and item.pct_chg is not None
@@ -954,10 +998,12 @@ def _assert_daily_snapshot_coverage(trade_date: str, items: list[StockQuoteItem]
     expected_count = len(expected_codes)
     expected_code_set = set(expected_codes)
     actual_count = len(actual_codes & expected_code_set)
-    if actual_count != expected_count:
+    diagnostics = _daily_snapshot_coverage_diagnostics(trade_date, expected_codes, items, actual_codes, active_codes)
+    duplicate_count = int(diagnostics["groups"]["duplicate"]["count"])
+    if actual_count != expected_count or duplicate_count:
         raise StockDailySnapshotCoverageError(
-            f"股票日线快照不完整：trade_date={trade_date} expected={expected_count} actual={actual_count}",
-            _daily_snapshot_coverage_diagnostics(trade_date, expected_codes, items, actual_codes, active_codes),
+            f"股票日线快照不完整：trade_date={trade_date} expected={expected_count} actual={actual_count} duplicates={duplicate_count}",
+            diagnostics,
         )
 
 
@@ -1058,14 +1104,20 @@ def _build_steps(freq: str, request_freq: str, request_count: int | None, actual
 
 def _build_daily_snapshot_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
     def fetch_snapshot(package_id: str, missing_codes: list[str], request_trade_date: str) -> list[StockQuoteItem]:
-        snapshot_items = _query_stock_bars(package_id, "get_stock_daily_snapshot_full", request_trade_date)
+        snapshot_items = _unique_snapshot_rows(
+            request_trade_date, _query_stock_bars(package_id, "get_stock_daily_snapshot_full", request_trade_date)
+        )
         if snapshot_items != [] or missing_codes == []:
             return snapshot_items
-        return _query_stock_bars(package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none")
+        return fetch_quotes(package_id, missing_codes, request_trade_date)
+
+    def fetch_quotes(package_id: str, missing_codes: list[str], request_trade_date: str) -> list[StockQuoteItem]:
+        rows = _query_stock_bars(package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none")
+        return _unique_snapshot_rows(request_trade_date, rows)
 
     handlers = {
         "get_stock_daily_snapshot_full": lambda instance: lambda missing_codes, request_trade_date: fetch_snapshot(instance.package_id, missing_codes, request_trade_date),
-        "get_stock_quotes": lambda instance: lambda missing_codes, request_trade_date: _query_stock_bars(instance.package_id, "get_stock_quotes", missing_codes, "1d", request_trade_date, "", "", "", "", None, "none"),
+        "get_stock_quotes": lambda instance: lambda missing_codes, request_trade_date: fetch_quotes(instance.package_id, missing_codes, request_trade_date),
     }
     return SourceInstanceExecutor(settings).build_steps(
         "stocks.quotes.daily_snapshot",
@@ -1318,13 +1370,16 @@ class QuoteMuxStocks:
         if request.offset < 0:
             raise ValueError("offset 不能小于 0")
         local_items = get_local_stock_daily_snapshot_full(actual_trade_date)
-        base_items = _drop_daily_snapshot_placeholders(actual_trade_date, local_items)
+        base_items = _unique_snapshot_rows(
+            actual_trade_date, _drop_daily_snapshot_placeholders(actual_trade_date, local_items)
+        )
         fact_ref_writer = get_fact_ref_writer("stocks.quotes.daily_snapshot")
         items, report = execute_capability_query(
             CapabilityQuerySpec(
                 capability_id="stocks.quotes.daily_snapshot",
                 store_identity={"trade_date": actual_trade_date},
                 accept_cached_item=lambda item: format_date_value(item.trade_time) == actual_trade_date and accepts_stock_daily(item),
+                filter_cached_batch=lambda rows: _unique_snapshot_rows(actual_trade_date, rows),
                 model_type=StockQuoteItem,
                 key_fields=("code", "trade_time", "freq"),
                 sort_fields=("code", "trade_time"),

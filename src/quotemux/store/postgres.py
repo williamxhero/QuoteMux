@@ -1191,6 +1191,36 @@ def _scope_identity_prefix(policy: CachePolicy, scope: CacheScope) -> str:
     return build_identity_value(scope.criteria, scope_fields)
 
 
+_CONCEPT_FLOW_CAPABILITIES = {"concepts.indicators.money_flow", "concepts.indicators.money_flow.snapshot"}
+
+
+def _concept_flow_coverage(policy: CachePolicy, request: dict[str, object],
+                           payloads: Sequence[dict[str, object]], fresh_until: datetime,
+                           source_json: dict[str, object]) -> list[tuple[CacheScope, int, datetime, dict[str, object]]]:
+    # Never let missing days suppress a later scheduled retry.
+    scope, = _request_scopes(policy, request)
+    bounded = any(request.get(key) for key in ("trade_date", "start_date", "end_date"))
+    counts: dict[datetime, int] = {}
+    for payload in payloads:
+        day = build_time_key(payload, policy.time_field)
+        if all(payload.get(key) is None for key in ("inflow", "outflow", "net_inflow")):
+            return []
+        if not payload.get("concept_id") or not _payload_matches_scope(payload, scope):
+            return []
+        if bounded and not scope.time_start <= day <= scope.time_end:
+            return []
+        counts[day] = counts.get(day, 0) + 1
+    ranges: list[tuple[CacheScope, int, datetime, dict[str, object]]] = []
+    for day, count in sorted(counts.items()):
+        start = day
+        if policy.coverage_mode != "snapshot" and ranges and day - ranges[-1][0].time_end == timedelta(days=1):
+            previous, size, _, _ = ranges.pop()
+            start = previous.time_start
+            count += size
+        ranges.append((CacheScope(scope.scope_identity, scope.criteria, start, day), count, fresh_until, source_json))
+    return ranges
+
+
 def _build_actual_coverage_rows(
     policy: CachePolicy,
     scopes: Sequence[CacheScope],
@@ -1486,12 +1516,19 @@ class UnifiedPostgresCacheStore:
             if request_identity.get("as_of_date") != receipt["as_of_date"]:
                 raise ValueError("indexes.catalog observation request date must match its payloads")
             source_json["observation"] = receipt
+        flow_coverage = None
+        if capability_id in _CONCEPT_FLOW_CAPABILITIES:
+            source_json["concept_flow_actual_days"] = True
+            flow_coverage = _concept_flow_coverage(policy, request_identity, typed_payloads, fresh_until, source_json)
+            if not flow_coverage or len(typed_payloads) != len(payloads):
+                self.audit.write(capability_id, "cache_skip", "", None, None, {"reason": "empty_or_invalid_concept_flow"})
+                return CacheWriteResult(CACHE_SKIP, 0, 0)
         rows = [
             (build_time_key(payload, policy.time_field), build_identity_value(payload, policy.key_fields), payload, source_json, fresh_until)
             for payload in typed_payloads
         ]
         rows_ok = self.rows.upsert_many(capability_id, rows)
-        if member_receipt is not None and not rows_ok:
+        if (member_receipt is not None or flow_coverage is not None) and not rows_ok:
             return CacheWriteResult(CACHE_SKIP, len(rows), 0)
         if _is_index_catalog_observation_policy(policy):
             if not rows_ok:
@@ -1507,8 +1544,10 @@ class UnifiedPostgresCacheStore:
             ),)
         else:
             scopes = _request_scopes(policy, request_identity)
-        coverages = _build_actual_coverage_rows(policy, scopes, typed_payloads, fresh_until, source_json)
+        coverages = flow_coverage or _build_actual_coverage_rows(policy, scopes, typed_payloads, fresh_until, source_json)
         coverage_ok = self.coverage.upsert_many(capability_id, coverages)
+        if flow_coverage is not None and not coverage_ok:
+            return CacheWriteResult(CACHE_SKIP, len(rows), 0)
         status = "write" if rows_ok and coverage_ok else CACHE_SKIP
         first_scope = scopes[0]
         self.audit.write(

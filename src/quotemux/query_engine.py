@@ -32,6 +32,7 @@ class CapabilityQuerySpec(Generic[T]):
     payload_builder: Callable[[list[T]], list[object]] | None = None
     fact_ref_writer: Callable[[list[T]], bool] | None = None
     accept_cached_item: Callable[[T], bool] | None = None
+    filter_cached_batch: Callable[[list[T]], list[T]] | None = None
 
 
 def _store_hit_report(capability_id: str) -> ContractReport:
@@ -109,6 +110,8 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
         store_items, store_read = load_store_result(spec.capability_id, spec.store_identity, spec.model_type)
         if spec.accept_cached_item is not None:
             store_items = [item for item in store_items if spec.accept_cached_item(item)]
+        if spec.filter_cached_batch is not None:
+            store_items = spec.filter_cached_batch(store_items)
         store_items = merge_model_lists([], store_items, spec.key_fields)
         store_status = store_read.status
         if store_read.hit:
@@ -141,7 +144,13 @@ def execute_capability_query(spec: CapabilityQuerySpec[T]) -> tuple[list[T], Con
     if spec.fact_ref_writer is not None:
         provider_items = _changed_items(base_items, sorted_items, spec.key_fields)
         fact_ref_written = _write_fact_ref_items(spec.capability_id, spec.fact_ref_writer, provider_items)
-        report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale", write=fact_ref_written)
+        cache_written = False
+        # Index daily coverage is tracked separately from its fact rows.
+        # Other fact-backed queries must not also populate the result cache.
+        if spec.store_enabled and spec.capability_id == "indexes.quotes.daily" and (sorted_items or spec.write_empty_coverage):
+            store_write = store_result(spec.capability_id, spec.store_identity, _store_payload(spec, sorted_items), report, report.quarantine_count)
+            cache_written = store_write.status == "write"
+        report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale", write=fact_ref_written or cache_written)
     elif cache_enabled and (sorted_items != [] or spec.write_empty_coverage):
         store_write = store_result(spec.capability_id, spec.store_identity, _store_payload(spec, sorted_items), report, report.quarantine_count)
         report = report.with_store_stats(partial_hit=store_status == "partial_hit", miss=store_status in {"miss", "skip"}, stale=store_status == "stale", write=store_write.status == "write")
