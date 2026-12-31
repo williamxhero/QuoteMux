@@ -65,41 +65,89 @@ STOCK_REFERENCE_AUTHORITY_SCHEMA_SQL = (
     declare
       constraint_name text;
     begin
+      create temporary table qm_legacy_check_shape (like ref.stock) on commit drop;
+      alter table pg_temp.qm_legacy_check_shape add constraint shape_0 check (identity_source
+        in ('legacy', 'stock_daily_1d', 'catalog_partial', 'tushare_catalog'));
+      alter table pg_temp.qm_legacy_check_shape add constraint shape_1 check (identity_source
+        in ('legacy','tushare_catalog'));
+      alter table pg_temp.qm_legacy_check_shape add constraint shape_2 check (identity_source =
+        'tushare_catalog');
+      alter table pg_temp.qm_legacy_check_shape add constraint shape_3 check ((
+            identity_status = 'provisional'
+            and authority_provider is null
+            and authority_input_id is null
+            and authority_verified_at is null
+          )
+          or (
+            identity_status = 'authoritative'
+            and identity_source = 'tushare_catalog'
+            and authority_provider = 'tushare'
+            and authority_input_id ~ '^[0-9a-f]{64}$'
+            and authority_verified_at is not null
+            and btrim(name) <> ''
+          ));
+
       for constraint_name in
-        select conname
-        from pg_constraint
-        where conrelid = 'ref.stock'::regclass
-          and contype = 'c'
-          and (
-            conname = 'stock_identity_source_check'
-            or (
-              pg_get_constraintdef(oid) ilike '%identity_source%'
-              and pg_get_constraintdef(oid) ilike '%tushare%'
-            )
+        select c.conname
+        from pg_constraint c
+        where c.conrelid = 'ref.stock'::regclass
+          and c.contype = 'c'
+          and exists (
+            select 1 from pg_constraint expected
+            where expected.conrelid = 'pg_temp.qm_legacy_check_shape'::regclass
+              and expected.contype = 'c'
+              and pg_get_expr(expected.conbin, expected.conrelid)
+                  = pg_get_expr(c.conbin, c.conrelid)
           )
       loop
         execute format('alter table ref.stock drop constraint %I', constraint_name);
       end loop;
+      -- A custom check may already occupy either conventional constraint name.
+      -- Keep that check and enforce the authority requirements independently.
+      alter table pg_temp.qm_legacy_check_shape add constraint required_fields check (
+        btrim(identity_source) <> ''
+        and (
+          identity_status <> 'authoritative'
+          or (
+            authority_provider is not null and btrim(authority_provider) <> ''
+            and authority_input_id is not null
+            and authority_input_id ~ '^[0-9a-f]{64}$'
+            and authority_verified_at is not null
+            and btrim(name) <> ''
+          )
+        )
+      );
       if not exists (
-        select 1 from pg_constraint
-        where conname = 'stock_identity_source_check'
-          and conrelid = 'ref.stock'::regclass
+        select 1 from pg_constraint c
+        join pg_constraint expected
+          on expected.conrelid = 'pg_temp.qm_legacy_check_shape'::regclass
+         and expected.conname = 'required_fields'
+        where c.conrelid = 'ref.stock'::regclass
+          and c.contype = 'c' and c.convalidated
+          and pg_get_expr(c.conbin, c.conrelid)
+              = pg_get_expr(expected.conbin, expected.conrelid)
       ) then
-        alter table ref.stock add constraint stock_identity_source_check check (
-          btrim(identity_source) <> ''
-        );
+        select pg_get_expr(conbin, conrelid) into strict constraint_name
+        from pg_constraint
+        where conrelid = 'pg_temp.qm_legacy_check_shape'::regclass
+          and conname = 'required_fields';
+        execute format('alter table ref.stock add check (%s)', constraint_name);
       end if;
-    end $$
-    """,
-    """
-    do $$ begin
+      drop table pg_temp.qm_legacy_check_shape;
       if not exists (
         select 1 from pg_constraint
-        where conname = 'stock_identity_status_check'
-          and conrelid = 'ref.stock'::regclass
+        where conrelid = 'ref.stock'::regclass
+          and conname = 'stock_identity_source_check'
       ) then
-        alter table ref.stock add constraint stock_identity_status_check check (
-          (
+        alter table ref.stock add constraint stock_identity_source_check check
+          (btrim(identity_source) <> '');
+      end if;
+      if not exists (
+        select 1 from pg_constraint
+        where conrelid = 'ref.stock'::regclass
+          and conname = 'stock_identity_status_check'
+      ) then
+        alter table ref.stock add constraint stock_identity_status_check check ((
             identity_status = 'provisional'
             and authority_provider is null
             and authority_input_id is null
@@ -112,8 +160,7 @@ STOCK_REFERENCE_AUTHORITY_SCHEMA_SQL = (
             and authority_input_id ~ '^[0-9a-f]{64}$'
             and authority_verified_at is not null
             and btrim(name) <> ''
-          )
-        );
+          ));
       end if;
     end $$
     """,
@@ -162,24 +209,51 @@ STOCK_REFERENCE_AUTHORITY_SCHEMA_SQL = (
     declare
       constraint_name text;
     begin
+      create temporary table qm_legacy_check_shape (like audit.stock_authority_input) on commit
+        drop;
+      alter table pg_temp.qm_legacy_check_shape add constraint shape_0 check (provider = 'tushare');
+      alter table pg_temp.qm_legacy_check_shape add constraint shape_1 check ('tushare' = provider);
+
       for constraint_name in
-        select conname
-        from pg_constraint
-        where conrelid = 'audit.stock_authority_input'::regclass
-          and contype = 'c'
-          and pg_get_constraintdef(oid) ilike '%provider%'
-          and pg_get_constraintdef(oid) ilike '%tushare%'
+        select c.conname
+        from pg_constraint c
+        where c.conrelid = 'audit.stock_authority_input'::regclass
+          and c.contype = 'c'
+          and exists (
+            select 1 from pg_constraint expected
+            where expected.conrelid = 'pg_temp.qm_legacy_check_shape'::regclass
+              and expected.contype = 'c'
+              and pg_get_expr(expected.conbin, expected.conrelid)
+                  = pg_get_expr(c.conbin, c.conrelid)
+          )
       loop
-        execute format('alter table audit.stock_authority_input drop constraint %I', constraint_name);
+        execute format('alter table audit.stock_authority_input drop constraint %I',
+          constraint_name);
       end loop;
+      alter table pg_temp.qm_legacy_check_shape add constraint required_provider
+        check (btrim(provider) <> '');
       if not exists (
-        select 1 from pg_constraint
-        where conrelid = 'audit.stock_authority_input'::regclass
-          and conname = 'stock_authority_input_provider_check'
+        select 1 from pg_constraint c
+        join pg_constraint expected
+          on expected.conrelid = 'pg_temp.qm_legacy_check_shape'::regclass
+         and expected.conname = 'required_provider'
+        where c.conrelid = 'audit.stock_authority_input'::regclass
+          and c.contype = 'c' and c.convalidated
+          and pg_get_expr(c.conbin, c.conrelid)
+              = pg_get_expr(expected.conbin, expected.conrelid)
       ) then
-        alter table audit.stock_authority_input
-        add constraint stock_authority_input_provider_check check (btrim(provider) <> '');
+        if exists (
+          select 1 from pg_constraint
+          where conrelid = 'audit.stock_authority_input'::regclass
+            and conname = 'stock_authority_input_provider_check'
+        ) then
+          alter table audit.stock_authority_input add check (btrim(provider) <> '');
+        else
+          alter table audit.stock_authority_input
+            add constraint stock_authority_input_provider_check check (btrim(provider) <> '');
+        end if;
       end if;
+      drop table pg_temp.qm_legacy_check_shape;
     end $$
     """,
     """
@@ -240,24 +314,52 @@ STOCK_REFERENCE_AUTHORITY_SCHEMA_SQL = (
     declare
       constraint_name text;
     begin
+      create temporary table qm_legacy_check_shape (like audit.stock_reference_reconciliation)
+        on commit drop;
+      alter table pg_temp.qm_legacy_check_shape add constraint shape_0 check (provider = 'tushare');
+      alter table pg_temp.qm_legacy_check_shape add constraint shape_1 check ('tushare' = provider);
+
       for constraint_name in
-        select conname
-        from pg_constraint
-        where conrelid = 'audit.stock_reference_reconciliation'::regclass
-          and contype = 'c'
-          and pg_get_constraintdef(oid) ilike '%provider%'
-          and pg_get_constraintdef(oid) ilike '%tushare%'
+        select c.conname
+        from pg_constraint c
+        where c.conrelid = 'audit.stock_reference_reconciliation'::regclass
+          and c.contype = 'c'
+          and exists (
+            select 1 from pg_constraint expected
+            where expected.conrelid = 'pg_temp.qm_legacy_check_shape'::regclass
+              and expected.contype = 'c'
+              and pg_get_expr(expected.conbin, expected.conrelid)
+                  = pg_get_expr(c.conbin, c.conrelid)
+          )
       loop
-        execute format('alter table audit.stock_reference_reconciliation drop constraint %I', constraint_name);
+        execute format('alter table audit.stock_reference_reconciliation drop constraint %I',
+          constraint_name);
       end loop;
+      alter table pg_temp.qm_legacy_check_shape add constraint required_provider
+        check (btrim(provider) <> '');
       if not exists (
-        select 1 from pg_constraint
-        where conrelid = 'audit.stock_reference_reconciliation'::regclass
-          and conname = 'stock_reference_reconciliation_provider_check'
+        select 1 from pg_constraint c
+        join pg_constraint expected
+          on expected.conrelid = 'pg_temp.qm_legacy_check_shape'::regclass
+         and expected.conname = 'required_provider'
+        where c.conrelid = 'audit.stock_reference_reconciliation'::regclass
+          and c.contype = 'c' and c.convalidated
+          and pg_get_expr(c.conbin, c.conrelid)
+              = pg_get_expr(expected.conbin, expected.conrelid)
       ) then
-        alter table audit.stock_reference_reconciliation
-        add constraint stock_reference_reconciliation_provider_check check (btrim(provider) <> '');
+        if exists (
+          select 1 from pg_constraint
+          where conrelid = 'audit.stock_reference_reconciliation'::regclass
+            and conname = 'stock_reference_reconciliation_provider_check'
+        ) then
+          alter table audit.stock_reference_reconciliation add check (btrim(provider) <> '');
+        else
+          alter table audit.stock_reference_reconciliation
+            add constraint stock_reference_reconciliation_provider_check
+              check (btrim(provider) <> '');
+        end if;
       end if;
+      drop table pg_temp.qm_legacy_check_shape;
     end $$
     """,
     """
@@ -916,11 +1018,11 @@ def reconcile_stock_authority_input(
     run_key: str = "",
     connection_factory: Callable[[], Any] | None = None,
 ) -> StockReferenceReconciliationResult:
-    """Promote one frozen Tushare input and its audit in a single transaction."""
+    """Promote one frozen authority input and its audit in a single transaction."""
 
     _validate_stock_authority_input_integrity(authority_input)
     ensure_stock_reference_authority_schema()
-    actual_run_key = run_key.strip() or f"tushare:{authority_input.input_id}"
+    actual_run_key = run_key.strip() or f"{authority_input.provider}:{authority_input.input_id}"
     factory = connection_factory or _acquire_connection
     connection = factory()
     owns_connection = connection_factory is None
@@ -932,13 +1034,47 @@ def reconcile_stock_authority_input(
                 select input_id, input_sha256, candidate_count, existing_count,
                        provisional_count, inserted_count, promoted_count, renamed_count,
                        missing_count, conflict_count, normalized_output_sha256,
-                       audit_content_sha256
+                       audit_content_sha256, provider
                 from audit.stock_reference_reconciliation
                 where run_key = %s
                 """,
                 (actual_run_key,),
             )
             prior_run = cursor.fetchone()
+            if (
+                prior_run is not None
+                and _row_value(prior_run, "provider", 12) != authority_input.provider
+            ):
+                raise StockAuthorityInputError(
+                    f"reconciliation run key conflict: {actual_run_key} (provider mismatch)"
+                )
+            # Older releases used the default provider prefix for exchange runs.
+            if (
+                prior_run is None
+                and not run_key.strip()
+                and authority_input.provider == "exchange_official"
+            ):
+                legacy_key = f"tushare:{authority_input.input_id}"
+                cursor.execute(
+                    """
+                    select input_id, input_sha256, candidate_count, existing_count,
+                           provisional_count, inserted_count, promoted_count, renamed_count,
+                           missing_count, conflict_count, normalized_output_sha256,
+                           audit_content_sha256
+                    from audit.stock_reference_reconciliation
+                    where run_key = %s and provider = %s and input_id = %s
+                      and input_sha256 = %s and transaction_result = 'committed'
+                    """,
+                    (
+                        legacy_key,
+                        authority_input.provider,
+                        authority_input.input_id,
+                        authority_input.content_sha256,
+                    ),
+                )
+                prior_run = cursor.fetchone()
+                if prior_run is not None:
+                    actual_run_key = legacy_key
             if prior_run is not None:
                 result = _existing_reconciliation_result(
                     prior_run,
