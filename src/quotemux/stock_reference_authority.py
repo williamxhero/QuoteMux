@@ -15,7 +15,7 @@ from psycopg.types.json import Jsonb
 from quotemux.infra.common import format_date_value, stock_market_name
 from quotemux.infra.db.client import _acquire_connection, _release_connection
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
-from quotemux.stock_scope import stock_in_scope
+from quotemux.stock_scope import catalog_stock_code, scoped_stock_code, stock_in_scope
 from quotemux.strict_read import reject_in_strict_public_read
 
 IDENTITY_PROVISIONAL = "provisional"
@@ -108,9 +108,15 @@ STOCK_REFERENCE_AUTHORITY_SCHEMA_SQL = (
       alter table pg_temp.qm_legacy_check_shape add constraint required_fields check (
         btrim(identity_source) <> ''
         and (
-          identity_status <> 'authoritative'
+          (
+            identity_status = 'provisional'
+            and authority_provider is null
+            and authority_input_id is null
+            and authority_verified_at is null
+          )
           or (
-            authority_provider is not null and btrim(authority_provider) <> ''
+            identity_status = 'authoritative'
+            and authority_provider is not null and btrim(authority_provider) <> ''
             and authority_input_id is not null
             and authority_input_id ~ '^[0-9a-f]{64}$'
             and authority_verified_at is not null
@@ -521,24 +527,6 @@ def _normalized_list_status(value: object) -> str:
     }.get(text, "")
 
 
-def _normalized_market(value: object, code: str) -> str:
-    text = str(value).strip().lower()
-    mapped = {
-        "sse": "SHSE",
-        "sh": "SHSE",
-        "shse": "SHSE",
-        "star_market": "SHSE",
-        "sz": "SZSE",
-        "szse": "SZSE",
-        "chi_next": "SZSE",
-        "bse": "BJSE",
-        "bj": "BJSE",
-        "bjse": "BJSE",
-        "beijing": "BJSE",
-    }.get(text, "")
-    return mapped or stock_market_name(code)
-
-
 def _normalize_authority_item(item: object, expected_shard: str) -> NormalizedStockAuthorityItem:
     raw_code = getattr(item, "code", "")
     if not isinstance(raw_code, str):
@@ -562,20 +550,22 @@ def _normalize_authority_item(item: object, expected_shard: str) -> NormalizedSt
             f"{code} expected={expected_status} actual={actual_status}"
         )
 
-    market = _normalized_market(
-        getattr(item, "exchange", "") or getattr(item, "market", ""),
-        code,
-    )
-    expected_market = stock_market_name(code)
-    if market not in {"SHSE", "SZSE"} or (
-        expected_market in {"SHSE", "SZSE"} and market != expected_market
-    ):
+    # Providers can supply both a venue and a board. Validate each original
+    # identifier before deriving the canonical venue from the six-digit code.
+    if catalog_stock_code(item) != code:
         raise StockAuthorityInputError(
-            f"stock authority market mismatch: {code} market={market} expected={expected_market}"
+            f"stock outside ordinary A-share scope or market mismatch: {code}"
         )
-
-    if not stock_in_scope(code, market):
-        raise StockAuthorityInputError(f"stock outside ordinary A-share scope: {market} {code}")
+    instrument = str(getattr(item, "instrument_type", "") or "").strip().lower()
+    if instrument not in {"", "a_share_equity", "a_share", "ordinary_a_share"}:
+        raise StockAuthorityInputError(f"stock outside ordinary A-share scope: {code} {instrument}")
+    ts_code = str(getattr(item, "ts_code", "") or "").strip()
+    try:
+        if scoped_stock_code(ts_code or code, getattr(item, "stock_market", "")) != code:
+            raise ValueError("inconsistent stock identifier")
+    except ValueError as exc:
+        raise StockAuthorityInputError(f"stock authority market mismatch: {code}") from exc
+    market = stock_market_name(code)
 
     return NormalizedStockAuthorityItem(
         market=market,
