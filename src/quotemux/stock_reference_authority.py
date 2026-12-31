@@ -15,6 +15,7 @@ from psycopg.types.json import Jsonb
 from quotemux.infra.common import format_date_value, stock_market_name
 from quotemux.infra.db.client import _acquire_connection, _release_connection
 from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
+from quotemux.stock_scope import stock_in_scope
 from quotemux.strict_read import reject_in_strict_public_read
 
 IDENTITY_PROVISIONAL = "provisional"
@@ -573,6 +574,9 @@ def _normalize_authority_item(item: object, expected_shard: str) -> NormalizedSt
             f"stock authority market mismatch: {code} market={market} expected={expected_market}"
         )
 
+    if not stock_in_scope(code, market):
+        raise StockAuthorityInputError(f"stock outside ordinary A-share scope: {market} {code}")
+
     return NormalizedStockAuthorityItem(
         market=market,
         code=code,
@@ -742,6 +746,11 @@ def prepare_stock_authority_input(
 
 
 def _validate_stock_authority_input_integrity(authority_input: StockAuthorityInput) -> None:
+    for item in authority_input.items:
+        if not stock_in_scope(item.code, item.market):
+            raise StockAuthorityInputError(
+                f"stock outside ordinary A-share scope: {item.market} {item.code}"
+            )
     content_sha256 = _canonical_hash([item.to_payload() for item in authority_input.items])
     input_id = _canonical_hash(
         {
