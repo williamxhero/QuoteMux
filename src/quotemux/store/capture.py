@@ -2887,6 +2887,74 @@ def is_capture_due(policy: CapturePolicy, runs: CaptureRunRepository, now: datet
     return previous is None or previous.status in {CAPTURE_PARTIAL, CAPTURE_FAILED, CAPTURE_SKIPPED}
 
 
+def _clean_member_progress(run: CaptureRun, total: int, limit: int) -> bool:
+    """Check one completed prefix of the immutable membership request window."""
+    detail = run.detail_json
+    if not isinstance(detail, dict):
+        return False
+    start = detail.get("request_start_index")
+    end = detail.get("request_next_index")
+    completed = detail.get("completed_request_count")
+    if (
+        any(type(value) is not int for value in (start, end, completed, detail.get("request_total"), detail.get("request_limit")))
+        or detail["request_total"] != total or detail["request_limit"] != limit
+        or not 0 <= start < end < total or completed != end - start or completed > limit
+        or detail.get("phase") != "后处理" or detail.get("failed_batches") != []
+        or not _has_pending_request_checkpoint(run)
+    ):
+        return False
+    marker = detail["partial_batches"][0]
+    if (type(marker.get("request_total")) is not int
+            or marker != {"checkpoint": "pending", "next_request_index": end, "request_total": total}):
+        return False
+    parent_id = detail.get("checkpoint_source_run_id")
+    if (start == 0 and parent_id is not None) or (
+        start > 0 and (type(parent_id) is not int or not 0 < parent_id < run.id)
+    ):
+        return False
+    # Only terminal scheduled receipts can establish a clean prefix.
+    fields = {
+        "mode", "phase", "request_manifest_sha256", "request_total", "request_limit",
+        "request_start_index", "request_next_index", "completed_request_count",
+        "partial_batches", "failed_batches",
+    }
+    if start:
+        fields.add("checkpoint_source_run_id")
+    if "automatic_retry" in detail or "retry_day" in detail:
+        retry_day = detail.get("retry_day")
+        if detail.get("automatic_retry") is not True or not isinstance(retry_day, str):
+            return False
+        try:
+            retry_date = date.fromisoformat(retry_day)
+        except ValueError:
+            return False
+        if retry_date.isoformat() != retry_day or retry_date < run.planned_time.date():
+            return False
+        fields.update(("automatic_retry", "retry_day"))
+    if completed == limit:
+        if "checkpoint_window" in detail:
+            if (
+                not start or detail["checkpoint_window"] is not True or "automatic_retry" in detail
+                or any(type(detail.get(key)) is not int or detail[key] != parent_id
+                       for key in ("source_run_id", "resume_source_run_id"))
+            ):
+                return False
+            fields.update(("checkpoint_window", "source_run_id", "resume_source_run_id"))
+        return detail.keys() == fields
+
+    # Named resumes cannot produce deadline-shortened windows.
+    if "deadline_deferred_request_index" in detail:
+        deferred = detail["deadline_deferred_request_index"]
+        if type(deferred) is not int or deferred != end:
+            return False
+        fields.add("deadline_deferred_request_index")
+    elif not start or detail.get("automatic_retry") is not True:
+        # Earlier due passes recorded the retry day and parent, but not the
+        # deadline stop. Accept only that exact historical receipt shape.
+        return False
+    return detail.keys() == fields
+
+
 def _has_pending_request_checkpoint(run: CaptureRun) -> bool:
     detail = run.detail_json
     partial_batches = detail.get("partial_batches")
@@ -3296,7 +3364,7 @@ class QuoteMuxCaptureJob:
         handed_off = False
         try:
             source_run = self._runs.get_by_id(source_run_id)
-            if source_run is None or source_run.capability_id != root_capability_id:
+            if source_run is None or source_run.capability_id != root_capability_id or not isinstance(source_run.detail_json, dict):
                 raise CaptureCheckpointError("source run does not exist for this capability")
             if not _has_current_capture_scope(source_run):
                 raise CaptureCheckpointError(f"{root_capability_id} 旧断点缺少当前沪深股票范围，请使用新计划")
@@ -3337,7 +3405,20 @@ class QuoteMuxCaptureJob:
             if checkpoint_request_limit != manifest_request_limit:
                 raise CaptureCheckpointError("source run request_limit does not match its manifest")
             window_end = min(request_total, request_start + manifest_request_limit)
-            if request_next > window_end or (root_capability_id not in _CHECKPOINT_GAP_FIELDS and request_next != window_end):
+            short_members = root_capability_id == "concepts.members" and request_next < window_end
+            if root_capability_id == "concepts.members" and not short_members and "deadline_deferred_request_index" in detail:
+                raise CaptureCheckpointError("full membership window cannot have a deadline stop")
+            if short_members and (
+                type(source_run_id) is not int or type(source_run.id) is not int
+                or source_run.id != source_run_id or source_run_id <= 0
+                or latest.capability_id != root_capability_id or latest.planned_time != source_run.planned_time
+                or latest.detail_json != detail
+                or not _clean_member_progress(source_run, request_total, manifest_request_limit)
+            ):
+                raise CaptureCheckpointError("source run has no consistent bounded membership checkpoint")
+            if request_next > window_end or (
+                root_capability_id not in _CHECKPOINT_GAP_FIELDS and request_next != window_end and not short_members
+            ):
                 raise CaptureCheckpointError("source run checkpoint window size is inconsistent")
             if completed != request_next - request_start or detail.get("failed_batches"):
                 raise CaptureCheckpointError("source run checkpoint completion is inconsistent")
@@ -3354,6 +3435,10 @@ class QuoteMuxCaptureJob:
                     or parent.capability_id != root_capability_id
                     or parent.planned_time != source_run.planned_time
                     or parent.status != CAPTURE_PARTIAL
+                    or (short_members and (
+                        type(parent.id) is not int or parent.id != checkpoint_source_run_id
+                        or not _clean_member_progress(parent, request_total, manifest_request_limit)
+                    ))
                     or not _has_current_capture_scope(parent)
                     or (root_capability_id in _CHECKPOINT_GAP_FIELDS and not _has_pending_request_checkpoint(parent))
                     or parent.detail_json.get("request_manifest_sha256") != plan.manifest_sha256
@@ -3644,7 +3729,8 @@ class QuoteMuxCaptureJob:
                     request_limit=(
                         int(plan.manifest["request_limit"])
                         if plan is not None and run_detail.get("mode") == "scheduled" and requests is None
-                        and policy.capability_id not in {"markets.calendar.trading", "concepts.members"}
+                        and policy.capability_id != "markets.calendar.trading"
+                        and (policy.capability_id != "concepts.members" or deadline_monotonic is not None)
                         else None
                     ),
                     request_manifest_sha256=plan.manifest_sha256 if plan is not None else None,
@@ -3690,6 +3776,9 @@ class QuoteMuxCaptureJob:
                 )
             if result.deferred_request_index is not None:
                 checkpoint = {**checkpoint, "request_next_index": result.deferred_request_index}
+                if (policy.capability_id == "concepts.members" and deadline_monotonic is not None
+                        and run_detail.get("mode") == "scheduled"):
+                    run_detail = {**run_detail, "deadline_deferred_request_index": result.deferred_request_index}
                 starting_detail = {**starting_detail, **checkpoint}
             checkpoint_pending = (
                 checkpoint.get("request_next_index", 0) < checkpoint.get("request_total", 0)
