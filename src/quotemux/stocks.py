@@ -858,7 +858,7 @@ def _snapshot_roster(active_frame) -> tuple[list[str], set[str]]:
     # placeholder facts cannot corroborate its own suspension flags.
     if _market_wide_count(len(suspended_codes), len(active_frame)):
         suspended_codes.clear()
-    return active_codes, suspended_codes
+    return sorted(set(active_codes)), suspended_codes
 
 
 def _snapshot_complete_codes(active_frame, items: list[StockQuoteItem], trade_date: str) -> tuple[list[str], set[str]]:
@@ -895,23 +895,28 @@ def _missing_snapshot_codes(trade_date: str, items: list[StockQuoteItem], limit:
     return [code for code in dict.fromkeys(page_codes) if code != "" and code not in existing_codes]
 
 
-def _build_snapshot_requests(trade_date: str, items: list[StockQuoteItem], limit: int = MARKET_DAILY_SNAPSHOT_LIMIT, offset: int = 0) -> list[tuple[list[str], str]]:
-    missing = _missing_snapshot_codes(trade_date, items, limit, offset)
+def _build_snapshot_requests(
+    trade_date: str, items: list[StockQuoteItem], limit: int = MARKET_DAILY_SNAPSHOT_LIMIT,
+    offset: int = 0, active_frame=None,
+) -> list[tuple[list[str], str]]:
+    missing = _missing_snapshot_codes(trade_date, items, limit, offset, active_frame)
     # Validate the entire plan before dispatch. One timeout or retry must not
     # discard earlier successes or force an unbounded market refresh.
     targets = dict.fromkeys(scoped_stock_code(code) for code in missing)
     return [([code], trade_date) for code in targets]
 
 
-def _assert_daily_snapshot_coverage(trade_date: str, items: list[StockQuoteItem], limit: int, offset: int) -> None:
-    active_frame = load_stock_active_codes_frame(trade_date)
+def _assert_daily_snapshot_coverage(
+    trade_date: str, items: list[StockQuoteItem], limit: int, offset: int, active_frame=None,
+) -> None:
+    if active_frame is None:
+        active_frame = load_stock_active_codes_frame(trade_date)
     if active_frame.empty:
         return
     if _has_market_wide_snapshot_placeholders(trade_date, items, len(active_frame)):
         raise RuntimeError(f"股票日线快照为全市场占位数据：trade_date={trade_date}")
     active_codes, actual_codes = _snapshot_complete_codes(active_frame, items, trade_date)
-    ordered_codes = sorted(set(active_codes))
-    expected_codes = ordered_codes[offset : offset + limit]
+    expected_codes = active_codes[offset : offset + limit]
     expected_count = len(expected_codes)
     expected_code_set = set(expected_codes)
     actual_count = len(actual_codes & expected_code_set)
@@ -1174,7 +1179,7 @@ def _build_daily_snapshot_steps(
                 return []
             targets = tuple(dict.fromkeys(scoped_stock_code(code) for code in missing_codes))
             trade_date = _snapshot_date(request_trade_date)
-            if name != daily and name != "get_stock_quotes":
+            if name != daily:
                 handler = registry.get_handler(package, name)
                 if _supports_snapshot_targets(manifest, handler):
                     rows = _source_package_call(package, name, trade_date, list(targets))
@@ -1581,7 +1586,8 @@ class QuoteMuxStocks:
         if request.offset < 0:
             raise ValueError("offset 不能小于 0")
         local_items = get_local_stock_daily_snapshot_full(actual_trade_date)
-        _, suspended_codes = _snapshot_roster(load_stock_active_codes_frame(actual_trade_date))
+        active_frame = load_stock_active_codes_frame(actual_trade_date)
+        active_codes, suspended_codes = _snapshot_roster(active_frame)
         base_items = [item for item in local_items if _usable_snapshot_item(item, actual_trade_date, suspended_codes)]
         fact_ref_writer = get_fact_ref_writer("stocks.quotes.daily_snapshot")
         items, report = execute_capability_query(
@@ -1592,7 +1598,9 @@ class QuoteMuxStocks:
                 model_type=StockQuoteItem,
                 key_fields=("code", "trade_time", "freq"),
                 sort_fields=("code", "trade_time"),
-                request_builder=lambda current_items: _build_snapshot_requests(actual_trade_date, current_items, request.limit, request.offset),
+                request_builder=lambda current_items: _build_snapshot_requests(
+                    actual_trade_date, current_items, request.limit, request.offset, active_frame,
+                ),
                 provider_steps=lambda: _build_daily_snapshot_steps(self._settings, suspended_codes),
                 source_order=None,
                 base_items=base_items,
@@ -1601,7 +1609,10 @@ class QuoteMuxStocks:
             )
         )
         items = [item for item in items if format_date_value(item.trade_time) == actual_trade_date and accepts_stock_daily(item)]
-        _assert_daily_snapshot_coverage(actual_trade_date, items, request.limit, request.offset)
+        _assert_daily_snapshot_coverage(actual_trade_date, items, request.limit, request.offset, active_frame)
+        if not active_frame.empty:
+            active_set = set(active_codes)
+            items = [item for item in items if scoped_stock_item_code(item) in active_set]
         if fact_ref_writer is not None:
             base_by_key = {
                 (item.code, item.trade_time, item.freq): item.model_dump()
@@ -1616,8 +1627,15 @@ class QuoteMuxStocks:
                 if not fact_ref_writer(provider_items):
                     raise RuntimeError("fact ref 写入失败: stocks.quotes.daily_snapshot")
                 report = report.with_store_stats(write=True)
+        if not active_frame.empty:
+            # Page the same roster used by coverage. A missing or filtered
+            # earlier row must not shift a later security into this page.
+            page = active_codes[request.offset: request.offset + request.limit]
+            by_code = {scoped_stock_item_code(item): item for item in items}
+            return _apply_snapshot_filters([by_code[code] for code in page], request.skip_suspended, request.skip_st), report
         filtered_items = _apply_snapshot_filters(items, request.skip_suspended, request.skip_st)
         return filtered_items[request.offset: request.offset + request.limit], report
+
     def get_daily_local_window(self, request: StockDailyLocalWindowRequest) -> list[StockQuoteItem]:
         actual_start_date = format_date_value(request.start_date)
         actual_end_date = format_date_value(request.end_date)
