@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import date, datetime, timedelta
 from functools import cache
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -678,8 +679,35 @@ def _drop_missing_daily_placeholders(items: list[StockQuoteItem], missing_reques
     ]
 
 
-def _drop_daily_snapshot_placeholders(trade_date: str, items: list[StockQuoteItem]) -> list[StockQuoteItem]:
-    return [item for item in items if format_date_value(item.trade_time) == trade_date and not _is_snapshot_placeholder(item, trade_date) and accepts_stock_daily(item)]
+def _complete_suspended_snapshot(item: StockQuoteItem, suspended_codes: set[str]) -> bool:
+    return (
+        _is_suspended_zero_amount_daily_item(item)
+        and scoped_stock_item_code(item) in suspended_codes
+        and item.close is not None
+        and item.pre_close is not None
+        and item.pct_chg is not None
+    )
+
+
+def _usable_snapshot_item(item: StockQuoteItem, trade_date: str, suspended_codes: set[str]) -> bool:
+    return (
+        item.adjust == "none"
+        and item.trade_time in (trade_date, trade_date.replace("-", ""))
+        and accepts_stock_daily(item)
+        and (not _is_suspended_zero_amount_daily_item(item) or _complete_suspended_snapshot(item, suspended_codes))
+    )
+
+
+def _canonical_snapshot_rows(items: list[StockQuoteItem], trade_date: str) -> list[StockQuoteItem]:
+    """Keep one whole, already validated observation per security and day."""
+    selected = {}
+    for item in items:
+        code = scoped_stock_item_code(item)
+        if code not in selected:
+            selected[code] = item if (item.code, item.trade_time) == (code, trade_date) else item.model_copy(
+                update={"code": code, "trade_time": trade_date}
+            )
+    return [selected[code] for code in sorted(selected)]
 
 
 def _filter_suspended_quote_items(items: list[StockQuoteItem], skip_suspended: bool, fill_missing: bool, freq: str) -> list[StockQuoteItem]:
@@ -828,43 +856,44 @@ def _is_snapshot_placeholder(item: StockQuoteItem, trade_date: str) -> bool:
     return format_date_value(item.trade_time) == trade_date and _is_suspended_zero_amount_daily_item(item)
 
 
-def _snapshot_complete_codes(active_frame, items: list[StockQuoteItem], trade_date: str) -> tuple[list[str], set[str]]:
+def _snapshot_roster(active_frame) -> tuple[list[str], set[str]]:
     active_codes: list[str] = []
     suspended_codes: set[str] = set()
     for row in active_frame.to_dict("records"):
-        code = normalize_stock_code(str(row["code"])).zfill(6)
-        if code == "":
-            continue
+        code = scoped_stock_item_code(row)
         if bool(row.get("has_authoritative_suspension", False)):
             continue
         active_codes.append(code)
         if bool(row.get("is_suspended", False)):
             suspended_codes.add(code)
+    # The suspension flag comes from daily facts. A market-wide batch of
+    # placeholder facts cannot corroborate its own suspension flags.
+    if _market_wide_count(len(suspended_codes), len(active_frame)):
+        suspended_codes.clear()
+    return sorted(set(active_codes)), suspended_codes
+
+
+def _snapshot_complete_codes(active_frame, items: list[StockQuoteItem], trade_date: str) -> tuple[list[str], set[str]]:
+    active_codes, suspended_codes = _snapshot_roster(active_frame)
     complete_codes = {
-        normalize_stock_code(item.code).zfill(6)
+        scoped_stock_item_code(item)
         for item in items
-        if item.freq == "1d"
+        if item.adjust == "none"
         and format_date_value(item.trade_time) == trade_date
-        and _has_complete_stock_snapshot_item(item)
+        and (_has_complete_stock_snapshot_item(item) or _complete_suspended_snapshot(item, suspended_codes))
     }
-    suspended_fact_codes = {
-        normalize_stock_code(item.code).zfill(6)
-        for item in items
-        if item.freq == "1d"
-        and format_date_value(item.trade_time) == trade_date
-        and _is_suspended_zero_amount_daily_item(item)
-        and item.close is not None
-        and item.pre_close is not None
-        and item.pct_chg is not None
-    }
-    return active_codes, complete_codes | (suspended_codes & suspended_fact_codes)
+    return active_codes, complete_codes
+
+
+def _market_wide_count(count: int, active_count: int) -> bool:
+    return active_count >= SNAPSHOT_FULL_REFRESH_MISSING_THRESHOLD and count >= int(active_count * 0.9)
 
 
 def _has_market_wide_snapshot_placeholders(trade_date: str, items: list[StockQuoteItem], active_count: int) -> bool:
     if active_count < SNAPSHOT_FULL_REFRESH_MISSING_THRESHOLD:
         return False
     placeholder_count = sum(1 for item in items if _is_snapshot_placeholder(item, trade_date))
-    return placeholder_count >= int(active_count * 0.9)
+    return _market_wide_count(placeholder_count, active_count)
 
 
 def _missing_snapshot_codes(trade_date: str, items: list[StockQuoteItem], limit: int = MARKET_DAILY_SNAPSHOT_LIMIT, offset: int = 0, active_frame=None) -> list[str]:
@@ -878,43 +907,38 @@ def _missing_snapshot_codes(trade_date: str, items: list[StockQuoteItem], limit:
     return [code for code in dict.fromkeys(page_codes) if code != "" and code not in existing_codes]
 
 
-def _build_snapshot_requests(trade_date: str, items: list[StockQuoteItem], limit: int = MARKET_DAILY_SNAPSHOT_LIMIT, offset: int = 0) -> list[tuple[list[str], str]]:
-    active_frame = load_stock_active_codes_frame(trade_date)
-    if not active_frame.empty and _has_market_wide_snapshot_placeholders(trade_date, items, len(active_frame)):
-        return [([], trade_date)]
-    if not active_frame.empty:
-        active_codes, complete_codes = _snapshot_complete_codes(active_frame, items, trade_date)
-        expected_codes = set(active_codes[: offset + limit])
-        expected_count = len(expected_codes)
-        actual_codes = complete_codes
-        if len(actual_codes & expected_codes) == expected_count:
-            return []
-    missing_codes = _missing_snapshot_codes(trade_date, items, limit, offset, active_frame)
-    if missing_codes != []:
-        if offset == 0 and len(missing_codes) >= SNAPSHOT_FULL_REFRESH_MISSING_THRESHOLD:
-            return [([], trade_date)]
-        return [(code_batch, trade_date) for code_batch in _chunk_quote_codes(missing_codes)]
-    if any(not _has_complete_stock_snapshot_item(item) for item in items):
-        return [([], trade_date)]
-    return [([], trade_date)] if items == [] else []
+def _build_snapshot_requests(
+    trade_date: str, items: list[StockQuoteItem], limit: int = MARKET_DAILY_SNAPSHOT_LIMIT,
+    offset: int = 0, active_frame=None,
+) -> list[tuple[list[str], str]]:
+    missing = _missing_snapshot_codes(trade_date, items, limit, offset, active_frame)
+    # Validate the entire plan before dispatch. One timeout or retry must not
+    # discard earlier successes or force an unbounded market refresh.
+    targets = dict.fromkeys(scoped_stock_code(code) for code in missing)
+    return [([code], trade_date) for code in targets]
 
 
-def _assert_daily_snapshot_coverage(trade_date: str, items: list[StockQuoteItem], limit: int, offset: int) -> None:
-    active_frame = load_stock_active_codes_frame(trade_date)
+def _assert_daily_snapshot_coverage(
+    trade_date: str, items: list[StockQuoteItem], limit: int, offset: int, active_frame=None,
+    diagnostic_rows: list[StockQuoteItem] | None = None,
+) -> None:
+    if active_frame is None:
+        active_frame = load_stock_active_codes_frame(trade_date)
     if active_frame.empty:
         return
     if _has_market_wide_snapshot_placeholders(trade_date, items, len(active_frame)):
         raise RuntimeError(f"股票日线快照为全市场占位数据：trade_date={trade_date}")
     active_codes, actual_codes = _snapshot_complete_codes(active_frame, items, trade_date)
-    ordered_codes = sorted(set(active_codes))
-    expected_codes = ordered_codes[offset : offset + limit]
+    expected_codes = active_codes[offset : offset + limit]
     expected_count = len(expected_codes)
     expected_code_set = set(expected_codes)
     actual_count = len(actual_codes & expected_code_set)
     if actual_count != expected_count:
         raise StockDailySnapshotCoverageError(
             f"股票日线快照不完整：trade_date={trade_date} expected={expected_count} actual={actual_count}",
-            _daily_snapshot_coverage_diagnostics(trade_date, expected_codes, items, actual_codes, active_codes),
+            _daily_snapshot_coverage_diagnostics(
+                trade_date, expected_codes, items + (diagnostic_rows or []), actual_codes, active_codes,
+            ),
         )
 
 
@@ -933,7 +957,10 @@ def _daily_snapshot_coverage_diagnostics(
     ]
     rows_by_code: dict[str, list[StockQuoteItem]] = {}
     for item in dated_items:
-        code = normalize_stock_code(item.code).zfill(6)
+        try:
+            code = scoped_stock_item_code(item)
+        except ValueError:
+            code = normalize_stock_code(item.code).zfill(6)
         if code:
             rows_by_code.setdefault(code, []).append(item)
 
@@ -1094,25 +1121,104 @@ def _build_steps(freq: str, request_freq: str, request_count: int | None, actual
     return _stock_quote_steps(settings, capability_id, make_fetcher)
 
 
-def _build_daily_snapshot_steps(settings: QuoteMuxSettings) -> tuple[ProviderStep[StockQuoteItem], ...]:
+def _supports_snapshot_targets(manifest, handler) -> bool:
+    try:
+        signature = inspect.signature(handler)
+    except (TypeError, ValueError):
+        return False
+    explicit = [
+        param for param in signature.parameters.values()
+        if param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    ]
+    if explicit:
+        if len(explicit) < 2 or explicit[1].name not in {"codes", "missing_codes", "target_codes", "targets"}:
+            return False
+        try:
+            signature.bind(None, None)
+        except TypeError:
+            return False
+        return True
+    # Isolated handlers expose only (*args, **kwargs). Tushare introduced
+    # explicit snapshot targets in the 2026.4.31 package manifest.
+    if manifest.package_id != "tushare":
+        return False
+    try:
+        version = tuple(int(part) for part in manifest.version.split("."))
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return version >= (2026, 4, 31)
+
+
+def _snapshot_date(value: str) -> str:
+    day = date.fromisoformat(value).isoformat()
+    if value not in (day, day.replace("-", "")):
+        raise ValueError("daily snapshot requires an exact trade date")
+    return day
+
+
+def _snapshot_rows(
+    rows: object, targets: tuple[str, ...], trade_date: str, suspended_codes: set[str],
+    incomplete: list[StockQuoteItem],
+) -> list[StockQuoteItem]:
+    if not isinstance(rows, list):
+        raise TypeError("daily snapshot handler must return a list")
+    accepted = []
+    for item in rows:
+        if not isinstance(item, StockQuoteItem):
+            raise TypeError("daily snapshot handler must return StockQuoteItem rows")
+        code = scoped_stock_item_code(item)
+        if (
+            code not in targets
+            or _snapshot_date(item.trade_time) != trade_date
+            or item.freq != "1d"
+            or item.adjust != "none"
+        ):
+            raise ValueError("daily snapshot response does not match the requested unadjusted security and day")
+        if _usable_snapshot_item(item, trade_date, suspended_codes):
+            accepted.append(item)
+    complete = []
+    for item in accepted:
+        if _has_complete_stock_snapshot_item(item) or _complete_suspended_snapshot(item, suspended_codes):
+            complete.append(item)
+        else:
+            incomplete.append(item.model_copy(deep=True))
+    return _canonical_snapshot_rows(complete, trade_date)
+
+
+def _build_daily_snapshot_steps(
+    settings: QuoteMuxSettings, suspended_codes: set[str] | None = None,
+    incomplete_rows: list[StockQuoteItem] | None = None,
+) -> tuple[ProviderStep[StockQuoteItem], ...]:
+    suspended = suspended_codes or set()
+    incomplete = incomplete_rows if incomplete_rows is not None else []
+
     def make_fetcher(manifest, name, registry):
+        package = manifest.package_id
+        try:
+            daily = manifest.get_handler_name_for_capability("stocks.quotes.daily")
+        except KeyError:
+            daily = None
+
         def fetch(missing_codes, request_trade_date):
-            # Legacy quote handlers take a code list. Native snapshots take only a date.
-            if name == "get_stock_quotes":
-                quote_handler = name
-            else:
-                rows = _query_stock_bars(manifest.package_id, name, request_trade_date)
-                if rows or not missing_codes:
-                    return rows
-                try:
-                    quote_handler = manifest.get_handler_name_for_capability("stocks.quotes.daily")
-                except KeyError:
-                    return []
-                if not registry.has_handler(manifest.package_id, quote_handler):
-                    return []
-            return _query_stock_bars(
-                manifest.package_id, quote_handler, missing_codes, "1d", request_trade_date, "", "", "", "", None, "none",
-            )
+            if not isinstance(missing_codes, (list, tuple)) or not all(isinstance(code, str) for code in missing_codes):
+                raise ValueError("daily snapshot requires an explicit code list")
+            if not missing_codes:
+                return []
+            targets = tuple(dict.fromkeys(scoped_stock_code(code) for code in missing_codes))
+            trade_date = _snapshot_date(request_trade_date)
+            if name != daily:
+                handler = registry.get_handler(package, name)
+                if _supports_snapshot_targets(manifest, handler):
+                    rows = _source_package_call(package, name, trade_date, list(targets))
+                    return _snapshot_rows(rows, targets, trade_date, suspended, incomplete)
+            if not daily or not registry.has_handler(package, daily):
+                return []
+            accepted = []
+            for code in targets:
+                rows = _source_package_call(package, daily, [code], "1d", trade_date, "", "", "", "", None, "none")
+                accepted.extend(_snapshot_rows(rows, (code,), trade_date, suspended, incomplete))
+            return accepted
+
         return lambda instance: fetch
 
     return _stock_quote_steps(settings, "stocks.quotes.daily_snapshot", make_fetcher)
@@ -1501,34 +1607,70 @@ class QuoteMuxStocks:
         return items
 
     def get_daily_snapshot_with_report(self, request: StockDailySnapshotRequest) -> tuple[list[StockQuoteItem], ContractReport]:
-        actual_trade_date = format_date_value(request.trade_date)
-        if actual_trade_date == "":
-            raise ValueError("trade_date 不能为空")
+        actual_trade_date = _snapshot_date(request.trade_date)
         if request.limit < 1 or request.limit > MARKET_DAILY_SNAPSHOT_LIMIT:
             raise ValueError("limit 超出允许范围")
         if request.offset < 0:
             raise ValueError("offset 不能小于 0")
         local_items = get_local_stock_daily_snapshot_full(actual_trade_date)
-        base_items = _drop_daily_snapshot_placeholders(actual_trade_date, local_items)
+        active_frame = load_stock_active_codes_frame(actual_trade_date)
+        active_codes, suspended_codes = _snapshot_roster(active_frame)
+        # Keep partial observations for diagnostics only. Generic field merging
+        # must not combine different observations into a synthetic complete bar.
+        incomplete: list[StockQuoteItem] = []
+
+        def accept_row(item: StockQuoteItem) -> bool:
+            if not _usable_snapshot_item(item, actual_trade_date, suspended_codes):
+                return False
+            if _has_complete_stock_snapshot_item(item) or _complete_suspended_snapshot(item, suspended_codes):
+                return True
+            incomplete.append(item.model_copy(deep=True))
+            return False
+
+        cached_codes: set[str] = set()
+
+        def accept_cached_row(item: StockQuoteItem) -> bool:
+            if not accept_row(item):
+                return False
+            code = scoped_stock_item_code(item)
+            if code in cached_codes:
+                return False
+            cached_codes.add(code)
+            return True
+
+        def requests(current_items: list[StockQuoteItem]) -> list[tuple[list[str], str]]:
+            if active_frame.empty and incomplete:
+                complete = {scoped_stock_item_code(item) for item in current_items}
+                missing = {scoped_stock_item_code(item) for item in incomplete} - complete
+                return [([code], actual_trade_date) for code in sorted(missing)]
+            return _build_snapshot_requests(actual_trade_date, current_items, request.limit, request.offset, active_frame)
+
+        base_items = _canonical_snapshot_rows([item for item in local_items if accept_row(item)], actual_trade_date)
         fact_ref_writer = get_fact_ref_writer("stocks.quotes.daily_snapshot")
         items, report = execute_capability_query(
             CapabilityQuerySpec(
                 capability_id="stocks.quotes.daily_snapshot",
                 store_identity={"trade_date": actual_trade_date},
-                accept_cached_item=lambda item: format_date_value(item.trade_time) == actual_trade_date and accepts_stock_daily(item),
+                accept_cached_item=accept_cached_row,
+                payload_builder=lambda rows: _canonical_snapshot_rows(rows, actual_trade_date),
                 model_type=StockQuoteItem,
                 key_fields=("code", "trade_time", "freq"),
                 sort_fields=("code", "trade_time"),
-                request_builder=lambda current_items: _build_snapshot_requests(actual_trade_date, current_items, request.limit, request.offset),
-                provider_steps=lambda: _build_daily_snapshot_steps(self._settings),
+                request_builder=requests,
+                provider_steps=lambda: _build_daily_snapshot_steps(self._settings, suspended_codes, incomplete),
                 source_order=None,
                 base_items=base_items,
                 base_source_name="fact.stock_daily_1d",
                 fact_ref_writer=None,
             )
         )
-        items = [item for item in items if format_date_value(item.trade_time) == actual_trade_date and accepts_stock_daily(item)]
-        _assert_daily_snapshot_coverage(actual_trade_date, items, request.limit, request.offset)
+        items = _canonical_snapshot_rows(items, actual_trade_date)
+        _assert_daily_snapshot_coverage(
+            actual_trade_date, items, request.limit, request.offset, active_frame, diagnostic_rows=incomplete,
+        )
+        if not active_frame.empty:
+            active_set = set(active_codes)
+            items = [item for item in items if scoped_stock_item_code(item) in active_set]
         if fact_ref_writer is not None:
             base_by_key = {
                 (item.code, item.trade_time, item.freq): item.model_dump()
@@ -1543,8 +1685,15 @@ class QuoteMuxStocks:
                 if not fact_ref_writer(provider_items):
                     raise RuntimeError("fact ref 写入失败: stocks.quotes.daily_snapshot")
                 report = report.with_store_stats(write=True)
+        if not active_frame.empty:
+            # Page the same roster used by coverage. A missing or filtered
+            # earlier row must not shift a later security into this page.
+            page = active_codes[request.offset: request.offset + request.limit]
+            by_code = {scoped_stock_item_code(item): item for item in items}
+            return _apply_snapshot_filters([by_code[code] for code in page], request.skip_suspended, request.skip_st), report
         filtered_items = _apply_snapshot_filters(items, request.skip_suspended, request.skip_st)
         return filtered_items[request.offset: request.offset + request.limit], report
+
     def get_daily_local_window(self, request: StockDailyLocalWindowRequest) -> list[StockQuoteItem]:
         actual_start_date = format_date_value(request.start_date)
         actual_end_date = format_date_value(request.end_date)

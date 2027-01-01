@@ -538,6 +538,9 @@ def _run_fallback_chain_internal(
         conflict_count = 0
         error_count = 0
         elapsed_ms = 0.0
+        # Daily snapshots checkpoint one security per request. Merge their
+        # results once per provider to avoid copying the whole roster per key.
+        snapshot_batch: list[T] | None = [] if contract_name == "stocks.quotes.daily_snapshot" and len(requests) > 1 else None
         for request in requests:
             started_at = time.perf_counter()
             try:
@@ -573,6 +576,10 @@ def _run_fallback_chain_internal(
                 continue
             elapsed_ms += (time.perf_counter() - started_at) * 1000
             fetched_row_count += len(fetched_items)
+            if snapshot_batch is not None:
+                # Keep each result independent of later mutations by a provider.
+                snapshot_batch.extend(item.model_copy(deep=True) for item in fetched_items)
+                continue
             merged_items, request_added_count, request_filled_count, request_conflict_count = _merge_model_lists(
                 merged_items,
                 fetched_items,
@@ -581,6 +588,10 @@ def _run_fallback_chain_internal(
             added_count += request_added_count
             filled_field_count += request_filled_count
             conflict_count += request_conflict_count
+        if snapshot_batch:
+            merged_items, added_count, filled_field_count, conflict_count = _merge_model_lists(
+                merged_items, snapshot_batch, key_fields,
+            )
         record_provider_event(
             contract_name,
             step.name,
