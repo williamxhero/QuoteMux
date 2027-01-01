@@ -1616,16 +1616,21 @@ class QuoteMuxStocks:
         local_items = get_local_stock_daily_snapshot_full(actual_trade_date)
         active_frame = load_stock_active_codes_frame(actual_trade_date)
         active_codes, suspended_codes = _snapshot_roster(active_frame)
-        # Keep partial observations for diagnostics only. Generic field merging
-        # must not combine different observations into a synthetic complete bar.
-        incomplete: list[StockQuoteItem] = []
+        # Filter before the engine decides whether there is anything to cache.
+        # An unknown roster differs from a known roster with no eligible codes.
+        eligible = None if active_frame.empty else set(active_codes)
+        diagnostic_rows: list[StockQuoteItem] = []
 
         def accept_row(item: StockQuoteItem) -> bool:
             if not _usable_snapshot_item(item, actual_trade_date, suspended_codes):
                 return False
+            if eligible is not None and scoped_stock_item_code(item) not in eligible:
+                diagnostic_rows.append(item)
+                return False
             if _has_complete_stock_snapshot_item(item) or _complete_suspended_snapshot(item, suspended_codes):
                 return True
-            incomplete.append(item.model_copy(deep=True))
+            # Keep partial observations out of generic field merging.
+            diagnostic_rows.append(item.model_copy(deep=True))
             return False
 
         cached_codes: set[str] = set()
@@ -1640,9 +1645,9 @@ class QuoteMuxStocks:
             return True
 
         def requests(current_items: list[StockQuoteItem]) -> list[tuple[list[str], str]]:
-            if active_frame.empty and incomplete:
+            if eligible is None and diagnostic_rows:
                 complete = {scoped_stock_item_code(item) for item in current_items}
-                missing = {scoped_stock_item_code(item) for item in incomplete} - complete
+                missing = {scoped_stock_item_code(item) for item in diagnostic_rows} - complete
                 return [([code], actual_trade_date) for code in sorted(missing)]
             return _build_snapshot_requests(actual_trade_date, current_items, request.limit, request.offset, active_frame)
 
@@ -1667,7 +1672,7 @@ class QuoteMuxStocks:
                 key_fields=("code", "trade_time", "freq"),
                 sort_fields=("code", "trade_time"),
                 request_builder=requests,
-                provider_steps=lambda: _build_daily_snapshot_steps(self._settings, suspended_codes, incomplete),
+                provider_steps=lambda: _build_daily_snapshot_steps(self._settings, suspended_codes, diagnostic_rows),
                 source_order=None,
                 base_items=base_items,
                 base_source_name=local_source,
@@ -1676,11 +1681,8 @@ class QuoteMuxStocks:
         )
         items = prefer_local(items)
         _assert_daily_snapshot_coverage(
-            actual_trade_date, items, request.limit, request.offset, active_frame, diagnostic_rows=incomplete,
+            actual_trade_date, items, request.limit, request.offset, active_frame, diagnostic_rows=diagnostic_rows,
         )
-        if not active_frame.empty:
-            active_set = set(active_codes)
-            items = [item for item in items if scoped_stock_item_code(item) in active_set]
         if report.store_hit:
             # The cache fast path skips base reporting. Record the local read
             # without resolving a profile inside a strict public read.
