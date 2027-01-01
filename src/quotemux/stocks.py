@@ -1646,13 +1646,21 @@ class QuoteMuxStocks:
             return _build_snapshot_requests(actual_trade_date, current_items, request.limit, request.offset, active_frame)
 
         base_items = _canonical_snapshot_rows([item for item in local_items if accept_row(item)], actual_trade_date)
+        local_codes = {item.code for item in base_items}
+
+        def prefer_local(rows: list[StockQuoteItem]) -> list[StockQuoteItem]:
+            # A full cache hit bypasses the base merge. Keep cache coverage
+            # accounting intact, but let complete local observations win both
+            # in refreshed cache payloads and in the returned snapshot.
+            return _canonical_snapshot_rows([*base_items, *rows], actual_trade_date)
+
         fact_ref_writer = get_fact_ref_writer("stocks.quotes.daily_snapshot")
         items, report = execute_capability_query(
             CapabilityQuerySpec(
                 capability_id="stocks.quotes.daily_snapshot",
                 store_identity={"trade_date": actual_trade_date},
                 accept_cached_item=accept_cached_row,
-                payload_builder=lambda rows: _canonical_snapshot_rows(rows, actual_trade_date),
+                payload_builder=prefer_local,
                 model_type=StockQuoteItem,
                 key_fields=("code", "trade_time", "freq"),
                 sort_fields=("code", "trade_time"),
@@ -1664,7 +1672,7 @@ class QuoteMuxStocks:
                 fact_ref_writer=None,
             )
         )
-        items = _canonical_snapshot_rows(items, actual_trade_date)
+        items = prefer_local(items)
         _assert_daily_snapshot_coverage(
             actual_trade_date, items, request.limit, request.offset, active_frame, diagnostic_rows=incomplete,
         )
@@ -1672,15 +1680,7 @@ class QuoteMuxStocks:
             active_set = set(active_codes)
             items = [item for item in items if scoped_stock_item_code(item) in active_set]
         if fact_ref_writer is not None:
-            base_by_key = {
-                (item.code, item.trade_time, item.freq): item.model_dump()
-                for item in base_items
-            }
-            provider_items = [
-                item
-                for item in items
-                if base_by_key.get((item.code, item.trade_time, item.freq)) != item.model_dump()
-            ]
+            provider_items = [item for item in items if item.code not in local_codes]
             if provider_items:
                 if not fact_ref_writer(provider_items):
                     raise RuntimeError("fact ref 写入失败: stocks.quotes.daily_snapshot")
