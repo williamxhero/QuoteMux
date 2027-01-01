@@ -3661,7 +3661,9 @@ class QuoteMuxCaptureJob:
                             raise CaptureCheckpointError("previous calendar capture has no immutable official request manifest")
                 if plan is None:
                     all_requests = build_capture_requests(policy, _policy_local_now(policy, planning_time)) if requests is None else tuple(requests)
-                    all_requests = _prioritize_recent_requests(all_requests)
+                    # Calendar pairs must stay in year order with the required year first.
+                    if not scheduled_official_calendar:
+                        all_requests = _prioritize_recent_requests(all_requests)
                     manifest = _request_manifest(
                         policy.capability_id,
                         actual_planned_time,
