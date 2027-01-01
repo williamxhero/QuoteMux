@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from copy import deepcopy
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from functools import cache
 import hashlib
@@ -1647,6 +1648,7 @@ class QuoteMuxStocks:
 
         base_items = _canonical_snapshot_rows([item for item in local_items if accept_row(item)], actual_trade_date)
         local_codes = {item.code for item in base_items}
+        local_source = "fact.stock_daily_1d"
 
         def prefer_local(rows: list[StockQuoteItem]) -> list[StockQuoteItem]:
             # A full cache hit bypasses the base merge. Keep cache coverage
@@ -1668,7 +1670,7 @@ class QuoteMuxStocks:
                 provider_steps=lambda: _build_daily_snapshot_steps(self._settings, suspended_codes, incomplete),
                 source_order=None,
                 base_items=base_items,
-                base_source_name="fact.stock_daily_1d",
+                base_source_name=local_source,
                 fact_ref_writer=None,
             )
         )
@@ -1679,6 +1681,15 @@ class QuoteMuxStocks:
         if not active_frame.empty:
             active_set = set(active_codes)
             items = [item for item in items if scoped_stock_item_code(item) in active_set]
+        if report.store_hit:
+            # The cache fast path skips base reporting. Record the local read
+            # without resolving a profile inside a strict public read.
+            local_hit = any(item.code in local_codes for item in items)
+            report = replace(
+                report,
+                source_request_counts={local_source: 1},
+                source_hit_counts={local_source: int(local_hit)},
+            )
         if fact_ref_writer is not None:
             provider_items = [item for item in items if item.code not in local_codes]
             if provider_items:
