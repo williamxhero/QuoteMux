@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
@@ -699,6 +700,12 @@ def _usable_snapshot_item(item: StockQuoteItem, trade_date: str, suspended_codes
     )
 
 
+def _unique_snapshot_rows(rows: list[StockQuoteItem]) -> list[StockQuoteItem]:
+    """Reject ambiguous keys within a source before applying source priority."""
+    counts = Counter(scoped_stock_item_code(row) for row in rows)
+    return [row for row in rows if counts[scoped_stock_item_code(row)] == 1]
+
+
 def _canonical_snapshot_rows(items: list[StockQuoteItem], trade_date: str) -> list[StockQuoteItem]:
     """Keep one whole, already validated observation per security and day."""
     selected = {}
@@ -840,10 +847,35 @@ def _build_missing_quote_requests(
     return _build_quote_range_requests(grouped_ranges)
 
 
+def _is_repeated_previous_close_placeholder(item: StockQuoteItem) -> bool:
+    prices = (item.open, item.high, item.low, item.close)
+    return (
+        item.freq == "1d"
+        and not item.is_suspended
+        and item.pre_close is not None
+        and item.pre_close > 0
+        and all(price is not None and price == item.pre_close for price in prices)
+        and item.volume in (None, 0)
+        and item.amount in (None, 0)
+    )
+
+
+def _drop_daily_snapshot_placeholders(trade_date: str, items: list[StockQuoteItem]) -> list[StockQuoteItem]:
+    return [
+        item
+        for item in items
+        if format_date_value(item.trade_time) == trade_date
+        and not _is_snapshot_placeholder(item, trade_date)
+        and not _is_repeated_previous_close_placeholder(item)
+        and accepts_stock_daily(item)
+    ]
+
+
 def _has_complete_stock_snapshot_item(item: StockQuoteItem) -> bool:
     return (
         accepts_stock_daily(item)
         and not _is_suspended_zero_amount_daily_item(item)
+        and not _is_repeated_previous_close_placeholder(item)
         and item.close is not None and item.pre_close is not None
         and item.pct_chg is not None and item.amount is not None
     )
@@ -876,14 +908,14 @@ def _snapshot_roster(active_frame) -> tuple[list[str], set[str]]:
 
 def _snapshot_complete_codes(active_frame, items: list[StockQuoteItem], trade_date: str) -> tuple[list[str], set[str]]:
     active_codes, suspended_codes = _snapshot_roster(active_frame)
-    complete_codes = {
+    complete_codes = Counter(
         scoped_stock_item_code(item)
         for item in items
         if item.adjust == "none"
         and format_date_value(item.trade_time) == trade_date
         and (_has_complete_stock_snapshot_item(item) or _complete_suspended_snapshot(item, suspended_codes))
-    }
-    return active_codes, complete_codes
+    )
+    return active_codes, {code for code, count in complete_codes.items() if count == 1}
 
 
 def _market_wide_count(count: int, active_count: int) -> bool:
@@ -1183,7 +1215,7 @@ def _snapshot_rows(
             complete.append(item)
         else:
             incomplete.append(item.model_copy(deep=True))
-    return _canonical_snapshot_rows(complete, trade_date)
+    return _canonical_snapshot_rows(_unique_snapshot_rows(complete), trade_date)
 
 
 def _build_daily_snapshot_steps(
@@ -1633,16 +1665,12 @@ class QuoteMuxStocks:
             diagnostic_rows.append(item.model_copy(deep=True))
             return False
 
-        cached_codes: set[str] = set()
-
-        def accept_cached_row(item: StockQuoteItem) -> bool:
-            if not accept_row(item):
-                return False
-            code = scoped_stock_item_code(item)
-            if code in cached_codes:
-                return False
-            cached_codes.add(code)
-            return True
+        def unique_observations(rows: list[StockQuoteItem]) -> list[StockQuoteItem]:
+            unique = _unique_snapshot_rows(rows)
+            if len(unique) != len(rows):
+                accepted = {scoped_stock_item_code(row) for row in unique}
+                diagnostic_rows.extend(row for row in rows if scoped_stock_item_code(row) not in accepted)
+            return unique
 
         def requests(current_items: list[StockQuoteItem]) -> list[tuple[list[str], str]]:
             if eligible is None and diagnostic_rows:
@@ -1651,7 +1679,7 @@ class QuoteMuxStocks:
                 return [([code], actual_trade_date) for code in sorted(missing)]
             return _build_snapshot_requests(actual_trade_date, current_items, request.limit, request.offset, active_frame)
 
-        base_items = _canonical_snapshot_rows([item for item in local_items if accept_row(item)], actual_trade_date)
+        base_items = _canonical_snapshot_rows(unique_observations([item for item in local_items if accept_row(item)]), actual_trade_date)
         local_codes = {item.code for item in base_items}
         local_source = "fact.stock_daily_1d"
 
@@ -1659,14 +1687,16 @@ class QuoteMuxStocks:
             # A full cache hit bypasses the base merge. Keep cache coverage
             # accounting intact, but let complete local observations win both
             # in refreshed cache payloads and in the returned snapshot.
-            return _canonical_snapshot_rows([*base_items, *rows], actual_trade_date)
+            accepted = _unique_snapshot_rows([row for row in rows if accept_row(row)])
+            return _canonical_snapshot_rows([*base_items, *accepted], actual_trade_date)
 
         fact_ref_writer = get_fact_ref_writer("stocks.quotes.daily_snapshot")
         items, report = execute_capability_query(
             CapabilityQuerySpec(
                 capability_id="stocks.quotes.daily_snapshot",
                 store_identity={"trade_date": actual_trade_date},
-                accept_cached_item=accept_cached_row,
+                accept_cached_item=accept_row,
+                filter_cached_batch=unique_observations,
                 payload_builder=prefer_local,
                 model_type=StockQuoteItem,
                 key_fields=("code", "trade_time", "freq"),
